@@ -1,5 +1,7 @@
 # HonistEngine V1 data model
 
+Korean version: [data-model.ko.md](data-model.ko.md)
+
 This doc lists what the engine stores and the rules that keep that data correct. It builds on [requirements.md](requirements.md).
 
 ## Entities

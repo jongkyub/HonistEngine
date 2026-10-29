@@ -1,5 +1,7 @@
 # HonistEngine V1 requirements
 
+Korean version: [requirements.ko.md](requirements.ko.md)
+
 HonistEngine is an open-source payment engine that lets game developers sell in-game items to players for USDC on Base. The player pays from their own wallet, the money goes straight to the developer, and the engine checks the payment on the chain and tells the game server. The engine handles payments only. Inventory and gameplay stay in the game.
 
 V1 runs on the Base Sepolia testnet with USDC. Everything is keyed by chain and token, so other EVM chains and ERC-20 tokens can follow.
