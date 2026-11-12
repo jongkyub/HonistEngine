@@ -17,17 +17,84 @@ V1 runs on the Base Sepolia testnet with USDC. Everything is keyed by chain and 
 
 ## Functional requirements
 
-1. **Games.** The operator registers a game with a name, a payout wallet, and a webhook URL. The engine issues the game an API key and a webhook secret. One deployment serves many games, and each game sees only its own data.
-2. **Items.** A developer lists items, each with a game item id (the id the game already uses, such as `sword_01`), a name, a price in USDC, and an on/off switch. An order keeps the price it was created with, so later price changes never touch an open order. A bundle such as "Starter Pack" is an ordinary item, and the game decides what it grants.
-3. **Accepted tokens.** The engine keeps a list of accepted tokens by chain and contract address. V1 accepts only USDC on Base Sepolia.
-4. **Orders.** Only the game server creates orders, using its API key and a unique request id. Retrying a request with the same id returns the same order. An order holds one item and a quantity for one player id. The engine replies with the order, the exact amount, the receiver, a deadline, a checkout page link, and the engine's signature over those terms.
-5. **Checkout contract.** The player pays through a small contract. Before moving any money, the contract checks the engine's signature, the exact amount, the receiver, the token, the deadline, and that the order is not already paid. It then moves USDC from the player straight to the developer in the same transaction and records the order id on the chain. The contract never holds money and has no admin key or upgrade switch. Each deployment uses its own copy of the contract.
-6. **Checkout page.** The checkout page shows the price and the estimated network fee, then asks the player's wallet to approve and pay in one confirmation. Wallets that can't do that sign a one-time permission and pay in one transaction. Tokens without that permission feature fall back to a separate exact-amount approval. The player pays the gas in V1.
-7. **Wallet linking.** A player links a wallet to their player id by signing a one-time message, which proves they own it.
-8. **Player-to-player sends.** The game server can ask for "player A sends player B some USDC." The send goes through the same contract, with player B's linked wallet as the receiver. Trading an item for USDC between players is not part of V1.
-9. **Payment checking.** The engine reads the chain through its own node connection and matches contract records to orders. It re-checks blocks so that a wrong or lagging node answer can't confirm a payment.
-10. **Messages to the game.** The engine sends a "paid" message when the payment lands in a Base block, a "finalized" message when Ethereum finalizes it, a "reversed" message if a paid payment disappears first, and an "expired" message when the deadline passes in block time with no payment. A "paid" message can still follow "expired" or "reversed" when the chain shows a valid on-time payment, and "paid" always wins. Each message is signed with the game's webhook secret and carries a unique event id. The engine retries until the game server accepts, so a game may see a message more than once and must ignore repeats by event id. Our docs recommend granting normal items on "paid" and expensive ones on "finalized".
-11. **History.** The engine keeps a permanent, append-only record of every payment it saw on the chain and every change to every order. The game can look up an order and list a player's orders.
+### Buying one item
+
+This is a summary of how the 11 items below fit together. The numbers in brackets point to the items.
+
+1. The game server asks the engine to create an order. (4)
+2. The engine signs the order terms and returns them with a checkout page link. (4)
+3. The player pays from their own wallet on the checkout page. (6)
+4. The checkout contract checks the order terms, then moves USDC from the player's wallet straight to the developer's payout wallet. (5)
+5. The engine reads the chain and checks the payment. (9)
+6. The engine sends the game server a message, and the game grants the item. (10)
+
+### Items
+
+1. **Games.** The operator registers games on the engine.
+   - A game is registered with a name, a payout wallet, and a webhook URL.
+   - The engine issues each game an API key and a webhook secret.
+   - One deployment serves many games, and each game sees only its own data.
+
+2. **Items.** A developer lists the items for sale.
+   - Each item has a game item id (the id the game already uses, such as `sword_01`), a name, a price in USDC, and an on/off switch.
+   - An order keeps the price it was created with, so later price changes never touch an open order.
+   - A bundle such as "Starter Pack" is an ordinary item, and the game decides what it grants.
+
+3. **Accepted tokens.** The engine keeps a list of the tokens it accepts.
+   - A token is identified by chain and contract address.
+   - V1 accepts only USDC on Base Sepolia.
+
+4. **Orders.** Only the game server creates orders.
+   - The game server sends its API key and a unique request id. Retrying a request with the same id returns the same order.
+   - An order holds one item and a quantity for one player id.
+   - The engine replies with the order, the exact amount, the receiver, a deadline, a checkout page link, and the engine's signature over those terms.
+
+5. **Checkout contract.** The player pays through a small contract.
+   - Before moving any money, the contract checks the engine's signature, the exact amount, the receiver, the token, the deadline, and that the order is not already paid.
+   - It then moves USDC from the player straight to the developer in the same transaction and records the order id on the chain.
+   - The contract never holds money and has no admin key or upgrade switch.
+   - Each deployment uses its own copy of the contract.
+
+6. **Checkout page.** The checkout page shows the price and the estimated network fee, then asks the player's wallet to pay. It uses the first of these methods that works.
+   1. **Batch transaction.** The token approval and the payment are bundled, so the player confirms once in their wallet.
+   2. **Permit.** For wallets that can't batch. The player signs a permit (a one-time approval signature for this payment) and pays in one transaction.
+   3. **Exact-amount approval.** For tokens without permit. The player approves exactly the payment amount, then pays.
+
+   The player pays the gas in V1.
+
+7. **Wallet linking.** A player can link a wallet to their player id.
+   - The player signs a one-time message, which proves they own the wallet.
+
+8. **Player-to-player sends.** The game server can ask for "player A sends player B some USDC."
+   - The send goes through the same contract as a purchase, with player B's linked wallet as the receiver.
+   - Trading an item for USDC between players is not part of V1.
+
+9. **Payment checking.** The engine reads the chain through its own node connection and matches contract records to orders.
+   - It re-checks blocks it has already seen, so that a wrong or lagging node answer can't confirm a payment.
+
+10. **Messages to the game.** The engine sends the game server a message whenever an order's state changes.
+
+    There are four messages.
+
+    | Message | When it is sent | Recommendation |
+    |---|---|---|
+    | `paid` | The payment lands in a Base block | Grant normal items here |
+    | `finalized` | Ethereum finalizes the payment, so it can no longer be reversed | Grant expensive items here |
+    | `reversed` | A paid payment disappears from the chain before it is finalized | |
+    | `expired` | The deadline passes with no payment, measured in block time | |
+
+    The order can flip.
+    - A `paid` message can still follow `expired` or `reversed` when the chain shows a valid on-time payment. For example, a reorg (the chain replacing its recent blocks) drops the block holding the payment, so `reversed` goes out, and then the same payment lands in a new block before the deadline.
+    - `paid` always wins.
+
+    Delivery rules:
+    - Each message is signed with the game's webhook secret and carries a unique event id.
+    - The engine retries until the game server accepts, so a game may see a message more than once.
+    - The game must ignore repeats by event id.
+
+11. **History.** The engine records every payment it saw on the chain and every change to every order.
+    - The record is permanent and append-only.
+    - The game can look up an order and list a player's orders.
 
 ## Non-functional requirements
 
