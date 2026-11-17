@@ -45,9 +45,10 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
    - V1은 Base Sepolia의 USDC만 허용합니다.
 
 4. **Order.** Order는 게임 서버만 만들 수 있습니다.
-   - 게임 서버는 API 키와 고유한 요청 ID를 함께 보냅니다. 같은 요청 ID로 다시 요청하면 새 order를 만들지 않고 같은 order를 돌려줍니다.
+   - 게임 서버는 API 키와 고유한 요청 ID를 함께 보냅니다. 같은 요청 ID로 다시 요청하면 새 order를 만들지 않고 같은 order를 돌려줍니다. 이미 쓴 요청 ID로 내용이 다른 요청을 보내면 거부합니다.
    - order 하나에는 플레이어 ID 하나, 아이템 하나, 수량이 들어갑니다.
    - 엔진의 응답에는 order, 정확한 결제 금액, receiver 주소(돈을 받는 주소), deadline(결제 마감 시각), 결제 페이지 링크, 그리고 이 조건들에 대한 엔진의 서명이 들어갑니다.
+   - deadline은 배포 설정값으로 정합니다. 기본값은 order 생성 후 15분입니다.
 
 5. **결제 컨트랙트.** 플레이어는 작은 컨트랙트를 거쳐 결제합니다.
    - 컨트랙트는 돈을 옮기기 전에 엔진의 서명, 정확한 금액, receiver 주소, 토큰, deadline을 확인하고, 이미 결제된 order가 아닌지도 확인합니다.
@@ -62,11 +63,16 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 
    V1에서는 가스비를 플레이어가 냅니다.
 
-7. **지갑 연결.** 플레이어는 지갑을 자기 플레이어 ID에 연결할 수 있습니다.
-   - 플레이어가 1회용 메시지에 서명해서 그 지갑이 자기 것임을 증명합니다.
+7. **지갑 연결.** 플레이어는 게임마다 지갑 하나를 자기 플레이어 ID에 연결할 수 있습니다.
+   - 게임 서버가 엔진에 연결 페이지를 요청하고, 플레이어가 그 페이지를 엽니다.
+   - 플레이어는 그 페이지에서 1회용 link challenge에 서명해서 그 지갑이 자기 것임을 증명합니다. 스마트 컨트랙트 지갑도 됩니다.
+   - 새 지갑을 연결하면 기존 지갑을 대체합니다.
 
 8. **플레이어 간 송금.** 게임 서버는 "플레이어 A가 플레이어 B에게 USDC를 보낸다"는 요청을 할 수 있습니다.
    - 송금도 구매와 같은 컨트랙트를 거칩니다. receiver 주소는 플레이어 B가 연결해 둔 지갑입니다.
+   - 플레이어 B가 연결한 지갑이 없으면 요청을 거부합니다.
+   - receiver 주소는 order에 서명할 때 정해집니다. 나중에 플레이어 B가 새 지갑을 연결해도 바뀌지 않습니다.
+   - 자기 자신에게는 송금할 수 없습니다.
    - 플레이어끼리 아이템과 USDC를 맞바꾸는 거래는 V1 범위 밖입니다.
 
 9. **결제 확인.** 엔진은 자체 노드 연결로 체인을 읽고, 컨트랙트가 남긴 기록을 order와 맞춰 봅니다.
@@ -89,8 +95,9 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 
     전달 규칙은 이렇습니다.
     - 모든 메시지는 게임의 웹훅 시크릿으로 서명하고, 고유한 이벤트 ID를 붙입니다.
-    - 엔진은 게임 서버가 받았다고 응답할 때까지 다시 보냅니다. 그래서 같은 메시지가 두 번 이상 도착할 수 있습니다.
+    - 엔진은 약 3일에 걸친 백오프 일정으로, 그 뒤로는 하루에 한 번씩, 게임 서버가 받았다고 응답할 때까지 다시 보냅니다. 그래서 같은 메시지가 두 번 이상 도착할 수 있습니다.
     - 게임은 이벤트 ID를 보고 이미 받은 메시지를 무시해야 합니다.
+    - 메시지는 순서가 바뀌어 도착할 수 있습니다. 메시지마다 order의 현재 상태와 order별 순번이 들어 있으므로, 게임은 지금까지 본 가장 큰 순번을 따르면 됩니다.
 
 11. **이력.** 엔진은 체인에서 본 모든 결제와 모든 order 변경을 기록으로 남깁니다.
     - 이 기록은 append-only입니다. 추가만 하고 수정하거나 지우지 않으며, 영구히 보관합니다.
@@ -102,6 +109,7 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 - **Idempotency.** 같은 일이 여러 번 들어와도 결과는 한 번만 생깁니다. 다시 보낸 order 요청은 같은 order를 돌려줍니다. 컨트랙트는 order마다 결제를 한 번만 받습니다. 다시 보낸 메시지는 이벤트 ID가 같습니다.
 - **체인 장애.** reorg로 결제가 사라지면 `reversed` 메시지를 보냅니다. 체인이 멈췄다가 다시 돌아도 늦은 결제는 생기지 않습니다. 컨트랙트가 deadline이 지난 결제를 거부하기 때문입니다.
 - **감사 가능성.** 모든 상태 변경을 기록하고, 기록은 절대 수정하지 않습니다.
+- **게임 격리.** 각 게임은 자기 데이터만 봅니다. 모든 HTTP 요청에서 엔진의 쿼리뿐 아니라 DB가 직접 이를 강제합니다.
 - **확장성.** 체인과 토큰을 모든 곳에 명시하므로, 체인이나 토큰을 추가하는 일은 설정 변경과 컨트랙트 배포로 끝납니다.
 - **분리.** 체인을 읽는 코드와 컨트랙트 코드는 게임별 로직에 의존하지 않습니다.
 - **테스트.** 컨트랙트는 Foundry로 테스트하고 fuzz 테스트를 포함합니다. 통합 테스트는 reorg를 일부러 일으킬 수 있는 로컬 체인에서 돌립니다. 한 게임이 다른 게임의 데이터를 절대 읽을 수 없다는 것을 증명하는 테스트도 둡니다.
@@ -132,13 +140,18 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 | 6 | 금액이 틀린 결제, 늦은 결제, 중복 결제 | 엔진이 서명한 order를 보고 컨트랙트가 거부 | 잘못된 결제는 돈이 아예 움직이지 않으므로 환불할 일이 없습니다. |
 | 7 | 엔진을 운영하는 주체 | 여러 게임을 맡을 수 있게 만들되, 각자 self-hosting | 데이터 모델을 처음부터 제대로 잡고, 공개 서비스 운영은 나중으로 미룹니다. |
 | 8 | order당 아이템 수 | 아이템 하나와 수량. 묶음 상품은 아이템으로 취급 | order가 단순해집니다. 여러 개를 한 번에 사는 것은 묶음 상품으로 해결합니다. |
+| 9 | 플레이어당 지갑 수 | 게임마다 연결 지갑 하나. 다시 연결하면 대체 ([ADR 0001](adr/0001-one-wallet-link-per-player.ko.md)) | 모든 송금의 receiver가 정확히 하나로 정해집니다. |
+| 10 | 메시지 순서 | 보장하지 않음. 메시지마다 order 상태와 순번을 담음 | Stripe, Standard Webhooks와 같은 방식이고, 실패 중인 메시지가 뒤 메시지를 막지 않습니다. |
 
 ## 부록: 구현 메모 (Claude 참고용)
 
-- 서명 order: order ID(bytes32), 토큰, 금액(최소 단위, USDC는 소수점 6자리), receiver 주소, deadline, 체인 ID, 컨트랙트 주소에 대한 EIP-712 타입 데이터. 구매와 송금에 같은 구조체 사용. 선례는 Coinbase Commerce onchain payment protocol. 운영자가 transfer intent마다 서명하고 `Transfers.sol`이 검증.
+- 서명 order: order ID(`bytes16`, UUID 원본 바이트, [ADR 0003](adr/0003-bytes16-onchain-order-id.ko.md) 참고), 토큰, 금액(최소 단위, USDC는 소수점 6자리), receiver 주소, deadline에 대한 EIP-712 타입 데이터. 체인 ID와 컨트랙트 주소는 표준 EIP-712 domain(`name`, `version`, `chainId`, `verifyingContract`)에 들어감. 구매와 송금에 같은 구조체 사용. 선례는 Coinbase Commerce onchain payment protocol. 운영자가 transfer intent마다 서명하고 `Transfers.sol`이 검증.
+- deadline: `ORDER_TTL`, 기본 15분. 컨트랙트는 `block.timestamp <= deadline`이면 허용. 엔진은 최신 블록 시간이 `> deadline`이면 order를 만료 처리.
+- order 생성: 요청 ID는 IETF `Idempotency-Key` header(draft-ietf-httpapi-idempotency-key-header)로 받음. 없으면 400, 다른 payload로 재사용하면 422, 첫 요청이 아직 처리 중이면 409.
+- API 키: prefix(`hk_`)가 붙은 고엔트로피 토큰, 한 번만 보여 줌. DB에는 SHA-256 hash만 저장.
 - 컨트랙트: `pay`는 `msg.sender`에게서만 돈을 가져옴. 결제된 order mapping 유지. 서명자 주소는 immutable이라 키 교체는 재배포. permit 경로는 permit front-running을 견뎌야 함(`permit` 시도 후 allowance 확인). 임의의 owner에게서 절대 가져오지 않음.
-- 결제 페이지: EIP-5792 `wallet_getCapabilities`, `wallet_sendCalls`로 정확한 금액의 `approve`와 `pay`를 원자적으로 배치. 대체 경로는 EIP-2612 permit + pay. 마지막 수단은 정확한 금액 approve 후 pay. Base Pay는 직접 쓰지 않음. `pay()`가 금액과 수령 주소만 받기 때문.
-- 지갑 연결: 1회용 nonce를 쓰는 EIP-4361(Sign-In with Ethereum). 스마트 컨트랙트 지갑은 EIP-1271로 검증(딥다이브에서 결정).
+- 결제 페이지: EIP-5792 `wallet_getCapabilities`, `wallet_sendCalls`로 정확한 금액의 `approve`와 `pay`를 원자적으로 배치. 대체 경로는 EIP-2612 permit + pay. 마지막 수단은 정확한 금액 approve 후 pay. Base Pay는 직접 쓰지 않음. `pay()`가 금액과 받는 주소만 받기 때문.
+- 지갑 연결: 1회용 nonce를 쓰는 EIP-4361(Sign-In with Ethereum)을 엔진이 호스팅하는 페이지에서 진행. SIWE `domain`이 서명을 요청하는 origin과 같아야 하기 때문. EOA, EIP-1271, ERC-6492(Coinbase Smart Wallet 같은 아직 배포 안 된 스마트 지갑)를 모두 검증. alloy에 ERC-6492 helper가 없으면 deployless UniversalSigValidator를 `eth_call`로 호출.
 - Finality: OP Stack 안전 단계 기준. `paid`는 `latest`(unsafe head, 약 2초), `finalized`는 `finalized` 태그(L1 finality, 배치 포함 후 약 13분, 전체 시간은 Base Sepolia에서 측정 예정). `safe`는 내부에서만 추적. 관측한 이벤트마다 블록 해시를 저장하고 폴링 때마다 재검증. 로드밸런싱된 RPC 제공자끼리 답이 다를 수 있기 때문.
-- 웹훅: 타임스탬프와 본문에 대한 HMAC-SHA256, 이벤트 ID 헤더, 지수 백오프, at-least-once 전달.
-- 용어: "아이템", "게임 아이템 ID"("sku" 금지), "플레이어 ID"("player_ref" 금지).
+- 웹훅: Standard Webhooks spec. 헤더는 `webhook-id`(이벤트 ID), `webhook-timestamp`, `webhook-signature: v1,<base64>`, HMAC-SHA256 대상은 `{id}.{timestamp}.{body}`. 시크릿은 `whsec_` + 24~64 random bytes. 2xx만 수신 성공, timeout 15초. 즉시, 그 뒤 5s, 5m, 30m, 2h, 5h, 10h, 14h, 20h, 24h 후 재시도, 이후 jitter를 섞어 24시간마다, 포기하지 않음. payload는 order snapshot + order별 `sequence`.
+- 용어: [GLOSSARY.md](../GLOSSARY.md) 참고. "아이템", "게임 아이템 ID"("sku" 금지), "플레이어 ID"("player_ref" 금지).

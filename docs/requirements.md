@@ -45,9 +45,10 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
    - V1 accepts only USDC on Base Sepolia.
 
 4. **Orders.** Only the game server creates orders.
-   - The game server sends its API key and a unique request id. Retrying a request with the same id returns the same order.
+   - The game server sends its API key and a unique request id. Retrying a request with the same id returns the same order. Reusing an id for a different request is refused.
    - An order holds one item and a quantity for one player id.
    - The engine replies with the order, the exact amount, the receiver, a deadline, a checkout page link, and the engine's signature over those terms.
+   - The deadline is a deployment setting, 15 minutes after the order is created by default.
 
 5. **Checkout contract.** The player pays through a small contract.
    - Before moving any money, the contract checks the engine's signature, the exact amount, the receiver, the token, the deadline, and that the order is not already paid.
@@ -62,17 +63,22 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 
    The player pays the gas in V1.
 
-7. **Wallet linking.** A player can link a wallet to their player id.
-   - The player signs a one-time message, which proves they own the wallet.
+7. **Wallet linking.** A player can link one wallet to their player id in each game.
+   - The game server asks the engine for a link page, and the player opens it.
+   - On that page the player signs a one-time link challenge, which proves they own the wallet. Smart-contract wallets work too.
+   - Linking a new wallet replaces the old one.
 
 8. **Player-to-player sends.** The game server can ask for "player A sends player B some USDC."
    - The send goes through the same contract as a purchase, with player B's linked wallet as the receiver.
+   - If player B has no linked wallet, the request is refused.
+   - The receiver is fixed when the order is signed. Player B linking a new wallet later doesn't change it.
+   - A player can't send to themselves.
    - Trading an item for USDC between players is not part of V1.
 
 9. **Payment checking.** The engine reads the chain through its own node connection and matches contract records to orders.
    - It re-checks blocks it has already seen, so that a wrong or lagging node answer can't confirm a payment.
 
-10. **Messages to the game.** The engine sends the game server a message whenever an order's state changes.
+10. **Messages to the game.** The engine sends the game server a message whenever an order's status changes.
 
     There are four messages.
 
@@ -89,8 +95,9 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 
     Delivery rules:
     - Each message is signed with the game's webhook secret and carries a unique event id.
-    - The engine retries until the game server accepts, so a game may see a message more than once.
+    - The engine retries on a backoff schedule over about three days, then once a day, until the game server accepts. So a game may see a message more than once.
     - The game must ignore repeats by event id.
+    - Messages can arrive out of order. Each one carries the order's current status and a per-order sequence number, so the game keeps the highest number it has seen.
 
 11. **History.** The engine records every payment it saw on the chain and every change to every order.
     - The record is permanent and append-only.
@@ -101,7 +108,8 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 - **Non-custodial.** The engine never holds player or developer money or wallet keys. The only secret it holds that can affect money is the order-signing key.
 - **No duplicate effects.** Retried order requests return the same order. The contract accepts each order once. Repeated messages share an event id.
 - **Chain failures.** Reversals produce a "reversed" message. A chain halt can never cause a late payment, because the contract refuses payments after the deadline.
-- **Auditability.** Every state change is recorded and never edited.
+- **Auditability.** Every status change is recorded and never edited.
+- **Game isolation.** Each game sees only its own data. On every HTTP request the database enforces this itself, not only the engine's queries.
 - **Extensibility.** Chain and token are explicit everywhere, so adding a chain or token is configuration plus a contract deployment.
 - **Separation.** Chain reading and contract code never depend on game-specific logic.
 - **Tests.** Contract tests with Foundry, including fuzz tests. Integration tests against a local chain that can force reorgs. Tests that prove one game can never read another game's data.
@@ -132,13 +140,18 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 | 6 | Wrong, late, and duplicate payments | The contract refuses them using an engine-signed order | Bad payments never move money, so there's nothing to refund. |
 | 7 | Who runs the engine | Built for many games, self-hosted | It gets the data model right from day one and leaves running a public service for later. |
 | 8 | Items per order | One item and a quantity, with bundles as items | Simple orders, and bundles cover buying several things at once. |
+| 9 | Wallets per player | One linked wallet per game, replaced on relink ([ADR 0001](adr/0001-one-wallet-link-per-player.md)) | Every send has exactly one receiver. |
+| 10 | Message order | Not guaranteed. Each message carries the order's status and a sequence number. | Same as Stripe and Standard Webhooks, and a failing message never holds back later ones. |
 
 ## Appendix: Implementation Notes (Claude reference only)
 
-- Signed order: EIP-712 typed data over order id (bytes32), token, amount (base units, USDC 6 decimals), receiver, deadline, chain id, and contract address. Same struct for purchases and player sends. Precedent: the Coinbase Commerce onchain payment protocol, where the operator signs each transfer intent and `Transfers.sol` verifies it.
+- Signed order: EIP-712 typed data over order id (`bytes16`, the raw UUID bytes, see [ADR 0003](adr/0003-bytes16-onchain-order-id.md)), token, amount (base units, USDC 6 decimals), receiver, and deadline. Chain id and contract address sit in the standard EIP-712 domain (`name`, `version`, `chainId`, `verifyingContract`). Same struct for purchases and player sends. Precedent: the Coinbase Commerce onchain payment protocol, where the operator signs each transfer intent and `Transfers.sol` verifies it.
+- Deadline: `ORDER_TTL`, default 15 minutes. The contract accepts `block.timestamp <= deadline`. The engine expires an order when the newest block's time is `> deadline`.
+- Order creation: the request id travels in the IETF `Idempotency-Key` header (draft-ietf-httpapi-idempotency-key-header). Reply 400 when it is missing, 422 when it is reused with a different payload, and 409 while the first request is still in flight.
+- API keys: prefixed (`hk_`) high-entropy tokens, shown once. Store only the SHA-256 hash.
 - Contract: `pay` pulls only from `msg.sender`. Keep a paid-order mapping. The signer address is immutable, so key rotation means redeploying. A permit path must tolerate permit front-running (try `permit`, then check the allowance) and never pull from an arbitrary owner.
 - Checkout: EIP-5792 `wallet_getCapabilities` and `wallet_sendCalls` with atomic batching of exact `approve` plus `pay`. Fallback EIP-2612 permit plus pay. Last resort exact approve, then pay. Do not use Base Pay directly, because its `pay()` takes only an amount and a recipient.
-- Wallet linking: EIP-4361 (Sign-In with Ethereum) with a one-time nonce. Smart-contract wallets verify via EIP-1271 (decide in deep dive).
+- Wallet linking: EIP-4361 (Sign-In with Ethereum) with a one-time nonce, on an engine-hosted page, because the SIWE `domain` must match the origin that asks for the signature. Verify EOAs, EIP-1271, and ERC-6492 (counterfactual smart wallets such as Coinbase Smart Wallet). If alloy has no ERC-6492 helper, call the deployless UniversalSigValidator with `eth_call`.
 - Finality: OP Stack safety levels. "paid" at `latest` (unsafe head, about 2s). "finalized" at the `finalized` tag (L1 finality, about 13 minutes after batch inclusion; measure the end-to-end time on Base Sepolia). Track `safe` internally. Store the block hash per observed event and re-verify on every poll, because load-balanced RPC providers can disagree.
-- Webhooks: HMAC-SHA256 over timestamp and body, event id header, exponential backoff, at-least-once delivery.
-- Names: "item" and "game item id" (never "sku"), "player id" (never "player_ref").
+- Webhooks: the Standard Webhooks spec. Headers `webhook-id` (the event id), `webhook-timestamp`, and `webhook-signature: v1,<base64>`, with HMAC-SHA256 over `{id}.{timestamp}.{body}`. Secret `whsec_` plus 24 to 64 random bytes. Only 2xx counts as accepted, with a 15-second timeout. Retry immediately, then after 5s, 5m, 30m, 2h, 5h, 10h, 14h, 20h, and 24h, then every 24h with jitter, never giving up. The payload is an order snapshot plus a per-order `sequence`.
+- Names: see [GLOSSARY.md](../GLOSSARY.md). "item" and "game item id" (never "sku"), "player id" (never "player_ref").
