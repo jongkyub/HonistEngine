@@ -1,0 +1,50 @@
+# Every setting that changes the compiled bytecode is pinned here, because the engine compares
+# keccak256 of a deployed checkout contract's code with the hash built from this build
+# (script/expected-codehash.sh). A Foundry upgrade must not move the bytecode on its own.
+# Settings are not the only input. The runtime code ends with the IPFS hash of solc's metadata
+# (bytecode_hash and cbor_metadata below), and the metadata holds the keccak256 of every source file
+# Checkout.sol is compiled from. So any edit to those files, comments and whitespace included, changes
+# the code hash: src/Checkout.sol, src/ICheckout.sol, and the OpenZeppelin files they import.
+[profile.default]
+src = "src"
+test = "test"
+script = "script"
+out = "out"
+libs = ["dependencies"]
+solc_version = "0.8.28"
+evm_version = "cancun"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "ipfs"
+cbor_metadata = true
+# The AST maps solc's immutableReferences ids to variable names for script/expected-codehash.sh.
+ast = true
+deny = "warnings"
+remappings = [
+    "@openzeppelin/contracts/=dependencies/@openzeppelin-contracts-5.7.0/",
+    "forge-std/=dependencies/forge-std-1.17.0/src/",
+]
+# test/Checkout.t.sol reads Checkout's build artifact to pin its list of function selectors.
+fs_permissions = [{ access = "read", path = "../test-vectors" }, { access = "read", path = "out/Checkout.sol" }]
+
+# The invariant campaigns the suite was measured with. The coverage checks in each campaign's afterInvariant
+# (test/Invariants.t.sol) run at the end of every run and assume this depth. With FOUNDRY_INVARIANT_DEPTH set lower, a
+# run can end without a payment through one of the two pay calls, or without a retire, and the check then fails
+# without any fault in the contract.
+# Pinned so a Foundry upgrade that moves the defaults does not change it. FOUNDRY_INVARIANT_RUNS and
+# FOUNDRY_INVARIANT_DEPTH still override these for one run.
+[invariant]
+runs = 256
+depth = 500
+
+[fmt]
+line_length = 120
+
+# `forge soldeer install` downloads exactly these versions and checks them against soldeer.lock.
+[dependencies]
+"@openzeppelin-contracts" = "5.7.0"
+forge-std = "1.17.0"
+
+[soldeer]
+remappings_generate = false
+recursive_deps = false

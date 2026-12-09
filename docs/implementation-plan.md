@@ -18,34 +18,33 @@ Each unit is one change with its own check. A unit starts only after the units i
 
 | # | Unit | Where | Depends on | Check that must pass |
 |---|---|---|---|---|
-| U1 | Checkout contract and shared test vectors | `contracts/`, `test-vectors/` | none | `forge test` covers the six refusals and their order, both pay paths, the retire switch, and invariants I1 to I6. Rerunning `generate.sh` changes nothing. The computed code hash equals the hash of the code deployed on anvil. |
+| U1 | Checkout contract and shared test vectors | `contracts/`, `test-vectors/` | none | `forge test` covers the seven refusals and their order, both pay paths, the retire switch, the exact receipt check, and invariants I1 to I7. Rerunning `generate.sh` changes nothing. The computed code hash equals the hash of the code deployed on anvil. |
 | U2 | Rust workspace and the order status grid | `Cargo.toml`, `crates/honist-order` | none | `just check-rust`. A test reads the grid out of `data-model.md` and compares all 28 cells with the code. |
 | U3 | The engine's half of the contract: order id bytes, terms digest, retire digest, signing, log decoding, deadline rule | `crates/honist-checkout` | U1 | `cargo test` asserts every value in `test-vectors/checkout.json`, the same file the Foundry tests assert. |
-| U4 | Database schema and stored types | `migrations/`, `crates/honist-db` | U2 | Tests on a real Postgres: amount bounds, purchase and send row checks, history rows that cannot be edited, one contract in use per chain, and app A cannot read app B through the HTTP role. |
-| U5 | Signing key backends: AWS KMS, encrypted key file, plain key in test mode only | `crates/honist-checkout` | U3 | Key file round trip. A plain key outside test mode is refused. The KMS path needs an AWS account for its live check. |
+| U4 | Database schema and stored types | `crates/honist-db` | U2 | Tests on a real Postgres: amount bounds, purchase and send row checks, history rows that cannot be edited, one contract in use per chain, and app A cannot read app B through the HTTP role. |
+| U5 | Signing key backends: AWS KMS, encrypted key file, plain key on test chains only | `crates/honist-keys` | U3 | Key file round trip. A plain key is refused on every chain that is not a test chain. The KMS path needs an AWS account for its live check. |
 | U6 | Chain reader: two providers, block fingerprints, reorg recovery, one reader per chain | `crates/honist-chain` | U4 | Against anvil: a forced reorg is walked back to the split point, a provider that disagrees stores nothing, and a second reader cannot start. |
 | U7 | Payment records, matching, and the single status write path (`paid`, `reversed`, `duplicate_payment`, `payment_held`, order id used) | `crates/honist-chain` | U3, U4, U6 | Against anvil with the real contract: each message goes out once, in the same transaction as its status change. A matching payment whose block time is past the deadline alerts the operator in every status. A known order id on another checkout contract alerts and changes nothing. Every outcome except a plain no change writes a history row. |
 | U8 | Expiry at the safe level with the stored-payer check, finality by block hash, the retire event | `crates/honist-chain` | U7 | Against anvil: an order with a hidden payment does not expire, and a payment in a replaced block is never finalized. |
-| U9 | HTTP API: API keys, order creation with a request id, order lookup, a user's orders | `crates/honist-api` | U3, U4 | A retried request returns the same order. A reused request id with another body is refused. The order row is saved before the signature is returned. |
+| U9 | HTTP API: API keys, order creation with a request id, order lookup, a user's orders | `crates/honist-api` | U3, U4 | A retried request returns the same order. A reused request id with another body is refused. The order row is saved before the signature is returned. An order whose receiver is any checkout contract or any accepted token contract is refused. |
 | U10 | Message delivery: signing, retries, encrypted webhook secrets | `crates/honist-dispatch` | U4 | A test server verifies the signature, and a failing server gets the same body again on the retry schedule. |
-| U11 | Operator commands and start checks: register an app, add a contract row, token decimals, code hash | `crates/honist` (binary) | U6, U9 | The engine refuses to start on a wrong decimal count, a wrong code hash, or two equal provider addresses. |
+| U11 | Operator commands and start checks: register an app, add a contract row, token decimals, code hash | `crates/honist` (binary) | U6, U9 | The engine refuses to start on a wrong decimal count, a wrong code hash, or two equal provider addresses. The binary gets its order signer only from `honist_keys::open_order_signer`, never from `OrderSigner::new`, and its build keeps panic unwinding, which the key file error path relies on. |
 | U12 | Wallet linking, payout wallet proof, link pages, sends | `crates/honist-api` | U9, U10 | A link page works once. A send to a user without a wallet is refused. Every link change sends `wallet_linked`. |
 | U13 | Checkout page: batch, permit, exact approval, receiver check, pre-pay reads | `checkout-page/` | U9, U12 | A browser test pays an order on anvil by each of the three methods, and the page refuses an order whose receiver changed. |
 | U14 | The end-to-end script from the section above | `e2e/` | all above | The five points pass. |
-| U15 | Base Sepolia deployment | none | U14 | The purchase flow passes on Base Sepolia. This needs a funded deployer wallet and two provider addresses from the operator. |
+| U15 | Base Sepolia deployment | none | U14 | The purchase flow passes on Base Sepolia. This needs test ETH and test USDC from free faucets for the deployer wallet, and two provider addresses from the operator. |
 
 U1 and U2 touch separate folders and run at the same time. U3 follows U1. U4 follows U2. After that, U6 to U8 (chain) and U9 to U10 (HTTP and delivery) are two lines of work that meet at U11.
 
 ## What stays unproven until its unit
 
-- U1 settles the list under "Unverified" in [checkout-contract.md](checkout-contract.md).
 - The AWS KMS signing delay per order is measured in U5.
 - The time from a pay click to a block, which sets the checkout margin, is measured in U13.
 - The full-day lag of the safe and finalized levels is measured in U15.
 
 ## Appendix: Implementation Notes (Claude reference only)
 
-- Crate split: `honist-order` and `honist-checkout` are pure and hold no database or app concept. `honist-db`, `honist-chain`, `honist-api`, and `honist-dispatch` hold the IO. A crate is added only when its unit starts.
+- Crate split: `honist-order` and `honist-checkout` are pure and hold no database or app concept. `honist-keys`, `honist-db`, `honist-chain`, `honist-api`, and `honist-dispatch` hold the IO. A crate is added only when its unit starts.
 - Models per role follow `~/.claude/rules/pstack-models.md`: implementers `opus xhigh`, verifiers `sonnet xhigh`.
 - The decision trail is `.audit/v1-build.tsv`, kept out of git.
 - Money-path units (U1, U3, U7, U8) also get a cold safety review before they merge.

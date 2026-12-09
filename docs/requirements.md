@@ -58,9 +58,9 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
    - The deadline is the time of the newest block the engine has processed plus the order lifetime, not the server clock plus the lifetime. The order lifetime is a deployment setting, 15 minutes by default.
 
 5. **Checkout contract.** The user pays through a small contract.
-   - Before moving any money, the contract checks that it is not retired, that the order is not already paid, the deadline, that the amount is above zero, that the caller is not the receiver, and the engine's signature over the terms. [checkout-contract.md](checkout-contract.md) lists the same checks.
+   - Before moving any money, the contract checks that it is not retired, that the order is not already paid, the deadline, that the amount is above zero, that the caller is not the receiver, that the receiver is not the contract itself, and the engine's signature over the terms. [checkout-contract.md](checkout-contract.md) lists the same checks.
    - The amount, the receiver, and the token come from the signed terms, so a caller cannot change them.
-   - It then moves USDC from the user straight to the developer in the same transaction and records the order id on the chain.
+   - It then moves USDC from the user straight to the developer in the same transaction and records the order id on the chain. The contract undoes the payment unless the receiver's USDC balance rose by exactly the order amount.
    - The contract never holds money and has no admin key or upgrade switch. Its one control is a one-way retire switch, flipped with the engine's signing key, after which every payment reverts. The contract emits an event when the switch is flipped, and the engine marks the contract retired and alerts the operator when it reads that event, so a retire the engine did not send is noticed too. The engine never moves open orders to a new contract.
    - Each deployment uses its own copy of the contract.
 
@@ -105,7 +105,7 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 
     | Message | When it is sent | Recommendation |
     |---|---|---|
-    | `paid` | A matching payment lands in a Base block. This comes within seconds of the payment. | Deliver normal purchases here |
+    | `paid` | A matching payment lands in a Base block. This comes within seconds of the payment. | Deliver normal purchases here, to the order's user. Never deliver to the payer address in the message, because anyone holding the signed terms may pay an order |
     | `finalized` | Ethereum finalizes the block holding the payment, so it can no longer be reversed. This comes about 21 minutes after the payment in our Base Sepolia samples. | Deliver expensive purchases here, after looking the order up through the API with the app's API key |
     | `reversed` | A reorg drops a paid order's payment before it is finalized, and no other payment matches the order. The order goes back to waiting. | |
     | `expired` | Sent with one of two reasons. Deadline: the deadline passes with no live payment that carries the order's terms, and a block past the deadline is safe, meaning its data is posted to Ethereum. Time is measured in block time. In one Base Sepolia sample this came about 40 seconds after the deadline. Order id used: a payment in a safe block on the order's own checkout contract carries the order's id with other terms, so that contract will refuse the real payment. The operator is alerted too. | Offer the user a new order only after this message |
@@ -167,7 +167,7 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 |---|---|---|---|
 | 1 | What "users send USDC to each other" means | Engine-assisted sends, wallet to wallet | Reuses the purchase flow and never holds money. |
 | 2 | How a payment is tied to its order | A small checkout contract that records the order id | Exact matching on the chain, still non-custodial. |
-| 3 | How the user gives permission, and who pays gas | One-confirmation batching that runs atomically, then permit, then exact approval. User pays gas. | It needs the fewest clicks. Batching and permit leave no permission behind. Plain approval leaves the order amount approved if the user stops after the approve step. |
+| 3 | How the user gives permission, and who pays gas | One-confirmation batching that runs atomically, then permit, then exact approval. User pays gas. | It needs the fewest clicks. Batching and permit leave no permission behind when the payment goes through. If someone else pays the order first, a permit that was already submitted leaves the order amount approved, and only a transaction from the user's own wallet can spend it. Plain approval leaves the order amount approved if the user stops after the approve step. |
 | 4 | When a payment counts as done | "paid", "finalized", "reversed", and "expired" messages | Normal purchases are delivered within seconds, and expensive ones can wait for a stronger guarantee. |
 | 5 | Who creates orders | Only the app server | Only a server can keep a secret, and the app keeps its own rules. |
 | 6 | Wrong, late, and duplicate payments | The contract refuses them using an engine-signed order | A refused payment never moves money, so there is normally nothing to refund. If a contract bug lets a second payment or a short payment through, the engine reports it and the developer refunds by hand. |
