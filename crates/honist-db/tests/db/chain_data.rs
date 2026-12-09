@@ -179,6 +179,19 @@ async fn delete_block(
         .await
 }
 
+/// Deletes the blocks of `numbers` in one statement.
+async fn delete_blocks(
+    conn: &mut PgConnection,
+    chain: ChainId,
+    numbers: &[i64],
+) -> Result<PgQueryResult, sqlx::Error> {
+    sqlx::query("DELETE FROM block_fingerprints WHERE chain_id = $1 AND number = ANY($2)")
+        .bind(Db(chain))
+        .bind(numbers)
+        .execute(conn)
+        .await
+}
+
 async fn stored_numbers(db: &TestDb, chain: ChainId) -> Vec<i64> {
     sqlx::query_scalar("SELECT number FROM block_fingerprints WHERE chain_id = $1 ORDER BY number")
         .bind(Db(chain))
@@ -244,6 +257,60 @@ async fn a_delete_leaves_no_hole_in_the_stored_chain() {
         stored_numbers(&db, OTHER_CHAIN).await,
         (FIRST - 1..=LAST + 1).collect::<Vec<_>>()
     );
+}
+
+/// The highest block of the longer chain stored by the test below. Its three middle blocks, from
+/// `RUN_LOW` to `RUN_HIGH`, have block `FIRST` below them and two blocks above them.
+const LONG_LAST: i64 = LAST + 2;
+const RUN_LOW: i64 = FIRST + 1;
+const RUN_MIDDLE: i64 = FIRST + 2;
+const RUN_HIGH: i64 = FIRST + 3;
+
+/// What a delete of neighbouring middle blocks does in one transaction: each case lists its
+/// statements in order, and each statement the numbers it deletes.
+const NEIGHBOUR_DELETES: [(&str, &[&[i64]]); 7] = [
+    ("two blocks in one statement", &[&[RUN_LOW, RUN_MIDDLE]]),
+    ("two blocks, the lower first", &[&[RUN_LOW], &[RUN_MIDDLE]]),
+    ("two blocks, the higher first", &[&[RUN_MIDDLE], &[RUN_LOW]]),
+    (
+        "three blocks in one statement",
+        &[&[RUN_LOW, RUN_MIDDLE, RUN_HIGH]],
+    ),
+    (
+        "three blocks, the lowest first",
+        &[&[RUN_LOW], &[RUN_MIDDLE], &[RUN_HIGH]],
+    ),
+    (
+        "three blocks, the highest first",
+        &[&[RUN_HIGH], &[RUN_MIDDLE], &[RUN_LOW]],
+    ),
+    (
+        "three blocks, the middle one first",
+        &[&[RUN_MIDDLE], &[RUN_LOW], &[RUN_HIGH]],
+    ),
+];
+
+/// A delete of two or more neighbouring middle blocks is refused at commit, whether one statement
+/// or several delete them and in whichever order. Each deleted block of such a run has a deleted
+/// block next to it, but a stored block still stands below the run and another above it, so the
+/// stored chain would have a hole. The refused transaction leaves the chain as it was.
+#[tokio::test]
+async fn a_delete_of_neighbouring_middle_blocks_leaves_no_hole() {
+    let db = TestDb::new().await;
+    store_chain(&db, CHAIN, FIRST, LONG_LAST).await;
+    let stored: Vec<i64> = (FIRST..=LONG_LAST).collect();
+    for (case, statements) in NEIGHBOUR_DELETES {
+        let mut tx = db.worker.begin().await.unwrap();
+        for numbers in statements {
+            delete_blocks(&mut tx, CHAIN, numbers).await.unwrap();
+        }
+        assert_eq!(
+            constraint(tx.commit().await),
+            "block_fingerprints_no_gap",
+            "{case}"
+        );
+        assert_eq!(stored_numbers(&db, CHAIN).await, stored, "{case}");
+    }
 }
 
 /// The first rows of an empty chain from two transactions: the second waits for the first's lock

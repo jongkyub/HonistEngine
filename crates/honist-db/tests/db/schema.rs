@@ -557,6 +557,23 @@ async fn a_run_time_role_holds_no_privilege_beyond_its_tables_and_functions() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A table, sequence, or function that a later migration creates starts with its owner's
+/// privileges alone: no default privilege (`ALTER DEFAULT PRIVILEGES`) grants or revokes anything
+/// on it, for any role, schema, or kind of object, so each grant is written beside its object.
+#[tokio::test]
+async fn the_migrated_database_holds_no_default_privilege() {
+    let db = TestDb::new().await;
+    let entries: Vec<String> = sqlx::query_scalar(
+        "SELECT format('%s in schema %s, object type %s: %s', \
+             defaclrole::regrole, defaclnamespace::regnamespace, defaclobjtype, defaclacl) \
+         FROM pg_default_acl ORDER BY 1",
+    )
+    .fetch_all(&db.owner)
+    .await
+    .unwrap();
+    assert!(entries.is_empty(), "{entries:#?}");
+}
+
 /// The schemas a function's search_path may name.
 const SEARCH_PATH_SCHEMAS: [&str; 3] = ["pg_catalog", "public", "pg_temp"];
 

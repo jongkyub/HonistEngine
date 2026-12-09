@@ -17,7 +17,8 @@ Mutants of the schema come from two places:
     removed; each column of a checked value type given the type under it; each function's pinned
     search_path removed or with pg_temp first; and the hand-written mutants of
     HAND_SCHEMA_MUTANTS and HAND_SCHEMA_EDITS: boundaries, row locks, and chain locks.
-  - HAND_SQL_MUTANTS: one more migration that gives a run-time role a privilege of its database.
+  - HAND_SQL_MUTANTS: one more migration that gives a run-time role a privilege of its database, or
+    a default privilege on each object a later migration creates.
 Mutants of roles.sql add or remove one role attribute, or grant a run-time role a privilege on
 the cluster (HAND_ROLES_MUTANTS). Mutants of the Rust source change one line of src/
 (RUST_MUTANTS) and run on test binaries built from a copy of the workspace.
@@ -200,6 +201,8 @@ HAND_SCHEMA_MUTANTS = [
      "IF contract.retired_at IS NOT NULL AND contract.retired_at <= now() THEN"),
     ("uint64 whole check through trunc()", "CONSTRAINT uint64_whole CHECK (scale(VALUE) = 0)",
      "CONSTRAINT uint64_whole CHECK (VALUE = trunc(VALUE))"),
+    ("history check refuses only a sequence above its order's", "IF NEW.sequence <> current_order.sequence THEN",
+     "IF NEW.sequence > current_order.sequence THEN"),
 ]
 
 # (name, [(text, replacement), ...]) for a mutant that changes two places of
@@ -211,16 +214,27 @@ HAND_SCHEMA_EDITS = [
          "    END IF;\n    PERFORM pg_advisory_xact_lock(hashtext('block_fingerprints'), hashint8(OLD.chain_id));\n"
          "    RETURN NULL;\nEND\n$$;\n\nCREATE CONSTRAINT TRIGGER block_fingerprints_no_gap"),
     ]),
+    # A block deleted next to another deleted block has no stored block at its own neighbouring
+    # number, so a hole of two or more blocks goes unseen.
+    ("fingerprint delete check looks only at the neighbouring block numbers", [
+        ("number < OLD.number", "number = OLD.number - 1"),
+        ("number > OLD.number", "number = OLD.number + 1"),
+    ]),
 ]
 
 # (name, statement) run as honist_owner after the real migrations, each giving a run-time role a
-# privilege of its database that the schema withholds.
+# privilege of its database that the schema withholds, or, as a default privilege, a privilege on
+# every object a later migration creates.
 HAND_SQL_MUTANTS = [
     ("worker creates objects in schema public", "GRANT CREATE ON SCHEMA public TO honist_worker"),
     ("HTTP role creates schemas in its database",
      "DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO honist_http', current_database()); END $$"),
     ("HTTP role moves the payment record sequence",
      "GRANT USAGE, UPDATE ON SEQUENCE payment_records_id_seq TO honist_http"),
+    *[(f"new {kind.lower()} granted ALL to {grantee} by default",
+       f"ALTER DEFAULT PRIVILEGES FOR ROLE honist_owner IN SCHEMA public GRANT ALL ON {kind} TO {grantee}")
+      for kind in ("TABLES", "SEQUENCES", "FUNCTIONS")
+      for grantee in ("honist_http", "honist_worker", "PUBLIC")],
 ]
 
 # (name, text added to the end of roles.sql) run by the superuser on the cluster, each giving a

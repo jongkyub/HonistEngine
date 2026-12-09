@@ -5,7 +5,7 @@ use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::support::{
     CREATED_BLOCK, INSUFFICIENT_PRIVILEGE, NewHistory, RESTRICT_VIOLATION, SEEDED_SEQUENCE, TestDb,
-    insert_history, seed_app, seed_engine, set_app, sqlstate, update_order,
+    constraint, insert_history, seed_app, seed_engine, set_app, sqlstate, update_order,
 };
 
 /// `seed_app` writes one history row.
@@ -134,4 +134,45 @@ async fn the_owner_can_still_append_history() {
     .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(history_rows(&db).await, SEEDED_ROWS + 1);
+}
+
+/// The updates of the order in `a_history_row_of_an_older_sequence_is_refused`.
+const UPDATES: i64 = 2;
+
+/// A history row carries its order's current sequence, so after two updates in one transaction the
+/// row of the first update is refused, though its status is the order's own and its sequence is
+/// below the current one. The transaction's rollback leaves the order and its history as they were.
+#[tokio::test]
+async fn a_history_row_of_an_older_sequence_is_refused() {
+    let db = TestDb::new().await;
+    let rows = seed_app(&db, seed_engine(&db).await).await;
+    let mut tx = db.worker.begin().await.unwrap();
+    for _ in 0..UPDATES {
+        update_order(&mut *tx, rows.order, "paid", Some(rows.record))
+            .await
+            .unwrap();
+    }
+    let result = insert_history(
+        &mut *tx,
+        &NewHistory {
+            app: rows.app,
+            order: rows.order,
+            sequence: SEEDED_SEQUENCE + 1,
+            event: "illegal",
+            old_status: "paid",
+            new_status: "paid",
+            payment_record_id: None,
+            block_number: Some(CREATED_BLOCK),
+        },
+    )
+    .await;
+    assert_eq!(constraint(result), "order_history_current_sequence");
+    tx.rollback().await.unwrap();
+    assert_eq!(history_rows(&db).await, SEEDED_ROWS);
+    let sequence: i64 = sqlx::query_scalar("SELECT sequence FROM orders WHERE id = $1")
+        .bind(Db(rows.order))
+        .fetch_one(&db.worker)
+        .await
+        .unwrap();
+    assert_eq!(sequence, SEEDED_SEQUENCE);
 }
