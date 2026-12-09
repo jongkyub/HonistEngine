@@ -14,7 +14,7 @@ This doc lists what the engine stores and the rules that keep that data correct.
 | Wallet link | App, user id, wallet address, when it was proven | A user has at most one per app. Linking a new wallet replaces it. Every change adds a message to the app. |
 | Link page | App, user id, expiry time, when it was used | Works once, and only for that user. A used or expired page links nothing. |
 | Order | Kind (purchase or send), user id, receiver, token, exact amount, deadline in whole seconds, the checkout contract it was signed for, terms digest, engine signature, status, the request id that created it, the newest block the engine had processed when it created the order, the payment record that paid it, a copy of the payer | A purchase carries only the amount. A send adds a receiving user id. The deadline is counted from the time of the block the engine had processed when it created the order. The engine signs from the stored row and matches a payment by the terms digest, so the stored terms and the signed terms can't differ. The payer is copied here because payment records hold every app's payers and the HTTP path can't read them. |
-| Order history | Order, sequence number within the order, kind of event, old status, new status, the payment record or block that caused it, time | Rows are never edited or deleted. Besides status changes, a row records a dropped or restored payment record, a second matching payment, a held payment, and an event the status grid marks illegal. |
+| Order history | Order, sequence number within the order, kind of event, old status, new status, the payment record or block that caused it, time | Rows are never edited or deleted. Besides status changes, a row records a dropped or restored payment record, a second matching payment, a held payment, an order id used with other terms, and an event the status grid marks illegal. |
 | Message | Order or wallet link change, message type, event id, sequence number within the order, the full body, delivery attempts, delivered or not | Written in the same transaction as the change it reports. The body is fixed when the message is created, so every retry sends the same body. |
 | Payment record | Chain, the checkout contract it came from, block number, block hash, transaction id, position in the block, the decoded fields (order id, payer, receiver, token, amount, deadline), the matching token transfer, dropped or not, applied to its order or not | One row per record seen. Records are never deleted. The engine marks a record dropped when its block is replaced, and clears the mark when that block is on the chain again. |
 | Block fingerprint | Chain, block number, block hash, parent hash | Covers the blocks from the last finalized one up to the newest. The newest row is the engine's reading position. A row below the finalized block is deleted only after the finality check by hash has run for every payment record in it. |
@@ -51,7 +51,7 @@ A payment record that carries a known order id but comes from another checkout c
 
 ### Order status grid
 
-The grid gives the outcome of every chain fact in every status. Any pair marked illegal makes the engine record the event, alert the operator, and leave the status as it is.
+The grid gives the outcome of every chain fact in every status. A cell names the new status or says no change, then gives the reason of an `expired` message, a message sent without a status change, and whether the operator is alerted. An illegal cell also says when the engine stops reading that chain. Any pair marked illegal makes the engine record the event, alert the operator, and leave the status as it is.
 
 The facts:
 
@@ -65,10 +65,10 @@ The facts:
 
 | Status | a | b | c | d | e | f | g |
 |---|---|---|---|---|---|---|---|
-| waiting | paid | illegal | expired | expired | illegal | illegal | no change, `payment_held` |
-| paid | no change | waiting | no change | no change, alert | finalized | no change, `duplicate_payment` | illegal |
-| finalized | no change | illegal, and the engine stops reading that chain | no change | no change, alert | no change | no change, `duplicate_payment` | illegal |
-| expired | paid | illegal | no change | no change | illegal | illegal | no change, `payment_held` |
+| waiting | paid | illegal | expired, reason deadline | expired, reason order id used, alert | illegal | illegal | no change, `payment_held`, alert |
+| paid | no change | waiting | no change | no change, alert | finalized | no change, `duplicate_payment`, alert | illegal |
+| finalized | no change | illegal, and the engine stops reading that chain | no change | no change, alert | no change | no change, `duplicate_payment`, alert | illegal |
+| expired | paid | illegal | no change | no change, alert | illegal | illegal | no change, `payment_held`, alert |
 
 Expired has no closing state. The engine reads every checkout contract's logs on every block anyway, so keeping expired open costs nothing, and a late matching payment must still reach the app.
 
