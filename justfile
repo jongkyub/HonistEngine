@@ -16,6 +16,15 @@ check-contracts:
     forge build
     forge test
 
+# Applies one wrong version of contracts/src/Checkout.sol at a time and fails when a wrong version
+# that compiles passes the Foundry tests (contracts/test/mutate.py). Not part of `just check`: it
+# copies contracts/ and test-vectors/ into target/contract-mutants and runs the tests twice per
+# wrong version, once without the fuzz and invariant tests and once in full. Needs the contracts'
+# dependencies (`just setup`) and Foundry on PATH.
+[doc('Applies each wrong version of Checkout.sol in turn and fails when the Foundry tests still pass; takes 30 to 45 minutes')]
+check-contract-mutants:
+    python3 -I contracts/test/mutate.py
+
 # Reruns test-vectors/generate.sh and fails when its output differs from test-vectors/checkout.json.
 # It runs on a copy, because generate.sh rewrites the checkout.json next to it, and a check that
 # rewrote the file would pass on its second run.

@@ -45,6 +45,13 @@ both agree on. `../test-vectors/generate.sh` builds it from `../test-vectors/che
 `cast` alone. After changing the inputs or a type string, rerun it and commit the new file.
 `test/Vectors.t.sol` checks the contract against it.
 
+## Mutation check
+
+`just check-contract-mutants` applies one wrong version of `src/Checkout.sol` at a time (`test/mutate.py` lists 152,
+each with a line on what it gets wrong) and runs `forge test` on it twice, without and with the fuzz and invariant
+tests. It exits non-zero when a wrong version that compiles passes the tests, so a passing run shows the suite fails
+for each of them. It takes 30 to 45 minutes on this machine and is not part of `just check`.
+
 ## Expected code hash
 
 ```sh
