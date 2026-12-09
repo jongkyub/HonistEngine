@@ -22,6 +22,14 @@ check-rust: db-up
 check-db-mutants:
     python3 crates/honist-db/tests/mutate.py
 
+# Applies one wrong version of the chain reader (crates/honist-chain/src) at a time and fails when a
+# wrong version passes the chain tests (crates/honist-chain/tests/mutate.py). Not part of
+# `just check`: it builds a copy of the workspace under target/chain-mutants and runs the chain
+# tests once per wrong version, against the throwaway Postgres of `db-up` and anvil on PATH.
+[doc('Applies each wrong version of the chain reader in turn and fails when the chain tests still pass')]
+check-chain-mutants: db-up
+    python3 -I crates/honist-chain/tests/mutate.py
+
 [working-directory: 'contracts']
 check-contracts:
     forge fmt --check

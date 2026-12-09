@@ -7,8 +7,10 @@ mod codec;
 
 pub use codec::Db;
 
+use std::ops::{Deref, DerefMut};
+
 use sqlx::migrate::{MigrateError, Migrator};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// The role every HTTP request uses. Row-level security shows it one app per transaction.
@@ -98,6 +100,29 @@ impl WorkerPool {
 
     pub async fn begin(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
         self.0.begin().await
+    }
+
+    /// Takes one connection out of the pool for good. The pool never hands it to another caller,
+    /// so a session-level lock taken on it lasts exactly as long as the connection.
+    pub async fn detach(&self) -> Result<WorkerConnection, sqlx::Error> {
+        Ok(WorkerConnection(self.0.acquire().await?.detach()))
+    }
+}
+
+/// One `honist_worker` connection of its own, from [`WorkerPool::detach`].
+#[derive(Debug)]
+pub struct WorkerConnection(PgConnection);
+
+impl Deref for WorkerConnection {
+    type Target = PgConnection;
+    fn deref(&self) -> &PgConnection {
+        &self.0
+    }
+}
+
+impl DerefMut for WorkerConnection {
+    fn deref_mut(&mut self) -> &mut PgConnection {
+        &mut self.0
     }
 }
 

@@ -83,6 +83,29 @@ async fn worker_transactions_see_every_app() {
 }
 
 #[tokio::test]
+async fn a_detached_worker_connection_logs_in_as_the_worker_and_leaves_the_pool() {
+    let db = TestDb::new().await;
+    let one = db.single_connection_pool(honist_db::WORKER_ROLE).await;
+    let worker = WorkerPool::new(one.clone()).await.unwrap();
+    let mut detached = worker.detach().await.unwrap();
+    let role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&mut *detached)
+        .await
+        .unwrap();
+    assert_eq!(role, honist_db::WORKER_ROLE);
+    let detached_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *detached)
+        .await
+        .unwrap();
+    // The pool of one connection opens a new one, so the detached session is never shared.
+    let pooled_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&one)
+        .await
+        .unwrap();
+    assert_ne!(detached_pid, pooled_pid);
+}
+
+#[tokio::test]
 async fn migrating_again_changes_nothing() {
     let db = TestDb::new().await;
     crate::support::migrate(&db.owner).await;
