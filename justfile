@@ -5,10 +5,22 @@ check: check-rust check-contracts check-vectors
 setup:
     forge soldeer install
 
-check-rust:
+# `just check-rust` (or `just check`) runs every Rust test, the database tests included, from a
+# clean clone. It starts the throwaway Postgres of `db-up` when none is running and leaves it
+# running for the next run; `just db-down` removes it.
+[doc('Runs fmt, clippy, and every Rust test, the database tests included')]
+check-rust: db-up
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
+
+# Weakens each rule of the honist-db schema, roles, and codec one at a time and fails when no
+# database test notices (crates/honist-db/tests/mutate.py). Not part of `just check`: it builds a
+# copy of the workspace, starts throwaway Postgres 18 clusters of its own under target/db-mutants,
+# and runs the database tests once per mutant. Needs PostgreSQL 18's initdb, pg_ctl, and psql on PATH.
+[doc('Weakens each honist-db rule in turn and fails when no database test notices; takes over half an hour')]
+check-db-mutants:
+    python3 crates/honist-db/tests/mutate.py
 
 [working-directory: 'contracts']
 check-contracts:
@@ -46,3 +58,45 @@ check-vectors:
 [doc('Signs the test vectors through a real AWS KMS key; needs HONIST_KMS_KEY_ID and makes 21 billed requests')]
 check-kms-live:
     cargo test -p honist-keys --locked --test signing_key kms_live -- --ignored --nocapture
+
+# The throwaway Postgres for the database tests: data and log under target/honist-pg, trust login
+# over a Unix socket only, and no TCP port. A socket path may hold about 100 bytes, which a deep
+# checkout overruns, so the socket gets a short directory of its own in TMPDIR, named after this
+# checkout. The tests read the address from HONIST_TEST_DATABASE_URL and fail when no server
+# answers there.
+pg_major := "18"
+pg_dir := justfile_directory() / "target" / "honist-pg"
+pg_socket_dir := trim_end_match(env("TMPDIR", "/tmp"), "/") / "honist-pg-" + replace_regex(sha256(justfile_directory()), "^(.{12}).*$", "$1")
+export HONIST_TEST_DATABASE_URL := "postgres://postgres@localhost/postgres?host=" + pg_socket_dir
+
+# Starts the throwaway Postgres 18 unless it already runs. Needs PostgreSQL 18's `initdb` and
+# `pg_ctl` on PATH (Homebrew: postgresql@18). Durability is off, because the data is thrown away.
+[doc('Starts the throwaway Postgres 18 for the database tests unless it already runs')]
+db-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="{{ pg_dir }}"
+    socket_dir="{{ pg_socket_dir }}"
+    if pg_ctl status -D "$dir/data" >/dev/null 2>&1; then exit 0; fi
+    version=$(pg_ctl --version)
+    if [[ "$version" != *"PostgreSQL) {{ pg_major }}."* ]]; then
+        echo "db-up needs PostgreSQL {{ pg_major }}, and pg_ctl on PATH is: $version" >&2
+        exit 1
+    fi
+    rm -rf "$dir" "$socket_dir"
+    mkdir -p "$dir"
+    mkdir -m 700 "$socket_dir"
+    initdb --pgdata="$dir/data" --username=postgres --auth=trust --no-instructions >/dev/null
+    pg_ctl --pgdata="$dir/data" --log="$dir/postgres.log" --wait start \
+        -o "-c listen_addresses='' -c unix_socket_directories='$socket_dir' -c max_connections=400 -c fsync=off -c synchronous_commit=off -c full_page_writes=off" \
+        >/dev/null
+
+# Stops the throwaway Postgres and deletes its data and socket directory.
+db-down:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir="{{ pg_dir }}"
+    if pg_ctl status -D "$dir/data" >/dev/null 2>&1; then
+        pg_ctl --pgdata="$dir/data" --mode=immediate --wait stop >/dev/null
+    fi
+    rm -rf "$dir" "{{ pg_socket_dir }}"

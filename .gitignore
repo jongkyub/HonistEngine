@@ -1,3 +1,4 @@
 target/
 .audit/
 .env
+__pycache__/
