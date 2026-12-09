@@ -8,39 +8,88 @@
 
 | 엔티티 | 담는 내용 | 비고 |
 |---|---|---|
-| 게임 | 이름, payout 지갑, 웹훅 주소, API 키, 웹훅 시크릿 | 다른 모든 행은 정확히 한 게임에 속하고 모든 쿼리는 게임 하나로 범위를 좁힘. |
-| 아이템 | 게임 아이템 ID, 이름, 가격, on/off | 가격은 토큰 최소 단위로 저장. |
-| 토큰 | 체인, 컨트랙트 주소, 소수점 자릿수 | V1은 Base Sepolia의 USDC 한 줄만. |
-| 지갑 연결 | 게임, 플레이어 ID, 지갑 주소, 증명 시각 | 플레이어는 게임마다 최대 하나. 새 지갑을 연결하면 대체. |
-| order | 종류(구매 또는 송금), 플레이어 ID, receiver 주소, 토큰, 정확한 금액, deadline, 엔진 서명, 상태, order를 만든 요청 ID | 구매는 아이템과 수량 추가. 송금은 받는 플레이어 ID 추가. |
-| order 이력 | order, 이전 상태, 새 상태, 변경을 일으킨 체인 기록, 시각 | 행은 절대 수정하거나 삭제하지 않음. |
-| 메시지 | order, 메시지 종류, 이벤트 ID, order 안의 순번, 전달 시도, 전달 여부 | 알리려는 상태 변경과 같은 DB 트랜잭션에서 기록. |
-| 결제 기록 | 체인, 블록 번호, 블록 해시, 트랜잭션 ID, 블록 안 위치, 디코딩한 결제 필드, 드롭 여부 | 엔진이 본 기록마다 한 행. 지우지 않음. 블록이 바뀌면 드롭으로 표시. |
-| 블록 지문 | 체인, 블록 번호, 블록 해시, 부모 해시 | 마지막 확정 블록부터 최신 블록까지만 보관. 그보다 오래된 행은 삭제. |
+| 앱 | 이름, payout 지갑과 증명 시각, 웹훅 주소, API 키, 웹훅 시크릿 | 지갑 연결, 연결 페이지, order, order 이력, 메시지는 각각 정확히 한 앱에 속하고, 이 행을 다루는 쿼리는 모두 앱 하나로 범위를 좁힘. 토큰, 결제 컨트랙트, 결제 기록, 블록 지문은 어느 앱에도 속하지 않음. 웹훅 시크릿은 암호화해서 저장하고 암호화 키는 DB 밖에 둠. 시크릿이 새면 누구든 그 앱에 가짜 메시지를 보낼 수 있기 때문. |
+| 토큰 | 체인, 컨트랙트 주소, 소수점 자릿수 | V1은 Base Sepolia의 USDC 한 줄만. USDC 주소는 체인마다 엔진 코드에 고정돼 있고 운영자가 입력하지 않음. 엔진은 시작할 때 토큰 컨트랙트에서 소수점 자릿수를 읽고, 이 행과 다르면 시작을 거부. |
+| 결제 컨트랙트 | 체인, 컨트랙트 주소, 서명 주소, 배포된 블록, 기대하는 코드 해시, 확인을 통과한 시각, retire 여부 | V1은 한 줄만. 키 교체, 컨트랙트 버그 수정, 새 체인 추가 때 행 추가. 새 행은 세 가지 확인을 통과해야 사용 시작: 부팅 확인, 체인 위 코드 해시가 기대값과 같은지, retire 스위치가 켜져 있지 않은지. 엔진은 행을 추가할 때 이 확인을 실행. 시작할 때마다 앞의 두 확인을 다시 실행하고 하나라도 실패하면 시작을 거부. 행이 retire가 되는 경우는 셋: 새 행이 그 자리에서 사용을 시작하거나, 엔진이 체인에서 그 컨트랙트의 retire 이벤트를 읽거나, 엔진이 시작할 때 스위치가 이미 켜져 있는 것을 봄. 뒤의 두 경우에는 운영자에게도 알리므로, 엔진이 보내지 않은 retire도 알아챔. retire된 컨트랙트로는 새 order를 만들지 않고, 엔진은 그 컨트랙트의 결제를 계속 읽음. |
+| 지갑 연결 | 앱, 유저 ID, 지갑 주소, 증명 시각 | 유저는 앱마다 최대 하나. 새 지갑을 연결하면 대체. 바뀔 때마다 앱에 보낼 메시지 추가. |
+| 연결 페이지 | 앱, 유저 ID, 만료 시각, 사용 시각 | 그 유저에게만, 한 번만 유효. 이미 썼거나 만료된 페이지로는 연결 불가. |
+| order | 종류(구매 또는 송금), 유저 ID, receiver 주소, 토큰, 정확한 금액, 초 단위 정수 deadline, 서명 대상 결제 컨트랙트, 조건 digest, 엔진 서명, 상태, order를 만든 요청 ID, order를 만들 때 엔진이 처리해 둔 가장 최신 블록, 이 order를 결제한 결제 기록, payer 사본 | 구매는 금액만 담음. 송금은 받는 유저 ID 추가. deadline은 order를 만들 때 엔진이 처리해 둔 블록의 시간부터 계산. 엔진은 저장된 행으로 서명하고 결제는 조건 digest로 맞춰 보므로, 저장된 조건과 서명된 조건이 어긋날 수 없음. 결제 기록에는 모든 앱의 payer가 들어 있고 HTTP 경로에서는 결제 기록을 읽을 수 없어서 payer를 여기에 복사. |
+| order 이력 | order, order 안의 순번, 이벤트 종류, 이전 상태, 새 상태, 변경을 일으킨 결제 기록이나 블록, 시각 | 행은 절대 수정하거나 삭제하지 않음. 상태 변경 말고도 결제 기록의 드롭과 복구, 두 번째 맞는 결제, 보류된 결제, 상태 grid가 불가로 표시한 이벤트를 한 줄씩 기록. |
+| 메시지 | order 또는 지갑 연결 변경, 메시지 종류, 이벤트 ID, order 안의 순번, 본문 전체, 전달 시도, 전달 여부 | 알리려는 변경과 같은 DB 트랜잭션에서 기록. 본문은 메시지를 만들 때 고정되므로 재시도마다 같은 본문을 보냄. |
+| 결제 기록 | 체인, 기록을 남긴 결제 컨트랙트, 블록 번호, 블록 해시, 트랜잭션 ID, 블록 안 위치, 디코딩한 필드(order ID, payer, receiver 주소, 토큰, 금액, deadline), 맞는 토큰 전송, 드롭 여부, order에 반영했는지 여부 | 엔진이 본 기록마다 한 행. 지우지 않음. 블록이 바뀌면 드롭으로 표시하고, 그 블록이 체인에 다시 나타나면 표시를 지움. |
+| 블록 지문 | 체인, 블록 번호, 블록 해시, parent 해시 | 마지막 finalized 블록부터 최신 블록까지 보관. 가장 최신 행이 엔진의 읽기 위치. finalized 블록보다 아래 행은 그 안의 모든 결제 기록에 해시 기준 finality 확인을 마친 뒤에만 삭제. |
 
 ## order 상태
 
-order는 항상 waiting(결제 대기), paid(결제 확인), finalized(확정), expired(만료) 네 상태 중 하나. 상태를 바꾸는 건 체인에서 나온 사실뿐이고 deadline은 블록 시간으로 판단.
+order는 항상 waiting(결제 대기), paid(결제 확인), finalized(확정), expired(만료) 네 상태 중 하나. 상태를 바꾸는 건 체인에서 나온 사실뿐이고 deadline은 블록 시간으로 판단. safe 블록은 블록 내용이 이더리움에 올라간 블록.
 
-| 현재 | 다음 | 조건 |
-|---|---|---|
-| waiting | paid | 엔진이 order의 유효한 결제 기록을 봄. |
-| waiting | expired | 최신 블록 시간이 deadline을 지났고 결제가 보이지 않음. |
-| paid | waiting | 결제가 담긴 블록이 바뀌었고 deadline이 아직 안 지남. |
-| paid | expired | 결제가 담긴 블록이 바뀌었고 deadline이 지남. |
-| expired | paid | deadline 전에 이뤄진 결제가 체인에 보임. |
-| paid | finalized | 결제가 담긴 블록을 이더리움이 확정. |
+이 절 전체에 쓰는 정의 네 가지.
+
+- **live 결제 기록**: 드롭으로 표시되지 않은 결제 기록.
+- 결제 기록이 **order의 조건을 담고 있다**는 것은 order가 서명된 결제 컨트랙트에서 나온 기록이고, 기록의 조건 digest가 order에 저장된 조건 digest와 같다는 뜻.
+- 결제 기록이 order와 **맞는다**는 것은 order의 조건을 담고 있고, 같은 트랜잭션 안에 토큰 컨트랙트가 남긴 전송 로그가 있어 정확히 order 금액을 payer에서 receiver로 옮긴다는 뜻. 전송 로그 하나는 결제 기록 하나에만 쓰임.
+- 아래의 모든 사실은 두 노드 제공자가 똑같이 돌려줬고 엔진이 처리를 끝낸 블록에서 읽음.
+
+| 현재 | 다음 | 조건 | 메시지 |
+|---|---|---|---|
+| waiting | paid | 맞는 결제 기록이 있음. | `paid` |
+| waiting | expired | 엔진이 처리한 가장 최신 safe 블록의 시간이 deadline을 지났고, order의 조건을 담은 live 결제 기록이 없음. | `expired`, 이유 deadline |
+| waiting | expired | safe 블록 안의 live 결제 기록이 이 order의 결제 컨트랙트에서 나왔고 이 order의 ID를 다른 조건으로 담고 있음. 그 컨트랙트가 ID를 결제됨으로 표시했으므로 진짜 결제는 절대 통과할 수 없음. | `expired`, 이유 order ID 사용됨, 운영자 알림 함께 |
+| paid | waiting | order의 결제 기록이 드롭됐고 맞는 다른 기록이 없음. | `reversed` |
+| paid | finalized | 결제 기록이 담긴 블록을 이더리움이 finalize했고, 그 블록 해시가 그 높이의 finalized 체인 해시와 같음. | `finalized` |
+| expired | paid | 맞는 결제 기록이 있음. 블록 시간은 따지지 않음. 블록 시간이 deadline을 지났으면 운영자에게도 알림. | `paid` |
+
+맞는 결제 기록의 블록 시간이 order의 deadline을 지났으면 order 상태와 상관없이 운영자에게 알림. 컨트랙트가 거부했어야 하는 결제이기 때문.
+
+드롭된 결제는 항상 먼저 paid에서 waiting으로 가고 `reversed` 메시지를 보냄. safe 수준의 만료 조건이 이미 성립해 있으면, 엔진이 같은 블록을 처리하는 동안 waiting에서 expired로 이어서 넘어가고, 따로 이력 한 줄과 `expired` 메시지 하나를 남김. 상태 변경 하나에 메시지 하나.
+
+상태는 바꾸지 않지만 기록은 남기는 이벤트도 있음. order가 paid나 finalized인데 두 번째 맞는 결제 기록이 나타나면, 엔진은 이력 한 줄을 추가하고, 두 결제 기록을 모두 담은 `duplicate_payment` 메시지를 보내고, 운영자에게 알림. 둘 중 하나는 개발자가 직접 환불.
+
+보류된 결제도 같은 방식으로 기록. live 결제 기록이 waiting이나 expired인 order의 조건을 담고 있는데 그 트랜잭션에 맞는 전송이 없으면, 엔진은 이력 한 줄을 추가하고, 그 결제 기록을 담은 `payment_held` 메시지를 보내고, 운영자에게 알림. 컨트랙트는 결제를 알렸지만 토큰이 금액 전부를 옮기지 않은 것이므로 order는 paid가 아님. 그 기록이 live인 동안에는 order가 deadline 이유로 만료되지도 않음. 그래서 이미 움직였을 수 있는 돈에 대해 앱이 유저에게 두 번째 order를 제안하는 일이 없음. 개발자가 트랜잭션과 receiver에 실제로 들어온 금액을 확인하고 유저와 직접 정리.
+
+아는 order ID를 담고 있지만 다른 결제 컨트랙트에서 나온 결제 기록은 운영자에게 알리기만 하고 아무것도 바꾸지 않음. order의 결제 컨트랙트는 그 ID를 결제됨으로 표시하지 않았으므로 order는 여전히 결제 가능.
+
+### order 상태 grid
+
+모든 상태에서 모든 체인 사실이 어떤 결과를 내는지 정리한 표. 불가(illegal)로 표시한 조합이 오면 엔진은 그 이벤트를 기록하고 운영자에게 알리고 상태는 그대로 둠.
+
+사실 목록.
+
+- a: 맞는 결제 기록이 나타남.
+- b: order의 결제 기록이 드롭됐고 맞는 다른 기록이 없음.
+- c: safe 수준에서 deadline이 지났고 order의 조건을 담은 live 기록이 없음.
+- d: order의 결제 컨트랙트에서 order ID가 다른 조건으로 쓰였고, 그 기록이 safe 블록에 있음.
+- e: 결제가 담긴 블록이 해시 기준으로 finalize됨.
+- f: 두 번째 맞는 결제 기록이 나타남.
+- g: live 기록이 order의 조건을 담고 있는데 맞는 전송이 없음.
+
+| 상태 | a | b | c | d | e | f | g |
+|---|---|---|---|---|---|---|---|
+| waiting | paid | 불가 | expired | expired | 불가 | 불가 | 변화 없음, `payment_held` |
+| paid | 변화 없음 | waiting | 변화 없음 | 변화 없음, 알림 | finalized | 변화 없음, `duplicate_payment` | 불가 |
+| finalized | 변화 없음 | 불가, 엔진이 그 체인 읽기를 멈춤 | 변화 없음 | 변화 없음, 알림 | 변화 없음 | 변화 없음, `duplicate_payment` | 불가 |
+| expired | paid | 불가 | 변화 없음 | 변화 없음 | 불가 | 불가 | 변화 없음, `payment_held` |
+
+expired에는 닫는 상태를 두지 않음. 엔진은 어차피 블록마다 모든 결제 컨트랙트의 로그를 읽으므로 expired를 열어 둬도 비용이 없고, deadline 뒤에 온 맞는 결제도 앱에 알려야 하기 때문.
 
 finalized가 마지막 상태. "reversed"는 상태가 아니라 메시지이자 이력 한 줄.
 
 ## 데이터를 올바르게 지키는 규칙
 
-- **쓰기 경로 하나.** 모든 상태 변경은 함수 하나를 거침. 이 함수가 상태 갱신, 이력 행 추가, 메시지 추가를 한 DB 트랜잭션으로 처리. 그래서 셋이 서로 어긋나지 않고 중간에 프로세스가 죽어도 결제 알림이 사라지지 않음.
-- **유효한 행만.** 아이템과 수량이 없는 구매, 받는 플레이어가 없는 송금은 DB가 거부. Rust order 타입도 같은 두 경우로 나뉨.
-- **반복 없음.** 게임의 요청 ID 하나로는 order를 최대 하나만 만듦. 결제 기록은 엔진이 몇 번을 보든 블록과 위치당 한 번만 저장.
-- **정확한 금액.** 금액은 토큰 최소 단위의 정수로, 최대 78자리. 체인이 저장하는 값과 같음.
-- **reorg 복구.** 새 블록의 부모가 저장된 지문과 맞지 않으면, 엔진이 체인이 갈라진 지점까지 거슬러 올라감. 바뀐 블록의 결제 기록을 드롭으로 표시하고 읽기 위치를 갈라진 지점으로 되돌린 뒤 다시 앞으로 읽음.
-- **게임 격리.** 모든 행은 자기 게임을 담고, 같은 게임의 행만 가리킬 수 있음. 모든 HTTP 요청에서 DB가 직접 다른 게임의 행을 가림. 여러 게임을 가로질러 일하는 체인 읽기와 메시지 전달만 모든 게임을 봄.
+- **쓰기 경로 하나.** 모든 상태 변경은 함수 하나를 거침. 이 함수가 상태 갱신, 이력 행 추가, 메시지 추가를 함께 처리해서 셋이 서로 어긋나지 않음. 변경은 order가 아직 예상한 이전 상태일 때만 적용되므로, 두 번째 시도는 아무것도 바꾸지 않고 아무것도 보내지 않음. 보류된 결제나 두 번째 결제처럼 상태를 바꾸지 않는 이벤트는 결제 기록마다 한 번만 기록하고 한 번만 보냄.
+- **블록당 트랜잭션 하나.** 블록 지문, 그 블록의 결제 기록, 매칭 결과, 이력 행과 메시지를 포함한 상태 변경, 읽기 위치를 한꺼번에 저장하거나 하나도 저장하지 않음. reorg 복구도 이런 트랜잭션 하나. 그 밖에 폴링 때마다 아직 order에 반영하지 않은 live 결제 기록을 다시 맞춰 봄.
+- **체인당 reader 하나.** 체인을 읽는 프로세스는 체인마다 하나만 돌고, DB lock으로 이를 강제. 배포 중에 이전 프로세스와 새 프로세스가 같은 블록을 둘 다 읽을 수 없음.
+- **유효한 행만.** 받는 유저가 없는 송금, 받는 유저가 있는 구매, 금액이 0 이하인 order는 DB가 거부. Rust order 타입도 같은 두 경우로 나뉨.
+- **반복 없음.** 앱의 요청 ID 하나로는 order를 최대 하나만 만듦. 결제 기록은 엔진이 몇 번을 보든 블록과 위치당 한 번만 저장.
+- **정확한 금액.** 금액은 토큰 최소 단위의 정수. 체인이 저장하는 값과 같음. DB는 0 이하의 금액과 256비트 최댓값보다 큰 금액을 거부.
+- **reorg 복구.** 새 블록의 parent가 저장된 지문과 맞지 않으면, 엔진이 체인이 갈라진 지점까지 거슬러 올라감. 바뀐 블록의 결제 기록을 드롭으로 표시하고, 읽기 위치를 갈라진 지점으로 되돌리고, 새 tip까지 다시 앞으로 읽음. 그다음에야 영향받은 order마다 상태를 한 번만 결정. 결제가 대체 블록으로 옮겨 가기만 했으면 상태도 바꾸지 않고 메시지도 보내지 않으며, order는 새 기록을 가리킴. 드롭된 기록의 블록이 체인에 다시 나타나면 엔진이 표시를 지움. 드롭과 복구는 각각 order 이력 한 줄.
+- **reorg 예외 상황.** 블록이 아직 없거나 제공자가 엔진보다 뒤처져 있으면 지연으로 보고 그 폴링은 건너뜀. 거슬러 올라가다가 finalized 블록 위에서 갈라진 지점을 못 찾으면, 엔진은 그 체인 읽기를 멈추고 운영자에게 알림.
+- **제공자 두 곳 일치.** 블록 지문과 그 블록의 결제 기록은 독립된 노드 제공자 두 곳이 같은 블록 번호에 같은 블록 해시와 같은 디코딩 로그를 돌려줄 때만 저장. order 상태는 저장된 블록에서만 바뀜. 두 답이 다르면 아무것도 저장하지 않고 알림.
+- **놓치는 컨트랙트 없음.** 엔진은 블록마다 그 체인의 결제 컨트랙트 행을 retire 여부와 상관없이 전부 읽음. 모든 주소를 담은 로그 요청 하나로 읽음. 따로 뽑은 목록이 없으므로, order를 만드는 도중에 retire된 컨트랙트도 계속 읽힘. 같은 요청으로 컨트랙트의 retire 이벤트도 받고, 엔진은 이벤트를 읽으면 그 행을 retire로 표시하고 운영자에게 알림.
+- **만료 전 숨은 결제 없음.** 엔진은 order를 deadline 이유로 expired 처리하기 전에, 그 safe 블록 기준으로 결제 컨트랙트의 paid 기록(order ID마다 저장한 payer)을 두 제공자에서 읽음. payer가 있는데 그 컨트랙트에서 나온 그 order ID의 live 결제 기록이 엔진에 없으면, order를 만료시키지 않고 그 컨트랙트의 이벤트를 다시 가져옴. 가져오는 범위는 order를 만들 때 엔진이 처리해 둔 블록부터. 두 번째로 가져와도 결제 이벤트가 없으면 order는 waiting으로 두고 운영자에게 알림.
+- **모르는 order ID.** DB에 없는 order ID를 담은 결제 기록은 매칭하지 않은 채로 두고, 운영자에게 알리고, 폴링 때마다 다시 맞춰 봄. 오래된 백업으로 DB를 복구했을 때 이런 일이 생길 수 있음.
+- **옛 receiver로 결제 없음.** 결제 페이지는 order의 receiver가 지금도 맞을 때만 결제를 진행. 송금이면 받는 유저의 현재 지갑 연결, 구매면 앱의 현재 payout 지갑이 기준. 엔진은 결제 시점에 저장된 값을 비교하고 취소 flag는 두지 않음.
+- **앱 격리.** 앱 소유 행은 모두 자기 앱을 담음. 앱 소유 행은 같은 앱의 행이나 엔진 공용 행만 가리킬 수 있음. 모든 HTTP 요청에서 DB가 직접 다른 앱의 행을 가림. HTTP 경로는 토큰과 결제 컨트랙트는 읽을 수 있고, 결제 기록과 블록 지문은 절대 읽을 수 없음. 여러 앱을 가로질러 일하는 체인 읽기와 메시지 전달만 모든 앱을 봄.
 
 ## 결정 사항
 
@@ -52,19 +101,27 @@ finalized가 마지막 상태. "reversed"는 상태가 아니라 메시지이자
 | 4 | 영구 기록 | 상태 + 수정 불가 이력, 메시지와 함께 저장 | 빠른 상태 조회, 완전한 감사 기록, 메시지 유실 없음. |
 | 5 | 체인 데이터 | 결제 기록 + 최근 블록 지문 | reorg 뒤 사라진 결제와 새로 나타난 결제를 둘 다 잡음. |
 | 6 | order ID | 시간순 UUID(버전 7) | 추측할 수 없고 표준이며 인덱스에서 생성 순서 유지. |
-| 7 | 게임 격리 | 같은 게임 안에서만 참조, 게임 범위 쿼리, HTTP 경로에 row-level security ([ADR 0002](adr/0002-row-level-security-on-http-path-only.ko.md)) | 요청 처리 코드가 필터를 빠뜨려도 다른 게임 데이터가 새지 않고, 백그라운드 체인 작업은 여전히 모든 게임을 봄. |
-| 8 | 지갑 연결 | 게임마다 플레이어당 최대 하나 ([ADR 0001](adr/0001-one-wallet-link-per-player.ko.md)) | 모든 송금의 receiver가 정확히 하나. |
+| 7 | 앱 격리 | 같은 앱 안에서만 참조, 앱 범위 쿼리, HTTP 경로에 row-level security ([ADR 0002](adr/0002-row-level-security-on-http-path-only.ko.md)) | 요청 처리 코드가 필터를 빠뜨려도 다른 앱 데이터가 새지 않고, 백그라운드 체인 작업은 여전히 모든 앱을 봄. |
+| 8 | 지갑 연결 | 앱마다 유저당 최대 하나 ([ADR 0001](adr/0001-one-wallet-link-per-user.ko.md)) | 모든 송금의 receiver가 정확히 하나. |
+| 9 | order의 서명 대상 컨트랙트 | 결제 컨트랙트 테이블, order마다 자기 행 참조, 행에 retire 표시 | 엔진이 블록마다 그 체인의 컨트랙트 행을 전부 읽어서 옛 컨트랙트 결제도 놓치지 않음. 키 교체나 컨트랙트 수정 때 결제를 멈출 필요가 없고, retire된 컨트랙트로는 새 order가 가지 않음. |
 
 ## 부록: 구현 메모 (Claude 참고용)
 
 - 테이블과 타입 이름은 [GLOSSARY.md](../GLOSSARY.md)를 따름.
-- Postgres 타입: 금액은 `NUMERIC(78,0)`, sqlx encode/decode를 구현한 newtype으로 `alloy::primitives::U256`에 매핑. 0, `U256::MAX`, `i64::MAX + 1`에서 테스트. ID는 Rust에서 만든 `uuid`(v7, RFC 9562). 생성기의 카운터 사용 여부를 확인하고 실제 랜덤 비트 수 기록. 주소는 `bytea(20)` 또는 검증된 hex, 해시는 `bytea(32)`.
-- 게임 격리([ADR 0002](adr/0002-row-level-security-on-http-path-only.ko.md)): 게임 소유 테이블은 모두 `game_id`를 가짐. 부모는 UNIQUE (`game_id`, `id`), 자식은 composite FK로 참조. role 세 개: owner는 migration 실행. `honist_http`는 owner가 아닌 role이고, 테이블에 `FORCE ROW LEVEL SECURITY`와 정책 `game_id = current_setting('app.game_id', true)::uuid`를 걺. 이 값은 트랜잭션마다 `SET LOCAL`로 설정해서 풀링된 커넥션에 남지 않음. `honist_worker`는 indexer와 dispatcher용으로 `BYPASSRLS`. 결제 페이지와 지갑 연결 페이지 URL에 game id를 넣어서 이 페이지들도 `honist_http`로 실행.
-- `orders`: `kind` enum + CHECK 제약(`purchase`는 `item_id`, `quantity > 0`, `recipient_player_id IS NULL` 필수, `send`는 반대). UNIQUE (`game_id`, `request_id`), 422 판정용 생성 요청 payload hash, (`game_id`, `player_id`, `created_at`) 인덱스.
-- `order_history`: `orders` FK, UPDATE와 DELETE를 거부하는 트리거.
-- `messages`: `order_history` 행과 같은 트랜잭션에서 insert. 컬럼은 `event_id`, order별 `sequence`, `attempts`, `next_attempt_at`, `delivered_at` 등. dispatcher는 보낼 차례인 행을 `FOR UPDATE SKIP LOCKED`로 polling.
-- `payment_records`: UNIQUE (`chain_id`, `block_hash`, `log_index`), 한 번만 채우는 `dropped_at` 컬럼. 블록마다 `eth_getLogs`를 `blockHash`로 조회(EIP-234)해서 log가 항상 지문을 남긴 그 블록에서 나오게 함.
-- `block_fingerprints`: PK (`chain_id`, `number`), `hash`와 `parent_hash` 보유. finalized 번호보다 아래는 정리. 재시작할 때 저장된 tip 해시가 노드의 같은 번호 블록과 일치하는지 확인.
-- `wallet_links`: UNIQUE (`game_id`, `player_id`). 다시 연결하면 주소와 `proven_at`을 upsert.
+- Postgres 타입: 금액은 `NUMERIC(78,0)`에 `CHECK (amount > 0 AND amount <= 115792089237316195423570985008687907853269984665640564039457584007913129639935)`(256비트 최댓값 2^256 - 1), sqlx encode/decode를 구현한 newtype으로 `alloy::primitives::U256`에 매핑. 0과 2^256은 거부되고, 1, `i64::MAX + 1`, `U256::MAX`는 그대로 오가는지 테스트. ID는 Rust에서 만든 `uuid`(v7, RFC 9562). 생성기의 카운터 사용 여부를 확인하고 실제 랜덤 비트 수 기록. 주소는 `bytea(20)` 또는 검증된 hex, 해시는 `bytea(32)`. deadline은 `timestamptz`가 아니라 `bigint` unix 초로 저장해서 서명한 `uint64`와 값이 정확히 같음.
+- 앱 격리([ADR 0002](adr/0002-row-level-security-on-http-path-only.ko.md)): 앱 소유 테이블에는 모두 `app_id` 컬럼이 있음. parent 테이블은 UNIQUE (`app_id`, `id`), child 테이블은 composite FK로 참조. role 세 개: owner는 migration 실행. `honist_http`는 owner가 아닌 role이고, 테이블에 `FORCE ROW LEVEL SECURITY`와 정책 `app_id = current_setting('app.app_id', true)::uuid`를 걺. 이 값은 트랜잭션마다 `SET LOCAL`로 설정해서 풀링된 커넥션에 남지 않음. `honist_worker`는 indexer와 dispatcher용으로 `BYPASSRLS`. 결제 페이지와 지갑 연결 페이지 URL에 app id를 넣어서 이 페이지들도 `honist_http`로 실행. 엔진 공용 테이블 중 `honist_http`에는 `tokens`와 `checkout_contracts`의 SELECT만 주고, `payment_records`와 `block_fingerprints`에는 권한을 주지 않음.
+- `apps`: `webhook_secret`은 AES-256-GCM 암호문과 nonce로 저장. 키는 DB 밖에 둠. 기본은 envelope encryption에 쓰는 AWS KMS 키, 아니면 서명 키 fallback처럼 엔진이 시작할 때 푸는 키 파일. 시크릿은 dispatcher만, 메시지에 서명하기 직전에 복호화.
+- `tokens`: 엔진 공용. 체인별 USDC 주소는 엔진 코드의 상수(체인 ID 84532: `0x036CbD53842c5426634e7929541eC2318f3dCF7e`)이고, 행은 운영자 입력이 아니라 이 상수로 기록. 시작할 때 두 제공자를 통해 토큰의 `decimals()`를 호출하고, 두 결과가 모두 `tokens.decimals`(USDC는 6)와 같지 않으면 시작 거부.
+- `orders`: `kind` enum + CHECK 제약(`purchase`는 `receiving_user_id IS NULL`, `send`는 NOT NULL, 둘 다 위의 금액 범위). `deadline`은 `bigint`. `created_block`은 `bigint`, order를 만들 때 그 체인에서 가장 높은 저장된 블록 지문 번호. deadline은 그 블록의 timestamp + `ORDER_TTL`이고, `paidBy` 재조회도 그 블록부터 시작. `terms_digest`는 `bytea(32)`, 저장된 행으로 계산한 EIP-712 digest이고 signer가 서명하는 값. `payment_record_id`는 `payment_records`로 가는 nullable FK, 매칭 때 채우고 결제가 대체 블록으로 옮겨 가기만 했을 때는 새 기록으로 바꿈. `payer`는 nullable `bytea(20)`, 그 기록에서 복사. 이력과 메시지용 `sequence` 카운터. UNIQUE (`app_id`, `request_id`), 422 판정용 생성 요청 payload hash, (`app_id`, `user_id`, `created_at`) 인덱스. order 행은 서명이 엔진 밖으로 나가기 전에 commit.
+- 매칭: 로그의 주소가 order의 `checkout_contracts.address`와 같고, 디코딩한 이벤트 필드로 그 컨트랙트의 domain 아래에서 다시 계산한 EIP-712 digest가 `orders.terms_digest`와 같으면 order의 조건을 담은 기록. 여기에 더해 트랜잭션 receipt 안에 order의 토큰 주소가 남긴 `Transfer(from = payer, to = receiver, value = amount)` 로그가 있고, 그 로그의 log index가 `OrderPaid` 로그보다 크고, 같은 트랜잭션의 다른 `OrderPaid` 로그가 그 로그를 이미 쓰지 않았으면 맞는 기록. receipt는 두 제공자에서 `eth_getTransactionReceipt`로 읽음. order의 컨트랙트에서 나온 로그인데 아는 order ID에 digest가 다르면 사실 d. 조건은 담고 있는데 그런 전송 로그가 없으면 사실 g. 다른 결제 컨트랙트에서 나온 로그가 아는 order ID를 담고 있으면 알림만 하고 아무것도 바꾸지 않음. 두 제공자의 receipt가 다르면 제공자 불일치로 처리.
+- 상태 변경: `UPDATE orders SET status = $new, sequence = sequence + 1 ... WHERE id = $id AND status = $old`, 바뀐 행이 정확히 하나여야 함. 0행이면 다른 시도가 이미 적용한 것이고, 함수는 이력도 메시지도 쓰지 않음.
+- `order_history`: `orders` FK, `sequence`, `event` enum(`status_change`, `record_dropped`, `record_restored`, `duplicate_payment`, `payment_held`, `order_id_used`, `illegal`), nullable `payment_record_id`, UNIQUE (`order_id`, `sequence`), UPDATE와 DELETE를 거부하는 트리거.
+- `messages`: 알리려는 `order_history` 행과 같은 트랜잭션에서 insert하고, 그 행의 `sequence`를 그대로 씀. 컬럼은 `kind`(`paid`, `finalized`, `reversed`, `expired`, `duplicate_payment`, `payment_held`, `wallet_linked`), `event_id`, `sequence`, insert 때 한 번 쓰고 재시도마다 그대로 보내는 `body` `text`, `attempts`, `next_attempt_at`, `delivered_at` 등. UNIQUE (`order_id`, `sequence`). dispatcher는 보낼 차례인 행을 `FOR UPDATE SKIP LOCKED`로 polling.
+- `payment_records`: 엔진 공용. UNIQUE (`chain_id`, `block_hash`, `log_index`). 컬럼은 `checkout_contract_id` FK, `block_number`, `tx_hash`, 디코딩한 `OrderPaid` 필드(`bytes16`에서 바꾼 `uuid` `order_id`, `payer`, `receiver`, `token`, `amount`, `deadline`), `transfer_log_index`(같은 트랜잭션의 맞는 토큰 `Transfer` 로그, 못 찾으면 null), `dropped_at`(nullable, 지울 수 있음), `applied_at`(엔진이 그 기록을 처리하기 전까지 null. 처리는 order와 맞춘 것, 또는 보류된 결제, 두 번째 결제, order ID 사용됨, 다른 컨트랙트에 나타난 아는 ID로 기록한 것). reorg가 `dropped_at`을 채움. 같은 블록 해시가 canonical 체인에 다시 보이면 null로 되돌림. 바뀔 때마다 그 기록이 맞았던 order에 `order_history` 한 줄 추가. 폴링 때마다 `applied_at IS NULL`인 live 행을 다시 맞춰 보고, 행마다 한 번만 알림. 기록은 한 번만 처리하므로 `payment_held`와 `duplicate_payment`도 기록마다 한 번만 나감. 블록마다 `eth_getLogs`를 `blockHash`로 조회(EIP-234)하고 `address`에는 그 체인의 `checkout_contracts` 행을 전부 넣어서, log가 항상 지문을 남긴 그 블록에서 나오게 함.
+- `block_fingerprints`: PK (`chain_id`, `number`), `hash`와 `parent_hash` 보유. 두 제공자가 같은 해시와 같은 `eth_getLogs` 결과를 돌려준 뒤에만 기록. 체인별 가장 높은 행이 읽기 위치. 블록당 트랜잭션 하나에서 지문 insert, 결제 기록 upsert, 매칭과 상태 변경 적용. 만료 판단은 `min(safe 태그 번호, 저장된 가장 높은 번호)` 블록을 읽고, 그 블록의 저장된 해시가 두 제공자의 같은 번호 블록 해시와 같아야 함. finality 확인: 결제 기록의 블록 번호가 `finalized` 태그 이하가 되면, 두 제공자가 그 번호에 돌려주는 해시가 기록의 `block_hash`와 같아야 함. finalized 번호보다 아래는 그 구간의 모든 결제 기록이 이 확인을 통과한 뒤에만 정리. 한 제공자가 아직 돌려주지 못하는 블록이 있거나 제공자 head가 저장된 tip보다 낮으면 reader는 그 폴링을 건너뜀. 거슬러 올라가다가 맞는 parent를 못 찾은 채 finalized 번호에 닿으면 그 체인의 reader를 멈추고 알림. 재시작할 때 저장된 tip 해시가 두 제공자의 같은 번호 블록과 일치하는지 확인. 제공자 endpoint는 배포 설정 `RPC_URL_PRIMARY`, `RPC_URL_SECONDARY`이고, 둘이 같으면 엔진이 시작을 거부.
+- 체인당 reader 하나: indexer는 `chain_id`를 key로 `pg_try_advisory_lock`을 전용 커넥션에서 잡고, 살아 있는 동안 계속 쥠. 블록당 트랜잭션은 모두 그 커넥션에서 돌리므로 커넥션이 끊기면 트랜잭션도 끝남. lock을 못 잡은 프로세스는 그 체인을 읽지 않음.
+- `checkout_contracts`: 엔진 공용, `app_id` 없음. 컬럼은 `chain_id`, `address` `bytea(20)`, `signer` `bytea(20)`, `deployed_block`, `code_hash` `bytea(32)`(runtime 코드의 기대 `keccak256`), `verified_at`(확인 통과 전까지 null), `retired_at`(retire 전까지 null). UNIQUE (`chain_id`, `address`), 그리고 `verified_at IS NOT NULL AND retired_at IS NULL` 조건의 `chain_id` partial unique index로 체인마다 사용 중인 컨트랙트는 최대 하나. 새 행은 `verified_at` null로 insert. 그다음 엔진이 부팅 확인(`SIGNER()`와 `hashOrderTerms(probe)`가 엔진 값과 같은지)을 돌리고, 두 제공자를 통해 `keccak256(eth_getCode(address))`를 `code_hash`와 비교. 통과하면 한 트랜잭션에서 새 행의 `verified_at`과 옛 행의 `retired_at`을 채움. 사용을 시작하려는 행은 `retired()`도 false여야 함. 시작할 때 사용 중인 행에 두 확인을 다시 실행하고, 하나라도 실패하면 시작을 거부. 시작할 때 그 행의 `retired()`가 true이면 엔진은 멈추지 않음. `retired_at`을 채우고 알린 뒤, 그 체인에 사용 중인 행이 없는 상태로 시작. 그래서 새 행이 확인을 통과할 때까지 order 생성은 거부. indexer의 로그 요청은 `OrderPaid`와 함께 `Retired` topic도 요청. 어떤 행에서 `Retired` 로그가 나오면 같은 블록 트랜잭션에서 `retired_at`이 아직 null일 때 채우고 알림. 그래서 `retired_at`을 쓰는 곳은 셋: 컨트랙트 교체, `Retired` 로그, 시작할 때의 확인. `orders.checkout_contract_id`는 NOT NULL FK, 서명할 때 채움. order 생성은 토큰 체인의 사용 중인 행을 쓰고, 없으면 거부. 미검증: runtime 코드 안에 immutable 값(signer, OpenZeppelin EIP712가 캐시하는 chain id, 컨트랙트 주소, domain separator)이 들어 있으므로, 기대 해시는 릴리스의 컴파일된 코드에 이 배포의 값을 채워 넣어 만들어야 함.
+- `wallet_links`: UNIQUE (`app_id`, `user_id`). 다시 연결하면 주소와 `proven_at`을 upsert하고, 같은 트랜잭션에서 `wallet_linked` 메시지를 insert. `wallet_linked` 행에는 order가 없으므로 `messages.order_id`는 nullable.
+- `link_pages`: `app_id`, `user_id`, 페이지 토큰의 hash, `expires_at`, `used_at`. 페이지를 쓸 때 `UPDATE ... SET used_at = now() WHERE used_at IS NULL AND expires_at > now()`를 실행하고 바뀐 행이 정확히 하나인지 확인. `wallet_links` upsert와 같은 트랜잭션.
 - 체인 위 order ID: `bytes16`, UUID 16바이트 그대로([ADR 0003](adr/0003-bytes16-onchain-order-id.ko.md)). Rust 테스트와 Foundry 테스트가 같은 고정 EIP-712 digest 테스트 벡터를 공유.
-- 상태 전이 함수는 순수 함수 `fn(OrderStatus, ChainFact) -> Result<OrderStatus, IllegalTransition>`, 위 전이 표 전체에 대한 테스트.
+- 상태 전이 함수는 순수 함수 `fn(OrderStatus, ChainFact) -> Result<Outcome, IllegalTransition>`. `ChainFact`는 grid의 사실 a부터 g까지 일곱 가지. `Outcome`은 새 상태, 변화 없음, 또는 알림이나 `duplicate_payment` 메시지나 `payment_held` 메시지가 붙은 변화 없음. 위 grid의 모든 칸을 테스트.

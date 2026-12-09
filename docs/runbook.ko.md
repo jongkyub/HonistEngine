@@ -1,0 +1,38 @@
+# HonistEngine V1 운영자 runbook
+
+영어 버전: [runbook.md](runbook.md)
+
+USDC가 움직이지 않을 때, 노드 제공자에 문제가 생겼을 때, 서명 키가 샜을 때, 컨트랙트 버그가 나왔을 때, 엔진이 알림을 보낼 때 운영자가 보는 것과 할 일 정리. [requirements.ko.md](requirements.ko.md)와 [data-model.ko.md](data-model.ko.md) 기반. 어느 경우든 엔진은 돈을 옮기지 않음. 엔진이 하는 일은 체인 읽기, 메시지 보류나 발송, 알림뿐.
+
+## 운영자가 마주치는 상황과 할 일
+
+| 상황 | 운영자가 보는 것 | 운영자가 할 일 |
+|---|---|---|
+| Circle이 USDC를 pause | 결제 방식과 상관없이 모든 결제가 revert되고, order는 결제 없이 만료. USDC 컨트랙트가 pause 상태라고 응답. | 개발자들에게 알림. pause 중에는 엔진이 할 수 있는 일이 없고 결제 컨트랙트에는 잘못이 없으므로 그대로 둠. Circle이 pause를 풀면 앱이 새 order를 만듦. |
+| Circle이 결제 컨트랙트를 blacklist에 올림 | 그 컨트랙트를 거치는 모든 결제가 revert. USDC 컨트랙트가 결제 컨트랙트 주소를 blacklist에 있다고 응답. | 새 결제 컨트랙트를 배포하고 행을 추가. 엔진이 쓰기 전에 그 행을 확인하고, 새 order는 새 컨트랙트로 감. blacklist에 오른 컨트랙트의 열린 order는 deadline에 만료. |
+| Circle이 payout 지갑을 blacklist에 올림 | 그 앱의 모든 구매가 revert. 송금은 영향 없음. USDC 컨트랙트가 payout 지갑을 blacklist에 있다고 응답. | 개발자에게 알림. 개발자가 새 payout 지갑을 증명하고 운영자가 바꿈. 그러면 결제 페이지가 옛 지갑으로 가는 열린 구매를 거부하고, 그 order는 만료. |
+| Circle이 유저 지갑을 blacklist에 올림 | 그 지갑에서 나가는 결제가 revert. 받는 유저의 연결 지갑이면 그 지갑으로 가는 송금도 revert. | 엔진에서 할 일 없음. payer는 다른 지갑으로 결제하면 됨. 받는 유저는 새 지갑을 연결하고, 결제 페이지가 옛 지갑으로 가는 열린 송금을 거부. |
+| 두 노드 제공자의 답이 다르거나 한쪽에 연결이 안 됨 | 알림. `paid`, `finalized`, `expired` 메시지가 보류됨. | 알림이 가리키는 높이의 블록을 두 제공자와 제3의 출처에서 비교. 틀렸거나 죽은 제공자를 배포 설정에서 바꾸고 엔진을 재시작. 그러면 보류된 메시지가 나감. |
+| 서명 키가 샜거나 결제 컨트랙트에서 버그가 나옴 | 키 유출: order ID 사용됨 알림, 아는 order ID가 다른 결제 컨트랙트에 나타남 알림, 모르는 order ID 알림, 또는 키 서비스의 감사 로그에 모르는 서명 요청. 버그: 늦은 결제, 중복 결제, 토큰 전송 없음 알림. | 서명 키로 그 컨트랙트의 retire 스위치를 바로 켬. 엔진이 retire 이벤트를 읽으면 행을 retire로 표시하고, 체인에서 retire됨 알림을 보냄. 키 유출이면 키 서비스에서 새 키를 만듦. 새 키나 수정된 코드로 새 컨트랙트를 배포하고 행을 추가. 옛 컨트랙트의 열린 order는 revert되고 만료되며, 앱이 새 order를 만듦. 이미 맞춰진 결제는 그대로 인정. |
+| 알림: deadline 뒤의 늦은 결제 | waiting이나 expired이던 order가 맞는 결제 때문에 paid로 바뀜. 그 결제의 블록 시간은 deadline을 지났음. 앱은 `paid`를 받음. | 결제는 진짜이므로 앱은 평소대로 지급. 컨트랙트가 거부했어야 하는 결제이므로 컨트랙트 버그 행을 따름. |
+| 알림: order ID가 다른 조건으로 쓰임 | 그 order의 결제 컨트랙트에서 safe 블록 안의 결제가 아는 order ID를 다른 조건으로 담고 있음. 앱은 이유가 order ID 사용됨인 `expired`를 받음. | 엔진이 저장한 적 없는 조건에 누군가 서명한 것. 서명 키가 샌 것으로 보고 키 유출 행을 따름. |
+| 알림: 아는 order ID가 다른 결제 컨트랙트에 나타남 | 한 결제 컨트랙트의 결제 기록이 다른 컨트랙트로 서명된 order의 ID를 담고 있음. 바뀐 것은 없고 order는 여전히 결제 가능. | 엔진이 저장한 적 없는 조건에 누군가 서명한 것. 서명 키가 샌 것으로 보고 키 유출 행을 따름. |
+| 알림: 중복 결제 | paid나 finalized인 order에 두 번째 맞는 결제가 나타남. 앱은 두 결제를 모두 담은 `duplicate_payment`를 받음. | 개발자가 두 결제 중 하나를 직접 환불. 컨트랙트가 order 하나를 두 번 받은 것이므로 컨트랙트 버그 행을 따름. |
+| 알림: 모르는 order ID의 결제 | DB에 없는 order ID를 담은 결제 기록. 엔진이 폴링 때마다 다시 맞춰 봄. | DB를 오래된 백업으로 복구했는지 확인. 그랬다면 빠진 order 행을 되살리고, 다음 폴링이 맞춰 줌. 아니라면 엔진이 저장한 적 없는 조건에 누군가 서명한 것이므로 키 유출 행을 따름. |
+| 알림: 불가능한 상태 이벤트 | order 상태 grid가 불가로 표시한 체인 사실이 들어옴. 상태는 바뀌지 않았고 이벤트는 order 이력에 있음. | order 이력과 그 결제 기록을 읽고, 그 내용으로 엔진 버그를 보고. |
+| 알림: finalized 블록이 바뀜 | finalized된 결제의 블록이 바뀌었거나, reorg 때 거슬러 올라가다가 finalized 블록 위에서 갈라진 지점을 못 찾음. 엔진이 그 체인 읽기를 멈춤. | 그 높이의 블록을 두 제공자와 제3의 출처에서 비교. 제공자가 틀렸으면 바꾸고 재시작. Base가 실제로 finalized 블록을 바꿨으면 엔진을 멈춘 채로 두고 Base의 공식 공지를 따름. |
+| 알림: 결제 이벤트에 토큰 전송이 없음 | 결제 컨트랙트의 결제 기록이 있는데 같은 트랜잭션에 맞는 USDC 전송이 없음. order는 paid가 아니고, 그 기록이 남아 있는 동안 deadline 이유로 만료되지도 않음. 앱은 `payment_held`를 받음. | 트랜잭션을 확인. 컨트랙트가 돈을 옮기지 않고 결제를 기록했거나, USDC가 수수료를 떼기 시작한 것. receiver(구매는 payout 지갑, 송금은 받는 유저의 지갑)에 실제로 들어온 금액을 개발자에게 알려서 개발자가 유저와 직접 정리하게 함. 컨트랙트 버그 행을 따름. |
+| 알림: 결제 컨트랙트가 체인에서 retire됨 | 엔진이 결제 컨트랙트의 retire 이벤트를 읽었거나 시작할 때 스위치가 켜져 있는 것을 보고 그 행을 retire로 표시. 사용 중이던 행이면, 새 컨트랙트 행이 사용을 시작할 때까지 엔진은 그 체인의 새 order를 거부. | 운영자가 직접 스위치를 켰다면 새 컨트랙트를 배포하고 행을 추가. 팀에서 아무도 켜지 않았다면 다른 사람이 서명 키를 갖고 있는 것. 키 유출 행을 따름. |
+| 알림: payer는 저장돼 있는데 결제 이벤트가 없음 | order의 deadline 시점에 결제 컨트랙트에는 그 order ID의 payer가 있는데, 컨트랙트 이벤트를 두 번 가져와도 그 order의 결제가 없음. order는 waiting으로 남음. | 다른 출처에서 그 order ID를 찾아봄. 거기에 결제 이벤트가 있으면 두 제공자가 모두 빠뜨린 것이므로 제공자를 바꾸고 재시작. 없으면 order ID와 함께 엔진 또는 컨트랙트 버그로 보고. |
+
+## 부록: 구현 메모 (Claude 참고용)
+
+- USDC pause와 blacklist, 2026-12-09 KST(2026-12-08 17:31 UTC) Base Sepolia에서 확인. USDC `0x036CbD53842c5426634e7929541eC2318f3dCF7e`, `https://sepolia.base.org`로 읽기 전용 `eth_call`, `latest` 블록 기준(시작 시 69146236):
+  - `paused()`(`0x5c975abb`)는 `false`. `pauser()`와 `blacklister()`는 설정된 주소(`0xab7d…4798`, `0xc8fb…34b1`)를 돌려줌.
+  - `isBlacklisted(address)`(`0xfe575a87`)는 zero address에 `false`, USDC proxy 자기 주소에 `true`.
+  - 금액 0으로, blacklist 주소에서 나가는 `transfer`, 그 주소로 가는 `transfer`, 그 주소가 spender인 `transferFrom`(결제에서 결제 컨트랙트 자리)은 모두 `Blacklistable: account is blacklisted`로 revert. blacklist에 없는 두 주소 사이의 같은 호출은 `true`.
+  - blacklist에 없는 caller의 `approve(blacklisted, 5)`는 `true`. blacklist에 오른 spender에게 한 승인은 성공하지만 절대 쓸 수 없음.
+  - 모르는 selector는 revert하므로, 값이 돌아오면 그 함수가 있다는 뜻.
+- Circle 문서: `circlefin/stablecoin-evm`의 `doc/tokendesign.md`(https://github.com/circlefin/stablecoin-evm/blob/master/doc/tokendesign.md), "Blacklisting"과 "Pausing" 절, 2026-12-09 읽음. blacklist에 오른 주소는 토큰을 전송할 수 없음. FiatToken v2.2부터는 `approve`, `increaseAllowance`, `decreaseAllowance`, `permit`은 여전히 호출 가능. 컨트랙트가 pause되면 모든 전송, mint, burn, minter 추가가 막힘. blacklist 변경, role 변경, 업그레이드는 계속 동작. 같은 repo 소스에서 `whenNotPaused`는 `Pausable: paused`로 revert하고 `transfer`, `transferFrom`, `approve`, `permit`에 걸려 있으며, `transferFrom`은 `msg.sender`, `from`, `to`에 `notBlacklisted`를 확인.
+- 체인에서 확인하지 못한 것: pause 상태의 revert(USDC가 pause 상태가 아니라서 볼 수 없었음). Base Sepolia proxy 뒤의 FiatToken 버전은 읽지 않았고, `approve` 결과로 v2.2 이상이라고 추정.
+- 각 행 뒤의 이름: 제공자 endpoint `RPC_URL_PRIMARY`, `RPC_URL_SECONDARY`. 컨트랙트 행은 `checkout_contracts`(`verified_at`, `retired_at`). 키 서비스 감사 로그는 AWS KMS의 경우 AWS CloudTrail.
