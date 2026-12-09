@@ -28,3 +28,12 @@ check-vectors:
     cp test-vectors/generate.sh test-vectors/checkout.inputs.json "$copy"
     "$copy/generate.sh" >/dev/null
     diff -u test-vectors/checkout.json "$copy/checkout.json"
+
+# Signs the test-vector digests through a real AWS KMS key, checks every signature through
+# `OrderSigner`, and prints the median and slowest time of 21 signing calls. Needs
+# HONIST_KMS_KEY_ID, the id or ARN of an ECC_SECG_P256K1 SIGN_VERIFY key, and the credentials and
+# region the AWS SDK's default chain finds. Not part of `just check`, because it needs an AWS account
+# and each run makes 21 billed signing requests.
+[doc('Signs the test vectors through a real AWS KMS key; needs HONIST_KMS_KEY_ID and makes 21 billed requests')]
+check-kms-live:
+    cargo test -p honist-keys --locked --test signing_key kms_live -- --ignored --nocapture
