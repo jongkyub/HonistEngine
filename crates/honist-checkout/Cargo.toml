@@ -1,0 +1,23 @@
+[package]
+name = "honist-checkout"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `k256` gives `Signature::recover_address_from_prehash`, which `OrderSigner` checks every signature with.
+alloy-primitives = { version = "1", features = ["k256"] }
+alloy-signer = "2"
+alloy-sol-types = "1"
+thiserror = "2"
+uuid = { version = "1", features = ["v7"] }
+
+[dev-dependencies]
+alloy-signer-local = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true
