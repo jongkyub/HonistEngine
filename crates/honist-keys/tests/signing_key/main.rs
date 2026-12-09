@@ -177,13 +177,19 @@ async fn assert_signs_retire(signer: &OrderSigner) {
     );
 }
 
-/// The error's text, its `Debug` form, and the text of every error under it.
+/// The error's text, its `Debug` form, its pretty `Debug` form (`{:#?}`), and the same three texts
+/// of every error under it.
 fn error_texts(error: &OpenKeyError) -> String {
-    let mut texts = vec![error.to_string(), format!("{error:?}")];
+    let mut texts = vec![
+        error.to_string(),
+        format!("{error:?}"),
+        format!("{error:#?}"),
+    ];
     let mut source = error.source();
     while let Some(inner) = source {
         texts.push(inner.to_string());
         texts.push(format!("{inner:?}"));
+        texts.push(format!("{inner:#?}"));
         source = inner.source();
     }
     texts.join("\n")
@@ -210,6 +216,40 @@ fn assert_no_secret(vectors: &Vectors, text: &str) {
     for passphrase in PASSPHRASES {
         assert_no_run_of(text, passphrase, "a key file passphrase");
     }
+}
+
+/// The fewest bytes of a file that error text must not hold in a row. Four bytes are eight hex
+/// digits, as many characters as `SECRET_WINDOW`.
+const BYTE_RUN: usize = 4;
+
+/// True when `text` holds `BYTE_RUN` bytes in a row of `bytes`, written as hex digits (in either
+/// letter case, with or without a `0x` before each byte) or as decimal numbers (with or without
+/// leading zeros up to three digits), and separated by anything or by nothing: the check reads
+/// only the hex digits, or only the decimal digits, of `text`.
+fn holds_byte_run(text: &str, bytes: &[u8]) -> bool {
+    let hex_digits: String = text
+        .to_lowercase()
+        .replace("0x", "")
+        .chars()
+        .filter(char::is_ascii_hexdigit)
+        .collect();
+    let decimal_digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    bytes.windows(BYTE_RUN).any(|run| {
+        let hex: String = run.iter().map(|byte| format!("{byte:02x}")).collect();
+        let decimal: String = run.iter().map(u8::to_string).collect();
+        let padded: String = run.iter().map(|byte| format!("{byte:03}")).collect();
+        hex_digits.contains(&hex)
+            || decimal_digits.contains(&decimal)
+            || decimal_digits.contains(&padded)
+    })
+}
+
+/// Fails when `text` holds `BYTE_RUN` bytes in a row of the file `bytes`, as hex or as decimal.
+fn assert_no_byte_run(text: &str, bytes: &[u8]) {
+    assert!(
+        !holds_byte_run(text, bytes),
+        "{text:?} holds {BYTE_RUN} bytes in a row of the key file"
+    );
 }
 
 /// A string value of a key file, with the name of the field that holds it.
@@ -339,11 +379,16 @@ mod key_file {
         dir
     }
 
+    /// Writes `bytes` as `key.json` in a directory of its own named `name`.
+    fn write_bytes(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = test_dir(name).join("key.json");
+        std::fs::write(&path, bytes).expect("write key file");
+        path
+    }
+
     /// Writes `text` as `key.json` in a directory of its own named `name`.
     fn write_file(name: &str, text: &str) -> PathBuf {
-        let path = test_dir(name).join("key.json");
-        std::fs::write(&path, text).expect("write key file");
-        path
+        write_bytes(name, text.as_bytes())
     }
 
     /// The scrypt fixture with `edit` applied to its JSON.
@@ -450,10 +495,12 @@ mod key_file {
         }
     }
 
-    /// Checks the `to_string()` text, the `Debug` text, and the missing `source()` of `error`.
-    fn assert_exact_texts(error: &OpenKeyError, to_string: &str, debug: &str) {
+    /// Checks the `to_string()` text, the `Debug` text, the pretty `Debug` text (`{:#?}`), and the
+    /// missing `source()` of `error`.
+    fn assert_exact_texts(error: &OpenKeyError, to_string: &str, debug: &str, pretty: &str) {
         assert_eq!(error.to_string(), to_string);
         assert_eq!(format!("{error:?}"), debug);
+        assert_eq!(format!("{error:#?}"), pretty);
         assert!(error.source().is_none(), "{:?}", error.source());
     }
 
@@ -478,6 +525,7 @@ mod key_file {
             &error,
             &format!("cannot read key file {missing}: entity not found"),
             &format!("KeyFileUnreadable {{ path: {missing:?}, kind: NotFound }}"),
+            &format!("KeyFileUnreadable {{\n    path: {missing:?},\n    kind: NotFound,\n}}"),
         );
 
         // A file that holds TOML, not JSON, is not a key file.
@@ -486,6 +534,7 @@ mod key_file {
             &error,
             "Cargo.toml is not a Web3 Secret Storage key file",
             "NotKeyFile { path: \"Cargo.toml\" }",
+            "NotKeyFile {\n    path: \"Cargo.toml\",\n}",
         );
 
         let scrypt = format!("{FIXTURES_DIR}/scrypt.json");
@@ -494,6 +543,7 @@ mod key_file {
             &error,
             &format!("the passphrase is wrong or key file {scrypt} is damaged"),
             &format!("KeyFileWrongPassphraseOrDamaged {{ path: {scrypt:?} }}"),
+            &format!("KeyFileWrongPassphraseOrDamaged {{\n    path: {scrypt:?},\n}}"),
         );
     }
 
@@ -511,7 +561,81 @@ mod key_file {
             &error,
             &format!("the passphrase is wrong or key file {shown} is damaged"),
             &format!("KeyFileWrongPassphraseOrDamaged {{ path: {path:?} }}"),
+            &format!("KeyFileWrongPassphraseOrDamaged {{\n    path: {path:?},\n}}"),
         );
+    }
+
+    /// 32 bytes that are not UTF-8: the first, 0xFF, starts no UTF-8 character. Every byte is 0x80
+    /// or more, so each is two hex digits and three decimal digits, and all 32 differ, so a run of
+    /// them is one run of the file and no other.
+    const NOT_UTF8_KEY_FILE: [u8; 32] = [
+        0xFF, 0xA7, 0x91, 0xD4, 0xB8, 0x83, 0xE2, 0x9C, 0xC6, 0xF1, 0x8A, 0xBD, 0xA3, 0xE9, 0x95,
+        0xCD, 0xB1, 0x87, 0xFA, 0xD8, 0x9E, 0xC4, 0xA9, 0xEB, 0x82, 0xF6, 0xBF, 0xD1, 0x9A, 0xC8,
+        0xAE, 0xE7,
+    ];
+
+    /// A key file of raw bytes that are not UTF-8 gives the error of any other file that is no key
+    /// file, `NotKeyFile`, with its path and nothing of the file: no text of the error holds a run
+    /// of the file's bytes, as hex or as decimal numbers. `eth-keystore` fails here on reading the
+    /// file as text, before it parses any JSON.
+    #[tokio::test]
+    async fn a_key_file_that_is_not_utf8_has_exactly_this_error() {
+        let vectors = Vectors::load();
+        assert!(String::from_utf8(NOT_UTF8_KEY_FILE.to_vec()).is_err());
+        let path = write_bytes("key-file-not-utf8", &NOT_UTF8_KEY_FILE);
+        let shown = path.display();
+        let error = refused_at(&vectors, path.clone(), SCRYPT_PASSPHRASE).await;
+        assert_exact_texts(
+            &error,
+            &format!("{shown} is not a Web3 Secret Storage key file"),
+            &format!("NotKeyFile {{ path: {path:?} }}"),
+            &format!("NotKeyFile {{\n    path: {path:?},\n}}"),
+        );
+        let texts = error_texts(&error);
+        assert_no_byte_run(&texts, &NOT_UTF8_KEY_FILE);
+        assert_no_secret(&vectors, &texts);
+    }
+
+    /// `holds_byte_run` finds a run of exactly `BYTE_RUN` bytes of the file, at its start, in its
+    /// middle, and at its end, in each way an error text could write it, and finds none of
+    /// `BYTE_RUN - 1` bytes.
+    #[test]
+    fn the_byte_run_check_sees_a_run_of_the_file_as_hex_or_as_decimal() {
+        let bytes = NOT_UTF8_KEY_FILE;
+        let starts = [0, 13, bytes.len() - BYTE_RUN];
+        for start in starts {
+            let run = &bytes[start..start + BYTE_RUN];
+            let hex: String = run.iter().map(|byte| format!("{byte:02x}")).collect();
+            let decimals: Vec<String> = run.iter().map(u8::to_string).collect();
+            let texts = [
+                format!("path {hex}"),
+                format!("path {}", hex.to_uppercase()),
+                format!(
+                    "path 0x{}",
+                    run.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<Vec<_>>()
+                        .join("0x")
+                ),
+                format!("path {run:x?}"),
+                format!("path {run:?}"),
+                format!("path {}", decimals.join(" ")),
+                format!("path {}", decimals.join(",")),
+                format!("path {}", decimals.join("")),
+            ];
+            for text in texts {
+                assert!(holds_byte_run(&text, &bytes), "start {start}: {text}");
+            }
+            let short = &run[..BYTE_RUN - 1];
+            let short_hex: String = short.iter().map(|byte| format!("{byte:02x}")).collect();
+            for text in [short_hex, format!("{short:?}")] {
+                assert!(!holds_byte_run(&text, &bytes), "start {start}: {text}");
+            }
+        }
+        assert!(!holds_byte_run(
+            "path a Web3 Secret Storage key file",
+            &bytes
+        ));
     }
 
     #[tokio::test]
