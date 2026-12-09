@@ -1,0 +1,340 @@
+//! The HTTP API for app servers (`docs/requirements.md`, items 1, 2, 4, and 11): API keys,
+//! purchase order creation with a request id, order lookup, and a user's orders.
+//!
+//! `router` builds the routes from their state. Reading settings and binding a port belong to the
+//! engine's binary. Every request runs as `honist_http` in transactions begun for the app its API
+//! key names, so the database shows it that app's rows only
+//! (`docs/adr/0002-row-level-security-on-http-path-only.md`).
+//!
+//! An order's signature leaves the engine only in a reply sent after the transaction that stored
+//! the order has committed, and every order reply is read back from the stored row.
+
+mod key;
+mod refusal;
+mod request;
+mod store;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use alloy_primitives::{Address, B256, hex};
+use axum::extract::rejection::{PathRejection, QueryRejection};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use honist_checkout::{ChainId, Deadline, OrderId, OrderSigner, OrderTerms, SignOrderError};
+use honist_db::{AppId, HttpPool};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
+
+use key::authenticate;
+use refusal::{Refusal, internal};
+use request::{Purchase, RequestId, UserId};
+use store::{NewPurchase, StoredOrder};
+
+/// The most orders one page of a user's orders holds.
+pub const ORDERS_PAGE_SIZE: u16 = 50;
+
+/// What the routes need.
+pub struct ApiState {
+    pub pool: HttpPool,
+    /// The key of the checkout contract in use. An order is created only when this signer's
+    /// deployment is that contract's row: chain, address, and signer all equal.
+    pub signer: OrderSigner,
+    /// A new order's deadline is the newest stored block's time plus this, in whole seconds.
+    pub order_lifetime: Duration,
+    /// The checkout page's address. An order's link is this, then the app id, then the order id.
+    pub checkout_page_base: String,
+}
+
+struct Api {
+    pool: HttpPool,
+    signer: OrderSigner,
+    order_lifetime_seconds: u64,
+    checkout_page_base: String,
+}
+
+pub fn router(state: ApiState) -> Router {
+    let api = Api {
+        pool: state.pool,
+        signer: state.signer,
+        order_lifetime_seconds: state.order_lifetime.as_secs(),
+        checkout_page_base: state.checkout_page_base.trim_end_matches('/').to_owned(),
+    };
+    Router::new()
+        .route("/v1/orders", post(create_order))
+        .route("/v1/orders/{order_id}", get(get_order))
+        .route("/v1/users/{user_id}/orders", get(list_user_orders))
+        .method_not_allowed_fallback(method_not_allowed)
+        .fallback(not_found)
+        .with_state(Arc::new(api))
+}
+
+async fn not_found() -> Refusal {
+    Refusal::NotFound
+}
+
+async fn method_not_allowed() -> Refusal {
+    Refusal::MethodNotAllowed
+}
+
+/// A chain and an address on it.
+#[derive(Serialize)]
+struct OnChain {
+    chain_id: u64,
+    address: String,
+}
+
+/// The one order shape of every reply. Addresses are checksummed hex, and the amount is a string
+/// of decimal digits, never a JSON number.
+#[derive(Serialize)]
+struct OrderReply {
+    id: Uuid,
+    kind: String,
+    user_id: String,
+    token: OnChain,
+    amount: String,
+    receiver: String,
+    /// Unix seconds.
+    deadline: u64,
+    status: String,
+    request_id: String,
+    checkout_contract: OnChain,
+    signature: String,
+    checkout_url: String,
+    payer: Option<String>,
+    /// Unix seconds.
+    created_at: i64,
+}
+
+fn checksummed(address: Address) -> String {
+    address.to_checksum(None)
+}
+
+fn on_chain(chain_id: ChainId, address: Address) -> OnChain {
+    OnChain {
+        chain_id: chain_id.get(),
+        address: checksummed(address),
+    }
+}
+
+impl OrderReply {
+    fn new(api: &Api, app: AppId, order: StoredOrder) -> Self {
+        let id = order.id.as_uuid();
+        Self {
+            id,
+            kind: order.kind,
+            user_id: order.user_id,
+            token: on_chain(order.token_chain_id, order.token),
+            amount: order.amount.get().to_string(),
+            receiver: checksummed(order.receiver),
+            deadline: order.deadline.unix_seconds(),
+            status: order.status,
+            request_id: order.request_id,
+            checkout_contract: on_chain(order.contract_chain_id, order.contract),
+            signature: hex::encode_prefixed(&order.signature),
+            checkout_url: format!("{}/{}/{id}", api.checkout_page_base, app.as_uuid()),
+            payer: order.payer.map(checksummed),
+            created_at: order.created_at,
+        }
+    }
+}
+
+/// `POST /v1/orders`: creates a purchase order, or returns the one this request id created.
+///
+/// The API key is checked before the body is read, so a caller without a key cannot make the
+/// server buffer a body, and the body is read with no transaction open, so a slow body holds no
+/// database connection. Once the body has arrived, the key is checked again in the transaction
+/// the reads then run in, so the key is valid when the order's terms are read: the check and the
+/// reads run back to back on one connection, with no wait for the body or for a connection
+/// between them. A key replaced after that point, while the signer is called, is not checked a
+/// third time. The reads' transaction ends before the signer is called, so no transaction stays
+/// open while a cloud key service signs. The insert runs in a second, short transaction. The
+/// database checks the insert itself: it locks the checkout contract row and the app row until
+/// that transaction ends, so a retire or a payout wallet change committed after the reads makes
+/// the insert fail, and one that starts after the insert waits.
+async fn create_order(
+    State(api): State<Arc<Api>>,
+    request: Request,
+) -> Result<(StatusCode, Json<OrderReply>), Refusal> {
+    let (head, body) = request.into_parts();
+    let (app, key_check) = authenticate(&api.pool, &head.headers).await?;
+    key_check.rollback().await?;
+    let request_id = RequestId::from_headers(&head.headers)?;
+    let purchase = Purchase::read(body).await?;
+    let request_hash = purchase.request_hash();
+
+    let (_, mut reads) = authenticate(&api.pool, &head.headers).await?;
+    if let Some(stored) = store::order_by_request_id(&mut reads, app, &request_id).await? {
+        return created(&api, app, stored, request_hash);
+    }
+    let token = store::accepted_token(&mut reads, purchase.chain_id, purchase.token)
+        .await?
+        .ok_or(Refusal::TokenNotAccepted)?;
+    let contract = store::contract_in_use(&mut reads, purchase.chain_id)
+        .await?
+        .ok_or(Refusal::NoCheckoutContract)?;
+    let receiver = store::payout_wallet(&mut reads, app).await?;
+    let block = store::newest_block(&mut reads, purchase.chain_id)
+        .await?
+        .ok_or(Refusal::NoBlock)?;
+    reads.rollback().await?;
+
+    if *api.signer.deployment() != contract.deployment {
+        tracing::error!(
+            signer = ?api.signer.deployment(),
+            in_use = ?contract.deployment,
+            "the order signer is not for the checkout contract in use"
+        );
+        return Err(Refusal::SignerNotForContract);
+    }
+    let deadline = u64::try_from(block.time)
+        .ok()
+        .and_then(|time| time.checked_add(api.order_lifetime_seconds))
+        .map(Deadline::from_unix_seconds)
+        .ok_or_else(|| internal("deadline above 2^64 - 1", &block.time))?;
+    let terms = OrderTerms {
+        order_id: OrderId::new_v7(),
+        token: token.address,
+        amount: purchase.amount,
+        receiver,
+        deadline,
+    };
+    let signed = api.signer.sign_order(terms).await.map_err(sign_refusal)?;
+
+    let mut insert = api.pool.begin(app).await?;
+    store::insert_purchase(
+        &mut insert,
+        &NewPurchase {
+            app,
+            user_id: &purchase.user_id,
+            token_id: token.id,
+            contract_id: contract.id,
+            signed: &signed,
+            request_id: &request_id,
+            request_hash,
+            created_block: block.number,
+        },
+    )
+    .await
+    .map_err(insert_refusal)?;
+    // The order this request inserted, or, when no row was inserted, the one another request
+    // with the same request id stored first. The insert waited for that request to end.
+    let stored = store::order_by_request_id(&mut insert, app, &request_id)
+        .await?
+        .ok_or_else(|| internal("no order after the insert", &request_id.as_str()))?;
+    insert.commit().await.map_err(insert_refusal)?;
+    created(&api, app, stored, request_hash)
+}
+
+/// The reply for the order a request id created: refused when that order came from another
+/// request.
+fn created(
+    api: &Api,
+    app: AppId,
+    stored: StoredOrder,
+    request_hash: B256,
+) -> Result<(StatusCode, Json<OrderReply>), Refusal> {
+    if stored.request_hash != request_hash {
+        return Err(Refusal::RequestIdReused);
+    }
+    Ok((StatusCode::CREATED, Json(OrderReply::new(api, app, stored))))
+}
+
+fn sign_refusal(error: SignOrderError) -> Refusal {
+    match error {
+        SignOrderError::ReceiverIsCheckout(_) | SignOrderError::ReceiverIsToken(_) => {
+            Refusal::ReceiverRefused
+        }
+        SignOrderError::Sign(error) => {
+            tracing::error!(%error, "the order signer gave no signature");
+            Refusal::SignerFailed
+        }
+    }
+}
+
+/// The database's refusal of a new order, by the rule it names. Two orders with one terms digest
+/// (`orders_one_per_terms_digest`) cannot come from a fresh order id, so that is a fault.
+fn insert_refusal(error: sqlx::Error) -> Refusal {
+    let rule = error.as_database_error().and_then(|e| e.constraint());
+    match rule {
+        Some("orders_receiver_is_wallet") => Refusal::ReceiverRefused,
+        Some("orders_current_receiver") => Refusal::PayoutWalletChanged,
+        Some("orders_contract_in_use") => Refusal::NoCheckoutContract,
+        _ => internal("the order was not stored", &error),
+    }
+}
+
+/// `GET /v1/orders/{order_id}`: one order of the calling app. Another app's order and an id no
+/// order has get the same reply.
+async fn get_order(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    order_id: Result<Path<String>, PathRejection>,
+) -> Result<Json<OrderReply>, Refusal> {
+    let (app, mut tx) = authenticate(&api.pool, &headers).await?;
+    let id = order_id
+        .ok()
+        .and_then(|Path(id)| Uuid::try_parse(&id).ok())
+        .map(OrderId::from_uuid)
+        .ok_or(Refusal::OrderNotFound)?;
+    let order = store::order_by_id(&mut tx, app, id)
+        .await?
+        .ok_or(Refusal::OrderNotFound)?;
+    Ok(Json(OrderReply::new(&api, app, order)))
+}
+
+#[derive(Deserialize)]
+struct PageQuery {
+    before: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OrderPage {
+    orders: Vec<OrderReply>,
+    /// The `before` that gives the next page, or null on the last page.
+    next_before: Option<Uuid>,
+}
+
+/// `GET /v1/users/{user_id}/orders[?before={order_id}]`: the user's orders in the calling app,
+/// newest first, at most `ORDERS_PAGE_SIZE` per page.
+async fn list_user_orders(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    user_id: Result<Path<String>, PathRejection>,
+    page: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Json<OrderPage>, Refusal> {
+    let (app, mut tx) = authenticate(&api.pool, &headers).await?;
+    let Ok(Path(user_id)) = user_id else {
+        return Err(Refusal::InvalidUserId);
+    };
+    let user_id = UserId::parse(user_id)?;
+    let Ok(Query(page)) = page else {
+        return Err(Refusal::InvalidCursor);
+    };
+    let before = page
+        .before
+        .map(|id| Uuid::try_parse(&id).map(OrderId::from_uuid))
+        .transpose()
+        .map_err(|_| Refusal::InvalidCursor)?;
+    // One more than a page, to know whether another page follows.
+    let limit = i64::from(ORDERS_PAGE_SIZE) + 1;
+    let mut orders = store::user_orders(&mut tx, app, &user_id, before, limit).await?;
+    let page_size = usize::from(ORDERS_PAGE_SIZE);
+    let next_before = if orders.len() > page_size {
+        orders.truncate(page_size);
+        orders.last().map(|order| order.id.as_uuid())
+    } else {
+        None
+    };
+    Ok(Json(OrderPage {
+        orders: orders
+            .into_iter()
+            .map(|order| OrderReply::new(&api, app, order))
+            .collect(),
+        next_before,
+    }))
+}

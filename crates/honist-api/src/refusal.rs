@@ -1,0 +1,184 @@
+//! Every reply that is not an order: a status, a stable machine-readable code, and a plain
+//! message. No refusal carries a database error's text, a key, or a key's hash.
+
+use std::borrow::Cow;
+use std::fmt::Display;
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+
+use crate::request::{MAX_ID_LEN, MAX_PURCHASE_BODY_BYTES};
+
+#[derive(Debug)]
+pub enum Refusal {
+    /// No route has the request's path.
+    NotFound,
+    /// A route has the request's path, but not its method.
+    MethodNotAllowed,
+    /// A missing, malformed, unknown, or wrong API key. Every case gets the same reply.
+    Unauthorized,
+    MissingRequestId,
+    InvalidRequestId,
+    /// The body is longer than `MAX_PURCHASE_BODY_BYTES`.
+    BodyTooLarge,
+    /// The body is not the JSON of a purchase. Holds serde's account of where.
+    InvalidBody(String),
+    InvalidAmount,
+    InvalidUserId,
+    InvalidCursor,
+    /// No order of the calling app has this id, whether another app's order has it or none has.
+    OrderNotFound,
+    TokenNotAccepted,
+    RequestIdReused,
+    /// The receiver is a checkout contract or a token contract.
+    ReceiverRefused,
+    /// The app's payout wallet changed after the order's terms were read, so the database
+    /// refused terms that pay the old one. The same request sent again pays the new one.
+    PayoutWalletChanged,
+    NoCheckoutContract,
+    NoBlock,
+    /// The signer is for a deployment other than the checkout contract in use.
+    SignerNotForContract,
+    SignerFailed,
+    /// A fault of the engine. The cause is in the log, not in the reply.
+    Internal,
+}
+
+#[derive(Serialize)]
+struct RefusalBody {
+    code: &'static str,
+    message: Cow<'static, str>,
+}
+
+impl Refusal {
+    fn parts(self) -> (StatusCode, &'static str, Cow<'static, str>) {
+        match self {
+            Self::NotFound => (
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "no route has this path".into(),
+            ),
+            Self::MethodNotAllowed => (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method_not_allowed",
+                "this path does not take this method".into(),
+            ),
+            Self::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "the API key is missing or not valid".into(),
+            ),
+            Self::MissingRequestId => (
+                StatusCode::BAD_REQUEST,
+                "missing_request_id",
+                "the Idempotency-Key header must carry the request id".into(),
+            ),
+            Self::InvalidRequestId => (
+                StatusCode::BAD_REQUEST,
+                "invalid_request_id",
+                format!(
+                    "the request id must be one Idempotency-Key header of 1 to {MAX_ID_LEN} bytes \
+                     with no control characters"
+                )
+                .into(),
+            ),
+            Self::BodyTooLarge => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                format!("the body must be at most {MAX_PURCHASE_BODY_BYTES} bytes").into(),
+            ),
+            Self::InvalidBody(detail) => (StatusCode::BAD_REQUEST, "invalid_body", detail.into()),
+            Self::InvalidAmount => (
+                StatusCode::BAD_REQUEST,
+                "invalid_amount",
+                "the amount must be a string of decimal digits from 1 to 2^256 - 1 in the token's \
+                 base units, with no sign, point, exponent, space, or leading zero"
+                    .into(),
+            ),
+            Self::InvalidUserId => (
+                StatusCode::BAD_REQUEST,
+                "invalid_user_id",
+                format!("the user id must be 1 to {MAX_ID_LEN} bytes with no control characters")
+                    .into(),
+            ),
+            Self::InvalidCursor => (
+                StatusCode::BAD_REQUEST,
+                "invalid_cursor",
+                "before must be an order id".into(),
+            ),
+            Self::OrderNotFound => (
+                StatusCode::NOT_FOUND,
+                "order_not_found",
+                "the app has no order with this id".into(),
+            ),
+            Self::TokenNotAccepted => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "token_not_accepted",
+                "the engine does not accept this token on this chain".into(),
+            ),
+            Self::RequestIdReused => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "request_id_reused",
+                "this request id already created an order for another request".into(),
+            ),
+            Self::ReceiverRefused => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "receiver_refused",
+                "the app's payout wallet cannot receive this order".into(),
+            ),
+            Self::PayoutWalletChanged => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "payout_wallet_changed",
+                "the app's payout wallet changed while the order was created; send the request \
+                 again with the same request id"
+                    .into(),
+            ),
+            Self::NoCheckoutContract => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_checkout_contract",
+                "no checkout contract is in use on the token's chain".into(),
+            ),
+            Self::NoBlock => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no_block",
+                "the engine has stored no block of the token's chain yet".into(),
+            ),
+            Self::SignerNotForContract => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "signer_not_for_contract",
+                "the engine's signing key is not the key of the checkout contract in use".into(),
+            ),
+            Self::SignerFailed => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "signer_failed",
+                "the engine's signing key gave no signature".into(),
+            ),
+            Self::Internal => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "the engine failed; send the request again with the same request id".into(),
+            ),
+        }
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let (status, code, message) = self.parts();
+        (status, Json(RefusalBody { code, message })).into_response()
+    }
+}
+
+/// Logs a fault the caller cannot act on and gives the reply that hides it.
+pub fn internal(what: &str, error: &dyn Display) -> Refusal {
+    tracing::error!(%error, "{what}");
+    Refusal::Internal
+}
+
+impl From<sqlx::Error> for Refusal {
+    fn from(error: sqlx::Error) -> Self {
+        internal("database error", &error)
+    }
+}

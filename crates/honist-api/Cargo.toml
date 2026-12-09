@@ -1,0 +1,40 @@
+[package]
+name = "honist-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-primitives = "1"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+getrandom = "0.4"
+honist-checkout = { path = "../honist-checkout" }
+honist-db = { path = "../honist-db" }
+# `LengthLimitError` tells a body over `MAX_PURCHASE_BODY_BYTES` from a body that failed to arrive.
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid"] }
+subtle = "2"
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1", features = ["serde", "v7"] }
+
+[dev-dependencies]
+# `k256` gives `Signature::recover_address_from_prehash`, which the tests check each signature with.
+alloy-primitives = { version = "1", features = ["k256"] }
+# A signing key the tests hold at a gate or make fail: `alloy_signer::Signer` is an
+# `async_trait`, over a `PrivateKeySigner`.
+alloy-signer = "2"
+alloy-signer-local = "2"
+async-trait = "0.1"
+futures-util = "0.3"
+honist-keys = { path = "../honist-keys" }
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

@@ -30,6 +30,14 @@ check-db-mutants:
 check-chain-mutants: db-up
     python3 -I crates/honist-chain/tests/mutate.py
 
+# Applies one wrong version of the honist-api source at a time and fails when a wrong version passes
+# the API tests (crates/honist-api/tests/mutate.py). Not part of `just check`: it builds a copy of
+# the workspace under target/api-mutants and runs the API tests once per wrong version against the
+# throwaway Postgres of `db-up`.
+[doc('Applies each wrong version of the honist-api source in turn and fails when the API tests still pass; takes about 14 minutes')]
+check-api-mutants: db-up
+    python3 -I crates/honist-api/tests/mutate.py
+
 [working-directory: 'contracts']
 check-contracts:
     forge fmt --check
