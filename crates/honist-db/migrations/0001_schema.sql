@@ -304,6 +304,10 @@ CREATE TABLE messages (
     )
 );
 
+-- The dispatcher's claim reads the undelivered messages that are due. Delivered rows stay in the
+-- table for good, so this index holds the undelivered ones only.
+CREATE INDEX messages_due_idx ON messages (next_attempt_at) WHERE delivered_at IS NULL;
+
 -- Checks that read other rows. Each check is one IF whose condition holds only for a refused row,
 -- followed by its RAISE, so the mutation script (tests/mutate.py) can remove each check alone.
 

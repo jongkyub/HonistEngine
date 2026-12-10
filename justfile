@@ -38,6 +38,14 @@ check-chain-mutants: db-up
 check-api-mutants: db-up
     python3 -I crates/honist-api/tests/mutate.py
 
+# Applies one wrong version of the honist-dispatch source or of the migration at a time and fails
+# when a wrong version passes the dispatch tests (crates/honist-dispatch/tests/mutate.py). Not part
+# of `just check`: it builds a copy of the workspace under target/dispatch-mutants and runs the
+# crate's tests once per wrong version against the throwaway Postgres of `db-up`.
+[doc('Applies each wrong version of the honist-dispatch source and of the migration in turn and fails when the dispatch tests still pass; takes about an hour')]
+check-dispatch-mutants: db-up
+    python3 -I crates/honist-dispatch/tests/mutate.py
+
 [working-directory: 'contracts']
 check-contracts:
     forge fmt --check
