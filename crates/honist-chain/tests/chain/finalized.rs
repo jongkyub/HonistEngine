@@ -57,6 +57,64 @@ async fn a_reorg_that_reaches_the_finalized_block_stops_the_reader_again_after_a
     }
 }
 
+/// The lowest stored block is the finalized block, and every stored block above it is replaced.
+/// The walk-back looks for a split point above the finalized block only and finds none, so the
+/// reader stops rather than replace the stored chain from its lowest block, the finalized one.
+#[tokio::test]
+async fn a_reorg_of_every_block_above_a_finalized_lowest_block_stops_the_reader() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, SLOTS_IN_AN_EPOCH).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    chain.anvil.mine(FINALIZED_LAG).await;
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    reader.poll().await.expect("poll");
+    let before = db.stored(CHAIN).await;
+    assert_eq!(before.first().expect("lowest").number, deployed);
+
+    chain.anvil.reorg(FINALIZED_LAG).await;
+    match reader.poll().await {
+        Err(ReaderError::FinalizedBlockReplaced { finalized, .. }) => {
+            assert_eq!(finalized, deployed);
+        }
+        other => panic!("expected the reader to stop, got {other:?}"),
+    }
+    assert_eq!(db.stored(CHAIN).await, before);
+    let raised = alerts.take_besides_emitter(emitter);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "finalized_block_replaced");
+}
+
+/// A provider whose finalized call answers null has no finalized block to give, which fails it
+/// for the poll: the walk-back never goes below a finalized block it does not know.
+#[tokio::test]
+async fn a_finalized_call_answered_with_null_holds_the_recovery_back() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, SLOTS_IN_AN_EPOCH).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    chain.anvil.mine(MINED).await;
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    reader.poll().await.expect("poll");
+    let before = db.stored(CHAIN).await;
+
+    // A reorg that replaces the finalized block.
+    chain.anvil.reorg(FINALIZED_LAG + 3).await;
+    chain.secondary.rewrite(|method, params, result| {
+        if method == "eth_getBlockByNumber" && params[0] == json!("finalized") {
+            *result = json!(null);
+        }
+    });
+    reader.poll().await.expect("poll");
+    assert_eq!(db.stored(CHAIN).await, before);
+    let raised = alerts.take_besides_emitter(emitter);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "provider_unreachable");
+    assert_eq!(raised[0].field("provider"), "secondary");
+}
+
 /// Without a finalized number from both providers, the reader does not know how far down a
 /// walk-back may go, so a reorg waits for both.
 #[tokio::test]

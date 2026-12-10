@@ -132,3 +132,52 @@ async fn a_failing_provider_raises_its_alert_without_its_url() {
         chain.secondary.pass();
     }
 }
+
+/// A provider that answers a block's log request with an error lacks that block for the poll:
+/// one warn event names the chain, the block, the provider, and the error, without a part of the
+/// URL, and no alert is raised.
+#[tokio::test]
+async fn a_failed_log_request_warns_once_without_the_url() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    let secondary = with_keys(&chain.secondary.url);
+    let endpoints =
+        Endpoints::new(with_keys(&chain.primary.url), secondary.clone()).expect("endpoints");
+    let mut reader = ChainReader::start(&db.worker, CHAIN, endpoints)
+        .await
+        .expect("start");
+    reader.poll().await.expect("poll");
+    let stored = db.stored(CHAIN).await;
+
+    let lacking = chain.anvil.emit(emitter, b"lacking").await;
+    chain.secondary.rewrite_answers(move |method, _, answer| {
+        if method == "eth_getLogs" {
+            *answer = json!({
+                "jsonrpc": "2.0",
+                "id": answer["id"].clone(),
+                "error": {"code": SERVER_ERROR_CODE, "message": format!("unknown block at {secondary}")},
+            });
+        }
+    });
+    reader.poll().await.expect("poll");
+    assert_eq!(db.stored(CHAIN).await, stored);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
+    let warnings = alerts.take_warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].name, "log_request_failed");
+    assert_eq!(warnings[0].field("chain"), CHAIN.get().to_string());
+    assert_eq!(warnings[0].field("number"), lacking.to_string());
+    assert_eq!(warnings[0].field("provider"), "secondary");
+    assert!(warnings[0].field("error").contains("unknown block at"));
+    for (field, text) in &warnings[0].fields {
+        assert_no_key(&format!("the warning's {field}"), text);
+    }
+
+    chain.secondary.pass();
+    reader.poll().await.expect("poll");
+    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+    assert_eq!(alerts.take_warnings(), vec![]);
+}

@@ -1,28 +1,34 @@
 //! The chain reader: one per chain, holding the chain's lock on a connection of its own, storing
-//! the fingerprint of every block both providers agree on, and recovering from reorgs.
+//! the fingerprint of every block both providers agree on with the block's payment records and
+//! the order changes they cause, and recovering from reorgs.
 
 use std::future::Future;
 
 use alloy_primitives::B256;
-use honist_checkout::ChainId;
+use honist_checkout::{ChainId, OrderId};
 use honist_db::{WorkerConnection, WorkerPool};
+use sqlx::PgConnection;
 
 use crate::alert::{Alert, Waited, raise};
 use crate::facts::{BlockFacts, agree};
+use crate::orders::{self, FinalizedDrop, Pending};
 use crate::provider::{Endpoints, Pair, Provider, ProviderError, ProviderName};
-use crate::store::{self, Contracts, Tip};
-use crate::{MAX_BLOCKS_PER_POLL, POLL_INTERVAL};
+use crate::store::{self, CHECK_START, CheckPosition, Contracts, Tip};
+use crate::{DATABASE_STEP_TIMEOUT, MAX_BLOCKS_PER_POLL, MAX_RECORDS_PER_CHECK, POLL_INTERVAL};
 
 /// Reads one chain. While it lives, no other reader of the chain can start.
 #[derive(Debug)]
 pub struct ChainReader {
     chain: ChainId,
     /// Holds the chain's lock for the reader's whole life. Every statement of the reader runs on
-    /// it, so a reader that lost its lock has lost its only way to write too.
-    conn: WorkerConnection,
+    /// it, so a reader that lost its lock has lost its only way to write too. `None` once a
+    /// database step ran out of `DATABASE_STEP_TIMEOUT`: the reader closed the connection.
+    conn: Option<WorkerConnection>,
     providers: Pair<Provider>,
     /// The blocks the current poll has raised `providers_disagree` for.
     disagreed: Vec<u64>,
+    /// Where the next check of every poll goes on from.
+    checked: CheckPosition,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +49,8 @@ pub enum StartError {
         provider: ProviderName,
         error: ProviderError,
     },
+    #[error("chain {chain}: taking the chain's lock did not end within {DATABASE_STEP_TIMEOUT:?}")]
+    DatabaseStepTimedOut { chain: u64 },
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
@@ -58,6 +66,20 @@ pub enum ReaderError {
         finalized: u64,
         tip: u64,
     },
+    #[error(
+        "chain {chain}: a reorg replaced the block of the payment record of finalized orders \
+         {orders:?}; the reader stored nothing of the recovery and stopped"
+    )]
+    FinalizedPaymentReplaced { chain: u64, orders: Vec<OrderId> },
+    #[error(
+        "chain {chain}: a database step ({waited}) did not end within {DATABASE_STEP_TIMEOUT:?}; \
+         the reader closed its connection and stopped"
+    )]
+    DatabaseStepTimedOut { chain: u64, waited: &'static str },
+    #[error(
+        "chain {chain}: the reader closed its connection after a database step ran out of time"
+    )]
+    Closed { chain: u64 },
     /// The database refused a statement or the connection is lost, and with it the chain's lock.
     #[error("the database refused a statement of the chain reader or lost its connection: {0}")]
     Database(#[from] sqlx::Error),
@@ -70,7 +92,8 @@ pub enum Polled {
     /// to the head both providers agree on, or it stopped at a lag, a disagreement, a failed
     /// provider, or a statement that waited too long for a lock.
     Idle,
-    /// The poll stored a full range of `MAX_BLOCKS_PER_POLL` blocks and the head is further on.
+    /// The poll stored a full range of `MAX_BLOCKS_PER_POLL` blocks and the head is further on,
+    /// or a checkout contract row or token row was added after the poll read the rows.
     Behind,
 }
 
@@ -108,6 +131,10 @@ enum Stop {
     /// A statement waited `LOCK_TIMEOUT` for a lock: the poll ends with an alert, and the next
     /// poll tries again.
     Waited(Waited),
+    /// The checkout contract rows or token rows are not the ones the poll's log requests named:
+    /// the poll ends without an alert, and the next poll starts at once and reads the blocks
+    /// again with the rows as they are.
+    RowsChanged,
     /// The reader must stop.
     Error(ReaderError),
 }
@@ -126,13 +153,41 @@ trait Statement<T> {
 impl<T> Statement<T> for Result<T, sqlx::Error> {
     fn waited(self, waited: Waited) -> Result<T, Stop> {
         self.map_err(|error| {
-            if store::is_lock_timeout(&error) {
+            if store::is_lock_wait(&error) {
                 Stop::Waited(waited)
             } else {
                 Stop::Error(error.into())
             }
         })
     }
+}
+
+/// A database step that did not end within `DATABASE_STEP_TIMEOUT`.
+struct OutOfTime;
+
+/// Runs one database step on `conn`: a read, or a transaction from its first statement to its
+/// commit. Every database step of the reader runs through here, so none outlasts
+/// `DATABASE_STEP_TIMEOUT`, which the reader measures itself and which therefore also holds for a
+/// connection that never answers. After `OutOfTime` the state of the connection is unknown, and
+/// the caller closes it.
+async fn bounded<T>(
+    conn: &mut PgConnection,
+    step: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
+) -> Result<Result<T, sqlx::Error>, OutOfTime> {
+    tokio::time::timeout(DATABASE_STEP_TIMEOUT, step(conn))
+        .await
+        .map_err(|_| OutOfTime)
+}
+
+/// How a write transaction ended.
+enum Written {
+    /// It committed. The alerts its changes raise.
+    Committed(Vec<Alert>),
+    /// It rolled back, because a reorg dropped the payment record of these finalized orders.
+    FinalizedDrops(Vec<FinalizedDrop>),
+    /// It stored nothing, because the checkout contract rows or token rows changed after the poll
+    /// read them.
+    RowsChanged,
 }
 
 /// How a walk-back ended.
@@ -161,7 +216,8 @@ fn linked(blocks: Vec<BlockFacts>, mut parent: Option<B256>) -> Vec<BlockFacts> 
 
 impl ChainReader {
     /// Takes the chain's lock on a connection of its own from `pool`, sets that session's
-    /// `lock_timeout`, and checks that both providers read `chain`.
+    /// `lock_timeout` and `client_connection_check_interval`, and checks that both providers
+    /// read `chain`.
     pub async fn start(
         pool: &WorkerPool,
         chain: ChainId,
@@ -173,18 +229,22 @@ impl ChainReader {
         let key = i64::try_from(chain.get())
             .map_err(|_| StartError::ChainIdTooLarge { chain: chain.get() })?;
         let mut conn = pool.detach().await?;
-        store::set_lock_timeout(&mut conn).await?;
         // A session-level lock, held until the connection ends. Postgres keeps this one-key lock
         // apart from the two-key transaction lock that the database's fingerprint checks take
         // (`docs/data-model.md`, appendix), so it never blocks the reader's own writes.
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
-            .fetch_one(&mut *conn)
-            .await?;
+        let locked: bool = bounded(&mut conn, async |conn| {
+            store::set_session_limits(&mut *conn).await?;
+            sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                .bind(key)
+                .fetch_one(conn)
+                .await
+        })
+        .await
+        .map_err(|OutOfTime| StartError::DatabaseStepTimedOut { chain: chain.get() })??;
         if !locked {
             return Err(StartError::AlreadyRunning { chain: chain.get() });
         }
-        let providers = endpoints.connect();
+        let providers = endpoints.connect(chain);
         for provider in [&providers.primary, &providers.secondary] {
             let reported = provider
                 .chain_id()
@@ -204,9 +264,10 @@ impl ChainReader {
         }
         Ok(Self {
             chain,
-            conn,
+            conn: Some(conn),
             providers,
             disagreed: Vec::new(),
+            checked: CHECK_START,
         })
     }
 
@@ -221,9 +282,12 @@ impl ChainReader {
         }
     }
 
-    /// Reads the head of both providers, then the stored tip's block again and the blocks after
-    /// it, and stores each block both providers agree on in a transaction of its own. When both
-    /// providers replaced a stored block, it recovers from the reorg instead.
+    /// Reads the chain's contract rows and the stored tip, then applies the payment records that
+    /// are not applied yet, from where the last poll's check stopped. Then reads the head of both
+    /// providers, then the stored tip's block again and the blocks after it, and stores each block
+    /// both providers agree on in a transaction of its own, with its payment records and the
+    /// order changes they cause. When both providers replaced a stored block, it recovers from
+    /// the reorg instead.
     ///
     /// A poll that stores no block raises the `reader_stalled` alert when the head of the
     /// provider further ahead is more than `MAX_BLOCKS_PER_POLL` blocks above the stored tip, one
@@ -234,63 +298,74 @@ impl ChainReader {
     /// in every poll until then.
     ///
     /// A statement that waits `LOCK_TIMEOUT` for a lock ends the poll with the `lock_timeout`
-    /// alert. The blocks stored before it stay stored.
+    /// alert. The blocks stored before it stay stored. A database step that runs out of
+    /// `DATABASE_STEP_TIMEOUT` stops the reader.
+    ///
+    /// Each write transaction, a block's or a recovery's, reads the checkout contract rows and
+    /// token rows again before it stores anything. When they are not the rows read at the start of
+    /// the poll, which named the addresses of the blocks' log requests, it stores nothing, and the
+    /// poll ends without an alert and leaves `Polled::Behind`, so the next poll reads the blocks
+    /// again with the new rows. A row that commits after that read can carry only orders signed
+    /// after it, whose payments lie in blocks produced after the blocks the poll had read by then.
     pub async fn poll(&mut self) -> Result<Polled, ReaderError> {
         self.disagreed.clear();
-        let polled = self.poll_once().await;
-        self.settle(polled, Polled::Idle)
-    }
-
-    /// The block facts both providers agree on for block `number`, read as a poll reads them,
-    /// with the checkout contract and token rows the database holds now. `None` when the chain
-    /// has no checkout contract row, or when a provider lacks the block, fails, or disagrees with
-    /// the other, or the read of the rows waited too long for a lock, which raises the alert a
-    /// poll raises.
-    pub async fn block_facts(&mut self, number: u64) -> Result<Option<BlockFacts>, ReaderError> {
-        self.disagreed.clear();
-        let facts = async {
-            let Some(contracts) = store::contracts(&mut self.conn, self.chain)
-                .await
-                .waited(Waited::ContractRows)?
-            else {
-                return Ok(None);
-            };
-            let Some(views) = self.both(|p| p.blocks(number, number, &contracts)).await else {
-                return Ok(None);
-            };
-            Ok(self.agreed(views).pop())
-        }
-        .await;
-        self.settle(facts, None)
-    }
-
-    /// The result of a poll or a read for the caller: `waited` when a statement waited too long
-    /// for a lock, after the alert.
-    fn settle<T>(&self, result: Result<T, Stop>, waited: T) -> Result<T, ReaderError> {
-        match result {
-            Ok(value) => Ok(value),
+        match self.poll_once().await {
+            Ok(polled) => Ok(polled),
             Err(Stop::Waited(statement)) => {
                 raise(&Alert::LockTimeout {
                     chain: self.chain,
                     waited: statement,
                 });
-                Ok(waited)
+                Ok(Polled::Idle)
             }
+            Err(Stop::RowsChanged) => Ok(Polled::Behind),
             Err(Stop::Error(error)) => Err(error),
+        }
+    }
+
+    /// Runs one database step on the reader's connection through [`bounded`]. A step that runs
+    /// out of time raises `database_step_timeout`, closes the connection, which ends the session
+    /// and so frees the chain's lock, and stops the reader.
+    async fn step<T>(
+        &mut self,
+        waited: Waited,
+        step: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>,
+    ) -> Result<T, Stop> {
+        let chain = self.chain;
+        let Some(conn) = self.conn.as_deref_mut() else {
+            return Err(ReaderError::Closed { chain: chain.get() }.into());
+        };
+        let result = bounded(conn, step).await;
+        match result {
+            Ok(result) => result.waited(waited),
+            Err(OutOfTime) => {
+                self.conn = None;
+                raise(&Alert::DatabaseStepTimeout { chain, waited });
+                Err(ReaderError::DatabaseStepTimedOut {
+                    chain: chain.get(),
+                    waited: waited.as_str(),
+                }
+                .into())
+            }
         }
     }
 
     async fn poll_once(&mut self) -> Result<Polled, Stop> {
         let chain = self.chain;
-        let Some(contracts) = store::contracts(&mut self.conn, chain)
-            .await
-            .waited(Waited::ContractRows)?
+        let Some(contracts) = self
+            .step(Waited::ContractRows, async |conn| {
+                store::contracts(conn, chain).await
+            })
+            .await?
         else {
             return Ok(Polled::Idle);
         };
-        let tip = store::tip(&mut self.conn, chain)
-            .await
-            .waited(Waited::StoredBlocks)?;
+        let tip = self
+            .step(Waited::StoredBlocks, async |conn| {
+                store::tip(conn, chain).await
+            })
+            .await?;
+        self.check().await?;
         let Some(heads) = self.both(Provider::head).await else {
             return Ok(Polled::Idle);
         };
@@ -311,6 +386,44 @@ impl ChainReader {
         Ok(progress.polled)
     }
 
+    /// The check of every poll: applies at most `MAX_RECORDS_PER_CHECK` live payment records that
+    /// are not applied, from where the last check stopped, in a transaction of its own, and
+    /// starts over from the first record once it reaches the last. A record whose order id was
+    /// unknown is applied here once its order row appears.
+    async fn check(&mut self) -> Result<(), Stop> {
+        let chain = self.chain;
+        let after = self.checked;
+        let limit = i64::from(MAX_RECORDS_PER_CHECK);
+        let (alerts, next) = self
+            .step(Waited::Records, async |conn| {
+                let mut tx = store::begin_write(conn).await?;
+                let records = store::unapplied(&mut tx, chain, after, limit).await?;
+                let next = match records.last() {
+                    Some(last) if records.len() == MAX_RECORDS_PER_CHECK as usize => (
+                        i64::try_from(last.0.block_number).unwrap_or(i64::MAX),
+                        i64::try_from(last.0.log_index).unwrap_or(i64::MAX),
+                    ),
+                    Some(_) | None => CHECK_START,
+                };
+                let pending: Vec<Pending> = records
+                    .into_iter()
+                    .map(|(record, block_time)| Pending {
+                        record,
+                        new: false,
+                        block_time,
+                    })
+                    .collect();
+                let mut alerts = Vec::new();
+                orders::apply_records(&mut tx, chain, &pending, &mut alerts).await?;
+                tx.commit().await?;
+                Ok((alerts, next))
+            })
+            .await?;
+        self.checked = next;
+        alerts.iter().for_each(raise);
+        Ok(())
+    }
+
     /// The part of a poll after the heads: reads from the stored tip up to the lower head and
     /// stores what both providers agree on, or recovers from a reorg.
     async fn advance(
@@ -319,6 +432,7 @@ impl ChainReader {
         tip: Option<Tip>,
         heads: Pair<u64>,
     ) -> Result<Progress, Stop> {
+        let chain = self.chain;
         let head = heads.primary.min(heads.secondary);
         // With a stored tip, the poll reads the tip's block again, or the head's block when a
         // provider's head is below the tip, and compares it with the stored hash at that height.
@@ -335,7 +449,7 @@ impl ChainReader {
         };
         let agreed = self.agreed(views);
         let Some(tip) = tip else {
-            return self.store_new(agreed, None, to, head).await;
+            return self.store_new(agreed, None, contracts, to, head).await;
         };
         let Some(first_hash) = agreed.first().map(|block| block.hash) else {
             return Ok(Progress::NONE);
@@ -343,11 +457,12 @@ impl ChainReader {
         let stored = if from == tip.number {
             Some(tip.hash)
         } else {
-            store::hashes(&mut self.conn, self.chain, from, from)
-                .await
-                .waited(Waited::StoredBlocks)?
-                .pop()
-                .flatten()
+            self.step(Waited::StoredBlocks, async |conn| {
+                store::hashes(conn, chain, from, from).await
+            })
+            .await?
+            .pop()
+            .flatten()
         };
         match stored {
             // Both providers hold the stored block at `from`. Below the tip, a provider lags.
@@ -363,7 +478,8 @@ impl ChainReader {
                 {
                     return self.recover(tip.number + 1, head, tip, contracts).await;
                 }
-                self.store_new(new, Some(tip.hash), to, head).await
+                self.store_new(new, Some(tip.hash), contracts, to, head)
+                    .await
             }
             Some(_) => self.recover(from, head, tip, contracts).await,
             // A provider's head is below the lowest stored block: it lags.
@@ -378,12 +494,13 @@ impl ChainReader {
         &mut self,
         blocks: Vec<BlockFacts>,
         parent: Option<B256>,
+        contracts: &Contracts,
         to: u64,
         head: u64,
     ) -> Result<Progress, Stop> {
         let blocks = linked(blocks, parent);
         for block in &blocks {
-            self.write(None, std::slice::from_ref(block), block.number)
+            self.write(None, std::slice::from_ref(block), contracts, block.number)
                 .await?;
         }
         Ok(Progress::stored(&blocks, to, head))
@@ -407,9 +524,11 @@ impl ChainReader {
             return Ok(Progress::NONE);
         };
         let finalized = finalized.primary.min(finalized.secondary);
-        let lowest = store::lowest(&mut self.conn, chain)
-            .await
-            .waited(Waited::StoredBlocks)?
+        let lowest = self
+            .step(Waited::StoredBlocks, async |conn| {
+                store::lowest(conn, chain).await
+            })
+            .await?
             .unwrap_or(tip.number);
         // The walk-back never goes to or below the finalized block.
         let floor = lowest.max(finalized.saturating_add(1));
@@ -439,20 +558,24 @@ impl ChainReader {
             return Ok(Progress::NONE);
         };
         let new_chain = linked(self.agreed(views), parent);
-        self.write(Some(start), &new_chain, start).await?;
+        self.write(Some(start), &new_chain, contracts, start)
+            .await?;
         Ok(Progress::stored(&new_chain, to, head))
     }
 
     /// Goes down from the height below `replaced` to `floor`, `MAX_BLOCKS_PER_POLL` heights per
     /// read, to the highest height whose stored hash equals the hash both providers return.
     async fn split_point(&mut self, replaced: u64, floor: u64) -> Result<Walk, Stop> {
+        let chain = self.chain;
         let mut above = replaced;
         while above > floor {
             let high = above - 1;
             let low = floor.max(high.saturating_sub(MAX_BLOCKS_PER_POLL - 1));
-            let stored = store::hashes(&mut self.conn, self.chain, low, high)
-                .await
-                .waited(Waited::StoredBlocks)?;
+            let stored = self
+                .step(Waited::StoredBlocks, async |conn| {
+                    store::hashes(conn, chain, low, high).await
+                })
+                .await?;
             let Some(read) = self.both(|p| p.hashes(low, high)).await else {
                 return Ok(Walk::Interrupted);
             };
@@ -479,28 +602,104 @@ impl ChainReader {
         Ok(Walk::NotFound)
     }
 
-    /// Runs one write transaction: deletes the stored blocks from `replace_from` up when it is
-    /// set, then stores `blocks` in order. When a statement waits `LOCK_TIMEOUT` for a lock, the
-    /// transaction stores nothing and the poll ends with an alert that names `number`.
+    /// Runs one write transaction. First it reads the checkout contract rows and token rows, and
+    /// stores nothing when they are not `contracts`, the rows the log requests of `blocks` named.
+    /// A recovery, with `replace_from` set, then marks every live payment record of the stored
+    /// blocks from `replace_from` up dropped and deletes those blocks. Then it stores `blocks` in
+    /// order, each with its payment records, without applying them. Then it decides each order
+    /// whose terms a dropped record carries, once. Then it applies every stored record that is new
+    /// or live again, in block and log order. Nothing of it is visible before all of it is. When a
+    /// statement waits `LOCK_TIMEOUT` for a lock, the transaction stores nothing and the poll ends
+    /// with an alert that names `number`.
     async fn write(
         &mut self,
         replace_from: Option<u64>,
         blocks: &[BlockFacts],
+        contracts: &Contracts,
         number: u64,
     ) -> Result<(), Stop> {
         let chain = self.chain;
-        async {
-            let mut tx = store::begin_write(&mut self.conn).await?;
-            if let Some(from) = replace_from {
-                store::delete_from(&mut tx, chain, from).await?;
+        let written = self
+            .step(Waited::Write { number }, async |conn| {
+                let mut tx = store::begin_write(conn).await?;
+                let rows = store::contracts(&mut tx, chain).await?;
+                if !rows.is_some_and(|rows| rows.same_rows(contracts)) {
+                    tx.rollback().await?;
+                    return Ok(Written::RowsChanged);
+                }
+                let mut alerts = Vec::new();
+                let mut dropped = Vec::new();
+                if let Some(from) = replace_from {
+                    dropped = store::drop_records(&mut tx, chain, from).await?;
+                    store::delete_from(&mut tx, chain, from).await?;
+                }
+                let mut pending = Vec::new();
+                for block in blocks {
+                    store::store_block(&mut tx, chain, block).await?;
+                    pending.extend(
+                        orders::store_records(
+                            &mut tx,
+                            chain,
+                            block,
+                            &contracts.checkouts,
+                            &mut alerts,
+                        )
+                        .await?,
+                    );
+                }
+                let finalized = orders::settle_drops(&mut tx, chain, &dropped, &mut alerts).await?;
+                if !finalized.is_empty() {
+                    tx.rollback().await?;
+                    return Ok(Written::FinalizedDrops(finalized));
+                }
+                orders::apply_records(&mut tx, chain, &pending, &mut alerts).await?;
+                tx.commit().await?;
+                Ok(Written::Committed(alerts))
+            })
+            .await?;
+        match written {
+            Written::Committed(alerts) => {
+                alerts.iter().for_each(raise);
+                Ok(())
             }
-            for block in blocks {
-                store::store_block(&mut tx, chain, block).await?;
-            }
-            tx.commit().await
+            Written::FinalizedDrops(drops) => self.stop_at_finalized_drops(drops, number).await,
+            Written::RowsChanged => Err(Stop::RowsChanged),
         }
-        .await
-        .waited(Waited::Write { number })
+    }
+
+    /// The grid's finalized/b cell: a recovery dropped the payment record of finalized orders, so
+    /// it stored nothing. Records each such event in the order history in a transaction of its
+    /// own, raises the alerts, and stops the reader.
+    async fn stop_at_finalized_drops(
+        &mut self,
+        drops: Vec<FinalizedDrop>,
+        number: u64,
+    ) -> Result<(), Stop> {
+        let chain = self.chain;
+        let alerts = self
+            .step(Waited::Write { number }, async |conn| {
+                let mut tx = store::begin_write(conn).await?;
+                let mut alerts = Vec::new();
+                for drop in &drops {
+                    orders::record_finalized_drop(&mut tx, chain, *drop, &mut alerts).await?;
+                }
+                tx.commit().await?;
+                Ok(alerts)
+            })
+            .await?;
+        alerts.iter().for_each(raise);
+        for drop in &drops {
+            raise(&Alert::FinalizedPaymentReplaced {
+                chain,
+                order: drop.order,
+                record: drop.record,
+            });
+        }
+        Err(ReaderError::FinalizedPaymentReplaced {
+            chain: chain.get(),
+            orders: drops.iter().map(|drop| drop.order).collect(),
+        }
+        .into())
     }
 
     /// Runs `call` on both providers at once. When one fails, raises its alert and returns `None`.

@@ -227,11 +227,59 @@ async fn providers_that_disagree_during_the_walk_back_change_nothing() {
     });
     assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
     assert_eq!(db.stored(CHAIN).await, before);
-    let raised = alerts.take();
+    let raised = alerts.take_besides_emitter(emitter);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].name, "providers_disagree");
     assert_eq!(raised[0].field("number"), below_tip.to_string());
 
+    chain.secondary.pass();
+    reader.poll().await.expect("poll");
+    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+}
+
+/// During the walk-back both providers answer the request for the replaced block under the tip
+/// with a header of another number that carries the stored hash of the height asked for. That
+/// header does not answer the request, so the poll changes nothing and alerts, rather than take
+/// the stored block under the tip for the split point.
+#[tokio::test]
+async fn a_walk_back_header_of_another_number_answers_nothing() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    chain.anvil.mine(DEPTH * 2).await;
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    reader.poll().await.expect("poll");
+    let before = db.stored(CHAIN).await;
+
+    let below_tip = chain.anvil.head().await - 1;
+    let stored_hash = before
+        .iter()
+        .find(|block| block.number == below_tip)
+        .expect("stored")
+        .hash;
+    chain.anvil.reorg(DEPTH).await;
+    for proxy in [&chain.primary, &chain.secondary] {
+        proxy.rewrite(move |method, params, result| {
+            if is_header(method, params, below_tip) {
+                result["hash"] = json!(stored_hash);
+                result["number"] = json!(format!("{:#x}", below_tip - 1));
+            }
+        });
+    }
+    assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
+    assert_eq!(db.stored(CHAIN).await, before);
+    let raised = alerts.take_besides_emitter(emitter);
+    assert!(!raised.is_empty());
+    assert!(
+        raised
+            .iter()
+            .all(|alert| alert.name == "provider_unreachable"),
+        "{raised:?}"
+    );
+
+    chain.primary.pass();
     chain.secondary.pass();
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
@@ -267,7 +315,7 @@ async fn a_reorg_of_the_stored_tip_that_one_provider_alone_shows_changes_nothing
     for poll in 0..3 {
         assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
         assert_eq!(db.stored(CHAIN).await, before, "poll {poll}");
-        let raised = alerts.take();
+        let raised = alerts.take_besides_emitter(emitter);
         assert_eq!(raised.len(), 1, "poll {poll}: {raised:?}");
         assert_eq!(raised[0].name, "providers_disagree");
         assert_eq!(raised[0].field("number"), tip.to_string());
@@ -276,7 +324,7 @@ async fn a_reorg_of_the_stored_tip_that_one_provider_alone_shows_changes_nothing
     chain.secondary.pass();
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }
 
 /// The secondary answers another block time for a block of the new chain above the stored tip,
@@ -306,7 +354,7 @@ async fn a_recovery_stores_no_block_the_providers_disagree_on_and_alerts_once() 
     let mut expected = chain.blocks(deployed).await;
     expected.retain(|block| block.number < differs);
     assert_eq!(db.stored(CHAIN).await, expected);
-    let raised = alerts.take();
+    let raised = alerts.take_besides_emitter(emitter);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].name, "providers_disagree");
     assert_eq!(raised[0].field("number"), differs.to_string());
@@ -314,7 +362,7 @@ async fn a_recovery_stores_no_block_the_providers_disagree_on_and_alerts_once() 
     chain.secondary.pass();
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }
 
 /// Both providers name another parent for a block of the new chain: the first block after the

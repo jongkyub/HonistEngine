@@ -1,10 +1,12 @@
 //! Lag: a provider behind the stored tip, or one that lacks a block it should have, stores
 //! nothing more and raises no alert. The next poll reads again.
 
+use honist_chain::{MAX_BLOCKS_PER_POLL, Polled};
 use serde_json::json;
 
 use crate::support::alerts::Alerts;
 use crate::support::anvil::FAR_FINALIZED;
+use crate::support::proxy::is_header;
 use crate::support::{CHAIN, TestChain, TestDb};
 
 const MINED: u64 = 10;
@@ -34,12 +36,45 @@ async fn a_provider_behind_the_stored_tip_stores_nothing_and_raises_no_alert() {
         });
         reader.poll().await.expect("poll");
         assert_eq!(db.stored(CHAIN).await, stored, "head {behind}");
-        assert_eq!(alerts.take(), vec![], "head {behind}");
+        assert_eq!(
+            alerts.take_besides_emitter(emitter),
+            vec![],
+            "head {behind}"
+        );
     }
 
     chain.secondary.pass();
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+}
+
+/// A poll that stored only part of its range, because a provider lacks a block in the middle of
+/// it, leaves nothing more to read before `POLL_INTERVAL`, even though the head is further on: the
+/// next poll reads the lacking block again, after the pause.
+#[tokio::test]
+async fn a_poll_that_stores_part_of_a_full_range_is_idle() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    // Enough blocks that the poll after the lacking block reads a full range short of the head.
+    chain.anvil.mine(2 * MAX_BLOCKS_PER_POLL + MINED).await;
+    let lacking = deployed + MAX_BLOCKS_PER_POLL / 2;
+    chain.secondary.rewrite(move |method, params, result| {
+        if is_header(method, params, lacking) {
+            *result = json!(null);
+        }
+    });
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
+    let mut expected = chain.blocks(deployed).await;
+    expected.retain(|block| block.number < lacking);
+    assert_eq!(db.stored(CHAIN).await, expected);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
+
+    chain.secondary.pass();
+    assert_eq!(reader.poll().await.expect("poll"), Polled::Behind);
 }
 
 #[tokio::test]
@@ -64,12 +99,12 @@ async fn a_provider_that_lacks_the_next_block_stores_nothing_and_raises_no_alert
     });
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, stored);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 
     chain.secondary.pass();
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }
 
 /// A node that does not hold the block a log request's hash names answers with an error
@@ -106,10 +141,10 @@ async fn a_provider_whose_log_request_of_a_block_gets_an_unknown_block_error_lac
     let mut expected = chain.blocks(deployed).await;
     expected.retain(|block| block.number < lacking);
     assert_eq!(db.stored(CHAIN).await, expected);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 
     chain.secondary.pass();
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }

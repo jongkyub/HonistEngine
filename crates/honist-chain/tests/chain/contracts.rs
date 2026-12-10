@@ -79,7 +79,7 @@ async fn a_log_of_a_retired_contract_row_is_in_the_block_facts() {
     chain.secondary.rewrite(change_logs_of(number));
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, stored);
-    let raised = alerts.take();
+    let raised = alerts.take_besides_emitter(retired);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].name, "providers_disagree");
     assert_eq!(raised[0].field("number"), number.to_string());
@@ -91,7 +91,7 @@ async fn a_log_of_a_retired_contract_row_is_in_the_block_facts() {
     chain.secondary.rewrite(change_logs_of(number));
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(retired), vec![]);
 }
 
 /// A checkout contract row and a token row added while the reader runs are read by the next
@@ -117,7 +117,7 @@ async fn rows_added_while_the_reader_runs_are_in_the_next_log_request() {
         requested_addresses(&chain),
         vec![BTreeSet::from([first, added, token])]
     );
-    let raised = alerts.take();
+    let raised = alerts.take_besides_emitter(added);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].name, "providers_disagree");
     assert_eq!(raised[0].field("number"), number.to_string());
@@ -131,6 +131,7 @@ async fn rows_added_while_the_reader_runs_are_in_the_next_log_request() {
 /// last row is read like a log of the first.
 #[tokio::test]
 async fn the_log_request_names_every_one_of_many_rows() {
+    let (alerts, _guard) = Alerts::catch();
     let db = TestDb::new().await;
     let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
     let (emitter, deployed) = chain.anvil.deploy_emitter().await;
@@ -153,11 +154,10 @@ async fn the_log_request_names_every_one_of_many_rows() {
             .map(|rows: Vec<honist_db::Db<Address>>| rows.into_iter().map(|row| row.0).collect())
             .expect("rows");
     assert_eq!(requests[0], rows.into_iter().collect::<BTreeSet<_>>());
-    let facts = reader
-        .block_facts(number)
-        .await
-        .expect("block facts")
-        .expect("both providers agree");
-    assert_eq!(facts.logs.len(), 1);
-    assert_eq!(facts.logs[0].address, emitter);
+    // The emitter's log, which is no `OrderPaid` log, was read: it raised its alert.
+    let raised = alerts.take();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "unreadable_checkout_log");
+    assert_eq!(raised[0].field("contract"), emitter.to_string());
+    assert_eq!(raised[0].field("number"), number.to_string());
 }

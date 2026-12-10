@@ -6,13 +6,11 @@
 use std::collections::BTreeSet;
 
 use alloy_primitives::{Address, B256, Bloom, BloomInput};
-use alloy_sol_types::SolEvent;
-use honist_checkout::ORDER_PAID_TOPIC0;
 use serde_json::{Value, json};
 
 use crate::support::alerts::Alerts;
 use crate::support::anvil::{FAR_FINALIZED, quantity};
-use crate::support::checkout::{Checkout, abi};
+use crate::support::checkout::Checkout;
 use crate::support::proxy::{Proxy, is_header};
 use crate::support::{CHAIN, OTHER_CHAIN, TestChain, TestDb};
 
@@ -50,7 +48,7 @@ fn log_requests(proxy: &Proxy) -> Vec<(B256, BTreeSet<Address>)> {
 }
 
 #[tokio::test]
-async fn a_payment_is_in_the_block_facts_with_its_token_transfer_in_log_index_order() {
+async fn a_payment_is_stored_with_its_token_transfer_in_log_index_order() {
     let (alerts, _guard) = Alerts::catch();
     let db = TestDb::new().await;
     let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
@@ -90,43 +88,39 @@ async fn a_payment_is_in_the_block_facts_with_its_token_transfer_in_log_index_or
         assert_eq!(log_requests(proxy), vec![(paid.hash, asked.clone())]);
     }
 
-    let facts = reader
-        .block_facts(payment.block)
-        .await
-        .expect("block facts")
-        .expect("both providers agree");
-    assert_eq!((facts.number, facts.hash), (paid.number, paid.hash));
-    assert!(
-        facts
-            .logs_bloom
-            .contains_input(BloomInput::Raw(checkout.address.as_slice()))
-    );
-    let logs: Vec<(Address, B256, B256, u64)> = facts
-        .logs
-        .iter()
-        .map(|log| {
-            (
-                log.address,
-                log.topics[0],
-                log.transaction_hash,
-                log.log_index,
-            )
-        })
-        .collect();
+    // The block's one payment record: the `OrderPaid` log at index 0, its transfer at index 1.
+    let records = db.records(CHAIN).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
     assert_eq!(
-        logs,
-        vec![
-            (checkout.address, ORDER_PAID_TOPIC0, payment.transaction, 0),
-            (
-                checkout.token,
-                abi::TestToken::Transfer::SIGNATURE_HASH,
-                payment.transaction,
-                1
-            ),
-        ]
+        (
+            record.block_number,
+            record.block_hash,
+            record.transaction,
+            record.log_index,
+            record.transfer,
+            record.order_id,
+            record.payer,
+        ),
+        (
+            paid.number,
+            paid.hash,
+            payment.transaction,
+            0,
+            Some(1),
+            payment.order_id,
+            checkout.payer,
+        )
     );
-    assert_eq!(facts.logs[0].topics[1], payment.order_id.to_topic());
-    assert_eq!(alerts.take(), vec![]);
+    // No order holds the payment's order id, so the record waits for one.
+    assert!(!record.dropped && !record.applied);
+    let raised = alerts.take();
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "payment_for_unknown_order_id");
+    assert_eq!(
+        raised[0].field("order"),
+        payment.order_id.as_uuid().to_string()
+    );
 }
 
 #[tokio::test]
@@ -161,7 +155,7 @@ async fn a_block_whose_bloom_holds_no_checkout_contract_address_causes_no_log_re
             vec![(hash, BTreeSet::from([checkout, token]))]
         );
     }
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(checkout), vec![]);
 }
 
 type AnswerFault = fn(&mut Value, u64);
@@ -169,7 +163,7 @@ type AnswerFault = fn(&mut Value, u64);
 /// Each way the secondary's answer to the log request of block `n` can be wrong, and the alert
 /// it raises: two answers that differ by a log are a disagreement, and an answer that does not
 /// answer the request fails the provider.
-const BAD_ANSWERS: [(&str, &str, AnswerFault); 6] = [
+const BAD_ANSWERS: [(&str, &str, AnswerFault); 7] = [
     ("lacks one log", "providers_disagree", |logs, _| {
         logs.as_array_mut().expect("logs").pop();
     }),
@@ -204,6 +198,12 @@ const BAD_ANSWERS: [(&str, &str, AnswerFault); 6] = [
         }
     }),
     (
+        "holds a log without its index",
+        "provider_unreachable",
+        // A log whose index is null parses, so only the reader's own check refuses it.
+        |logs, _| logs[0]["logIndex"] = json!(null),
+    ),
+    (
         "holds a log of an address not asked for",
         "provider_unreachable",
         |logs, _| {
@@ -235,7 +235,7 @@ async fn a_log_answer_that_differs_or_does_not_answer_the_request_stores_nothing
         });
         reader.poll().await.expect("poll");
         assert_eq!(db.stored(CHAIN).await, stored, "{name}: stored a block");
-        let raised = alerts.take();
+        let raised = alerts.take_besides_emitter(emitter);
         assert_eq!(raised.len(), 1, "{name}: {raised:?}");
         assert_eq!(raised[0].name, alert, "{name}: {raised:?}");
         assert_eq!(raised[0].field("chain"), CHAIN.get().to_string(), "{name}");
@@ -252,7 +252,7 @@ async fn a_log_answer_that_differs_or_does_not_answer_the_request_stores_nothing
             chain.blocks(deployed).await,
             "{name}"
         );
-        assert_eq!(alerts.take(), vec![], "{name}");
+        assert_eq!(alerts.take_besides_emitter(emitter), vec![], "{name}");
     }
 }
 
@@ -288,16 +288,7 @@ async fn a_bloom_that_holds_a_checkout_address_by_chance_stores_the_block_withou
     for proxy in [&chain.primary, &chain.secondary] {
         assert_eq!(log_requests(proxy), vec![(hash, BTreeSet::from([emitter]))]);
     }
-    let facts = reader
-        .block_facts(number)
-        .await
-        .expect("block facts")
-        .expect("both providers agree");
-    assert!(
-        facts
-            .logs_bloom
-            .contains_input(BloomInput::Raw(emitter.as_slice()))
-    );
-    assert_eq!(facts.logs, vec![]);
+    // A log of the emitter would raise `unreadable_checkout_log`: the block holds none.
+    assert_eq!(db.records(CHAIN).await, vec![]);
     assert_eq!(alerts.take(), vec![]);
 }

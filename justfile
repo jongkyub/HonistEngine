@@ -26,7 +26,7 @@ check-db-mutants:
 # wrong version passes the chain tests (crates/honist-chain/tests/mutate.py). Not part of
 # `just check`: it builds a copy of the workspace under target/chain-mutants and runs the chain
 # tests once per wrong version, against the throwaway Postgres of `db-up` and anvil on PATH.
-[doc('Applies each wrong version of the chain reader in turn and fails when the chain tests still pass')]
+[doc('Applies each wrong version of the chain reader in turn and fails when the chain tests still pass; takes over an hour')]
 check-chain-mutants: db-up
     python3 -I crates/honist-chain/tests/mutate.py
 

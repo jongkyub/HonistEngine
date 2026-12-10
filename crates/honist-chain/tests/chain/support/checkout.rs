@@ -1,7 +1,8 @@
-//! The real checkout contract, `contracts/src/Checkout.sol`, and the token the Foundry tests pay
-//! with, `MockERC20Permit` in `contracts/test/utils/Tokens.sol`, deployed on a test's anvil.
-//! `forge build` compiles both once per test process, into a folder of that process's own, so
-//! test processes that run side by side never share a build folder.
+//! The real checkout contract, `contracts/src/Checkout.sol`, the token the Foundry tests pay
+//! with, `MockERC20Permit` in `contracts/test/utils/Tokens.sol`, and the test stand-in
+//! `FakeCheckout.sol` beside this file, deployed on a test's anvil. `forge build` compiles all
+//! three once per test process, into a folder of that process's own, so test processes that run
+//! side by side never share a build folder.
 
 use std::path::Path;
 use std::process::Command;
@@ -30,31 +31,70 @@ pub mod abi {
             function approve(address spender, uint256 value) external returns (bool);
         }
     }
+
+    alloy_sol_types::sol! {
+        /// `FakeCheckout.sol`'s one call.
+        interface FakeCheckout {
+            enum Kind {
+                OrderPaid,
+                Transfer,
+                RawLog
+            }
+
+            struct Step {
+                Kind kind;
+                bytes16 orderId;
+                address payer;
+                address receiver;
+                address token;
+                uint256 amount;
+                uint64 deadline;
+                bytes32 topic;
+                bytes data;
+            }
+
+            function run(Step[] calldata steps) external;
+        }
+    }
 }
 
 const CONTRACTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts");
 const CHECKOUT_SOURCE: &str = "src/Checkout.sol";
 const TOKEN_SOURCE: &str = "test/utils/Tokens.sol";
+const FAKE_SOURCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/chain/support/FakeCheckout.sol"
+);
 const CHECKOUT_ARTIFACT: &str = "Checkout.sol/Checkout.json";
 const TOKEN_ARTIFACT: &str = "Tokens.sol/MockERC20Permit.json";
+const FAKE_ARTIFACT: &str = "FakeCheckout.sol/FakeCheckout.json";
 
-/// anvil's accounts by role: the first deploys, the second pays, the third receives.
+/// anvil's accounts by role: the first deploys, the second pays, the third receives, and the
+/// fourth pays where a test needs a payer other than the second.
 const DEPLOYER: usize = 0;
 const PAYER: usize = 1;
 const RECEIVER: usize = 2;
+const OTHER_PAYER: usize = 3;
 
-/// The payer's token balance, enough for every payment of a test: a million tokens of 6 decimals.
+/// Each payer's token balance, enough for every payment of a test: a million tokens of 6
+/// decimals.
 const PAYER_BALANCE: u64 = 1_000_000_000_000;
 /// Each payment's amount in base units: one token of 6 decimals.
-const AMOUNT: u64 = 1_000_000;
+pub const AMOUNT: u64 = 1_000_000;
 /// How long after the newest block's time an order's deadline lies: an hour, far beyond the
 /// blocks a test mines.
 const DEADLINE_AFTER_SECONDS: u64 = 3_600;
+/// The gas limit of a `pay` transaction, which anvil's `anvil_reorg` does not estimate, well
+/// above what `pay` uses.
+const PAY_GAS: u64 = 500_000;
+/// The signer address of the fake's contract rows. The fake checks no signature.
+const FAKE_SIGNER: Address = Address::repeat_byte(0x51);
 
-/// The init code of the two contracts.
+/// The init code of the three contracts.
 struct InitCode {
     checkout: Vec<u8>,
     token: Vec<u8>,
+    fake: Vec<u8>,
 }
 
 static INIT_CODE: OnceLock<InitCode> = OnceLock::new();
@@ -69,7 +109,7 @@ fn init_code() -> &'static InitCode {
             .arg(build.join("out"))
             .arg("--cache-path")
             .arg(build.join("cache"))
-            .args([CHECKOUT_SOURCE, TOKEN_SOURCE])
+            .args([CHECKOUT_SOURCE, TOKEN_SOURCE, FAKE_SOURCE])
             .output()
             .expect("run forge (Foundry 1.10.1 on PATH)");
         assert!(
@@ -88,6 +128,7 @@ fn init_code() -> &'static InitCode {
         let init_code = InitCode {
             checkout: read(CHECKOUT_ARTIFACT),
             token: read(TOKEN_ARTIFACT),
+            fake: read(FAKE_ARTIFACT),
         };
         std::fs::remove_dir_all(&build).expect("remove the build folder");
         init_code
@@ -102,8 +143,11 @@ pub struct Checkout {
     pub deployed: u64,
     pub token: Address,
     signer: OrderSigner,
-    payer: Address,
-    receiver: Address,
+    pub payer: Address,
+    /// A second payer with tokens of its own, which has approved nothing yet.
+    pub other_payer: Address,
+    /// The app's payout wallet, which every purchase pays.
+    pub receiver: Address,
 }
 
 /// One payment through `pay`.
@@ -117,8 +161,9 @@ pub struct Payment {
 
 impl Checkout {
     /// Deploys the checkout contract and the token, mints the payer's balance, and approves the
-    /// checkout contract to spend it. That mines four blocks: two deploys without a log, then a
-    /// mint and an approval, each with a log of the token alone.
+    /// checkout contract to spend it, then mints the other payer's balance. That mines five
+    /// blocks: two deploys without a log, then a mint, an approval, and a mint, each with a log of
+    /// the token alone.
     pub async fn deploy(anvil: &Anvil, chain: ChainId) -> Self {
         let code = init_code();
         let key = PrivateKeySigner::random();
@@ -126,18 +171,11 @@ impl Checkout {
         let mut checkout_init = code.checkout.clone();
         checkout_init.extend(key.address().abi_encode());
         let (address, deployed) = anvil.deploy(&checkout_init).await;
-        let (token, _) = anvil.deploy(&code.token).await;
+        let token = deploy_token(anvil).await;
         let payer = accounts[PAYER];
-        let mint = abi::TestToken::mintCall {
-            to: payer,
-            amount: U256::from(PAYER_BALANCE),
-        };
-        call(anvil, accounts[DEPLOYER], token, &mint.abi_encode()).await;
-        let approve = abi::TestToken::approveCall {
-            spender: address,
-            value: U256::MAX,
-        };
-        call(anvil, payer, token, &approve.abi_encode()).await;
+        mint(anvil, token, payer).await;
+        approve(anvil, token, payer, address).await;
+        mint(anvil, token, accounts[OTHER_PAYER]).await;
         let deployment = CheckoutDeployment {
             chain_id: chain,
             contract: address,
@@ -149,40 +187,237 @@ impl Checkout {
             token,
             signer: OrderSigner::new(deployment, Arc::new(key)).expect("signer"),
             payer,
+            other_payer: accounts[OTHER_PAYER],
             receiver: accounts[RECEIVER],
+        }
+    }
+
+    pub fn deployment(&self) -> CheckoutDeployment {
+        *self.signer.deployment()
+    }
+
+    /// The terms of a new order of `AMOUNT` of the token to the receiver, with a deadline an hour
+    /// after the newest block's time.
+    pub async fn terms(&self, anvil: &Anvil) -> OrderTerms {
+        let newest = anvil.block(anvil.head().await).await;
+        OrderTerms {
+            order_id: OrderId::new_v7(),
+            token: TokenAddress::new(self.token).expect("token"),
+            amount: Amount::new(U256::from(AMOUNT)).expect("amount"),
+            receiver: WalletAddress::new(self.receiver).expect("receiver"),
+            deadline: Deadline::from_unix_seconds(newest.time + DEADLINE_AFTER_SECONDS),
         }
     }
 
     /// Pays a new order through `pay`, which mines one block. The block's logs are the checkout
     /// contract's `OrderPaid` and then the token's `Transfer`.
     pub async fn pay(&self, anvil: &Anvil) -> Payment {
-        let newest = anvil.block(anvil.head().await).await;
-        let order_id = OrderId::new_v7();
-        let terms = OrderTerms {
-            order_id,
-            token: TokenAddress::new(self.token).expect("token"),
-            amount: Amount::new(U256::from(AMOUNT)).expect("amount"),
-            receiver: WalletAddress::new(self.receiver).expect("receiver"),
-            deadline: Deadline::from_unix_seconds(newest.time + DEADLINE_AFTER_SECONDS),
-        };
-        let signed = self.signer.sign_order(terms).await.expect("sign");
+        let terms = self.terms(anvil).await;
+        self.pay_terms(anvil, &terms).await
+    }
+
+    /// The transaction that pays `terms` through `pay` from the payer, unsent.
+    pub async fn pay_transaction(&self, terms: &OrderTerms) -> Value {
+        let signed = self.signer.sign_order(*terms).await.expect("sign");
         let pay = abi::ICheckout::payCall {
             terms: abi::ICheckout::OrderTerms {
-                orderId: order_id.to_bytes16(),
-                token: self.token,
-                amount: U256::from(AMOUNT),
-                receiver: self.receiver,
+                orderId: terms.order_id.to_bytes16(),
+                token: terms.token.get(),
+                amount: terms.amount.get(),
+                receiver: terms.receiver.get(),
                 deadline: terms.deadline.unix_seconds(),
             },
             signature: signed.signature().to_vec().into(),
         };
-        let receipt = call(anvil, self.payer, self.address, &pay.abi_encode()).await;
+        json!({
+            "from": self.payer,
+            "to": self.address,
+            "gas": format!("{PAY_GAS:#x}"),
+            "data": format!("0x{}", alloy_primitives::hex::encode(pay.abi_encode())),
+        })
+    }
+
+    /// Pays `terms` through `pay` from the payer, which mines one block.
+    pub async fn pay_terms(&self, anvil: &Anvil, terms: &OrderTerms) -> Payment {
+        let receipt = anvil.send(self.pay_transaction(terms).await).await;
         Payment {
             block: quantity(&receipt["blockNumber"]),
             transaction: hash(&receipt["transactionHash"]),
-            order_id,
+            order_id: terms.order_id,
         }
     }
+
+    /// Deploys another token and mints both payers a balance of it.
+    pub async fn other_token(&self, anvil: &Anvil) -> Address {
+        let token = deploy_token(anvil).await;
+        for payer in [self.payer, self.other_payer] {
+            mint(anvil, token, payer).await;
+        }
+        token
+    }
+}
+
+/// A `FakeCheckout` that both payers of a `Checkout` have approved to spend their tokens of every
+/// token passed to `deploy`.
+pub struct Fake {
+    pub address: Address,
+    pub deployed: u64,
+    /// The account that sends every `run`.
+    sender: Address,
+}
+
+/// What `Fake::run` mined.
+#[derive(Clone, Copy, Debug)]
+pub struct Run {
+    pub block: u64,
+    pub transaction: B256,
+}
+
+impl Fake {
+    pub async fn deploy(anvil: &Anvil, checkout: &Checkout, tokens: &[Address]) -> Self {
+        let (address, deployed) = anvil.deploy(&init_code().fake).await;
+        for payer in [checkout.payer, checkout.other_payer] {
+            for token in tokens {
+                approve(anvil, *token, payer, address).await;
+            }
+        }
+        Self {
+            address,
+            deployed,
+            sender: anvil.accounts().await[DEPLOYER],
+        }
+    }
+
+    /// The fake as a checkout deployment, as its contract row describes it.
+    pub fn deployment(&self, chain: ChainId) -> CheckoutDeployment {
+        CheckoutDeployment {
+            chain_id: chain,
+            contract: self.address,
+            signer: FAKE_SIGNER,
+        }
+    }
+
+    /// Runs `steps` in one transaction, which mines one block.
+    pub async fn run(&self, anvil: &Anvil, steps: Vec<abi::FakeCheckout::Step>) -> Run {
+        let receipt = call(anvil, self.sender, self.address, &run_data(steps)).await;
+        Run {
+            block: quantity(&receipt["blockNumber"]),
+            transaction: hash(&receipt["transactionHash"]),
+        }
+    }
+
+    /// Runs each list of `runs` in a transaction of its own, all in one block. Returns the
+    /// transactions in order.
+    pub async fn run_in_one_block(
+        &self,
+        anvil: &Anvil,
+        runs: Vec<Vec<abi::FakeCheckout::Step>>,
+    ) -> Vec<Run> {
+        let transactions = runs
+            .into_iter()
+            .map(|steps| {
+                json!({
+                    "from": self.sender,
+                    "to": self.address,
+                    "data": format!("0x{}", alloy_primitives::hex::encode(run_data(steps))),
+                })
+            })
+            .collect();
+        anvil
+            .send_in_one_block(transactions)
+            .await
+            .iter()
+            .map(|receipt| Run {
+                block: quantity(&receipt["blockNumber"]),
+                transaction: hash(&receipt["transactionHash"]),
+            })
+            .collect()
+    }
+}
+
+fn run_data(steps: Vec<abi::FakeCheckout::Step>) -> Vec<u8> {
+    abi::FakeCheckout::runCall { steps }.abi_encode()
+}
+
+/// The `OrderPaid` log of `terms`, paid by `payer`.
+pub fn order_paid(terms: &OrderTerms, payer: Address) -> abi::FakeCheckout::Step {
+    abi::FakeCheckout::Step {
+        kind: abi::FakeCheckout::Kind::OrderPaid,
+        orderId: terms.order_id.to_bytes16(),
+        payer,
+        receiver: terms.receiver.get(),
+        token: terms.token.get(),
+        amount: terms.amount.get(),
+        deadline: terms.deadline.unix_seconds(),
+        topic: B256::ZERO,
+        data: Default::default(),
+    }
+}
+
+/// A transfer of `amount` of `token` from `from` to `to`.
+pub fn transfer(
+    token: Address,
+    from: Address,
+    to: Address,
+    amount: U256,
+) -> abi::FakeCheckout::Step {
+    abi::FakeCheckout::Step {
+        kind: abi::FakeCheckout::Kind::Transfer,
+        orderId: Default::default(),
+        payer: from,
+        receiver: to,
+        token,
+        amount,
+        deadline: 0,
+        topic: B256::ZERO,
+        data: Default::default(),
+    }
+}
+
+/// The transfer that pays `terms` from `payer`.
+pub fn paying_transfer(terms: &OrderTerms, payer: Address) -> abi::FakeCheckout::Step {
+    transfer(
+        terms.token.get(),
+        payer,
+        terms.receiver.get(),
+        terms.amount.get(),
+    )
+}
+
+/// A log of the fake with the one topic `topic` and the data `data`.
+pub fn raw_log(topic: B256, data: Vec<u8>) -> abi::FakeCheckout::Step {
+    abi::FakeCheckout::Step {
+        kind: abi::FakeCheckout::Kind::RawLog,
+        orderId: Default::default(),
+        payer: Address::ZERO,
+        receiver: Address::ZERO,
+        token: Address::ZERO,
+        amount: U256::ZERO,
+        deadline: 0,
+        topic,
+        data: data.into(),
+    }
+}
+
+async fn deploy_token(anvil: &Anvil) -> Address {
+    anvil.deploy(&init_code().token).await.0
+}
+
+async fn mint(anvil: &Anvil, token: Address, to: Address) {
+    let accounts = anvil.accounts().await;
+    let mint = abi::TestToken::mintCall {
+        to,
+        amount: U256::from(PAYER_BALANCE),
+    };
+    call(anvil, accounts[DEPLOYER], token, &mint.abi_encode()).await;
+}
+
+pub async fn approve(anvil: &Anvil, token: Address, owner: Address, spender: Address) {
+    let approve = abi::TestToken::approveCall {
+        spender,
+        value: U256::MAX,
+    };
+    call(anvil, owner, token, &approve.abi_encode()).await;
 }
 
 async fn call(anvil: &Anvil, from: Address, to: Address, data: &[u8]) -> Value {

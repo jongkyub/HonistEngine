@@ -133,7 +133,7 @@ async fn a_block_the_providers_disagree_on_is_not_stored_nor_any_block_after_it(
         assert_eq!(reader.poll().await.expect("poll"), Polled::Idle, "{name}");
         assert_eq!(db.stored(CHAIN).await, stored, "{name}: stored a block");
 
-        let raised = alerts.take();
+        let raised = alerts.take_besides_emitter(emitter);
         assert_eq!(raised.len(), 1, "{name}: {raised:?}");
         let alert = &raised[0];
         assert_eq!(alert.name, "providers_disagree", "{name}");
@@ -158,7 +158,7 @@ async fn a_block_the_providers_disagree_on_is_not_stored_nor_any_block_after_it(
             chain.blocks(deployed).await,
             "{name}"
         );
-        assert_eq!(alerts.take(), vec![], "{name}");
+        assert_eq!(alerts.take_besides_emitter(emitter), vec![], "{name}");
     }
 }
 
@@ -188,7 +188,7 @@ async fn a_provider_that_fails_or_answers_too_slowly_stores_nothing_and_alerts()
                 "{provider} {fault}"
             );
             assert_eq!(db.stored(CHAIN).await, stored, "{provider} {fault}");
-            let raised = alerts.take();
+            let raised = alerts.take_besides_emitter(emitter);
             assert_eq!(raised.len(), 1, "{provider} {fault}: {raised:?}");
             assert_eq!(raised[0].name, "provider_unreachable", "{provider} {fault}");
             assert_eq!(raised[0].field("chain"), CHAIN.get().to_string());
@@ -197,7 +197,7 @@ async fn a_provider_that_fails_or_answers_too_slowly_stores_nothing_and_alerts()
             proxy.pass();
             reader.poll().await.expect("poll");
             assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-            assert_eq!(alerts.take(), vec![]);
+            assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
         }
     }
 }
@@ -250,7 +250,7 @@ async fn each_kind_of_provider_call_is_bounded_on_its_own() {
             .unwrap_or_else(|_| panic!("{kind}: the poll waited without a bound"));
         assert_eq!(polled.expect("poll"), Polled::Idle, "{kind}");
         assert_eq!(db.stored(CHAIN).await, stored, "{kind}");
-        let raised = alerts.take();
+        let raised = alerts.take_besides_emitter(emitter);
         assert_eq!(raised.len(), 1, "{kind}: {raised:?}");
         assert_eq!(raised[0].name, "provider_unreachable", "{kind}");
         assert_eq!(raised[0].field("provider"), "secondary", "{kind}");
@@ -262,7 +262,7 @@ async fn each_kind_of_provider_call_is_bounded_on_its_own() {
             chain.blocks(deployed).await,
             "{kind}"
         );
-        assert_eq!(alerts.take(), vec![], "{kind}");
+        assert_eq!(alerts.take_besides_emitter(emitter), vec![], "{kind}");
     }
 }
 
@@ -303,7 +303,7 @@ async fn a_quantity_that_is_not_a_hex_string_fails_the_provider() {
             });
             reader.poll().await.expect("poll");
             assert_eq!(db.stored(CHAIN).await, stored, "{field} {name}");
-            let raised = alerts.take();
+            let raised = alerts.take_besides_emitter(emitter);
             assert_eq!(raised.len(), 1, "{field} {name}: {raised:?}");
             assert_eq!(raised[0].name, "provider_unreachable", "{field} {name}");
             assert_eq!(raised[0].field("provider"), "secondary", "{field} {name}");
@@ -311,7 +311,7 @@ async fn a_quantity_that_is_not_a_hex_string_fails_the_provider() {
             chain.secondary.pass();
             reader.poll().await.expect("poll");
             assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-            assert_eq!(alerts.take(), vec![]);
+            assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
         }
     }
 }

@@ -5,7 +5,7 @@ use alloy_primitives::{Address, B256, Bloom, Bytes};
 
 /// One log of a block that a checkout contract or a token of the chain emitted.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChainLog {
+pub(crate) struct ChainLog {
     pub address: Address,
     pub topics: Vec<B256>,
     pub data: Bytes,
@@ -16,7 +16,7 @@ pub struct ChainLog {
 
 /// One provider's answer for one block: its header fields, its logs bloom, and its logs.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlockFacts {
+pub(crate) struct BlockFacts {
     pub number: u64,
     pub hash: B256,
     pub parent_hash: B256,

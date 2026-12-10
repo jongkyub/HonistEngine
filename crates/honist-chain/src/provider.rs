@@ -9,6 +9,7 @@ use alloy_primitives::{Address, B256, Bloom};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_eth::{BlockNumberOrTag, Filter, Log};
 use alloy_transport::TransportError;
+use honist_checkout::ChainId;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use url::Url;
@@ -47,10 +48,10 @@ impl Endpoints {
         Ok(Self { primary, secondary })
     }
 
-    pub(crate) fn connect(self) -> Pair<Provider> {
+    pub(crate) fn connect(self, chain: ChainId) -> Pair<Provider> {
         Pair {
-            primary: Provider::new(ProviderName::Primary, self.primary),
-            secondary: Provider::new(ProviderName::Secondary, self.secondary),
+            primary: Provider::new(chain, ProviderName::Primary, self.primary),
+            secondary: Provider::new(chain, ProviderName::Secondary, self.secondary),
         }
     }
 }
@@ -182,6 +183,7 @@ impl UrlParts {
 }
 
 pub(crate) struct Provider {
+    chain: ChainId,
     pub name: ProviderName,
     client: RpcClient,
     url: UrlParts,
@@ -196,8 +198,9 @@ impl fmt::Debug for Provider {
 }
 
 impl Provider {
-    fn new(name: ProviderName, url: Url) -> Self {
+    fn new(chain: ChainId, name: ProviderName, url: Url) -> Self {
         Self {
+            chain,
             name,
             url: UrlParts::of(&url),
             client: RpcClient::new_http(url),
@@ -317,7 +320,9 @@ impl Provider {
     /// Reads, in one batch, the logs of each block of `blocks` whose bloom may hold a checkout
     /// contract's address: one `eth_getLogs` request per block, by the block's hash (EIP-234),
     /// from every address of `contracts`. A node that does not hold the block a hash names answers
-    /// with an error, so `blocks` is cut before the first block whose request gets one.
+    /// with an error, so `blocks` is cut before the first block whose request gets one, and that
+    /// error is one warn event, with each part of the URL replaced, and no alert: a node that
+    /// lags behind its own head answers so for a moment.
     async fn add_logs(
         &self,
         blocks: &mut Vec<BlockFacts>,
@@ -347,6 +352,14 @@ impl Provider {
             let logs = match answer.await {
                 Ok(logs) => logs,
                 Err(error) if error.is_error_resp() => {
+                    tracing::warn!(
+                        warning = "log_request_failed",
+                        chain = self.chain.get(),
+                        number = blocks[position].number,
+                        provider = self.name.as_str(),
+                        error = %self.url.redact(&error.to_string()),
+                        "a provider refused the log request of a block; the poll stops before it"
+                    );
                     blocks.truncate(position);
                     return Ok(());
                 }

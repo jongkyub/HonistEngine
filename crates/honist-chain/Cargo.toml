@@ -9,29 +9,31 @@ publish.workspace = true
 alloy-primitives = { version = "1", features = ["serde"] }
 alloy-rpc-client = { version = "2", default-features = false, features = ["reqwest"] }
 alloy-rpc-types-eth = "2"
+alloy-sol-types = "1"
 alloy-transport = "2"
 # The provider endpoints are https in production.
 alloy-transport-http = { version = "2", default-features = false, features = ["reqwest", "reqwest-rustls-tls"] }
 honist-checkout = { path = "../honist-checkout" }
 honist-db = { path = "../honist-db" }
+honist-order = { path = "../honist-order" }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "uuid"] }
 thiserror = "2"
 tokio = { version = "1", features = ["time"] }
 tracing = "0.1"
 url = "2"
+uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 alloy-signer-local = "2"
-alloy-sol-types = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.13", default-features = false }
-serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "sync", "time"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-uuid = { version = "1", features = ["v7"] }
 
 [lints]
 workspace = true

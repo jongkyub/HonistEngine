@@ -109,6 +109,21 @@ impl Anvil {
         self.rpc("anvil_rollback", json!([depth])).await;
     }
 
+    /// Replaces the newest `depth` blocks with new blocks of other hashes, to the same height,
+    /// the first of which holds `transactions`.
+    pub async fn reorg_with(&self, depth: u64, transactions: Vec<Value>) {
+        let pairs: Vec<Value> = transactions
+            .into_iter()
+            .map(|transaction| json!([transaction, 0]))
+            .collect();
+        self.rpc("anvil_reorg", json!([depth, pairs])).await;
+    }
+
+    /// Sets the time of the next block.
+    pub async fn set_next_block_time(&self, time: u64) {
+        self.rpc("evm_setNextBlockTimestamp", json!([time])).await;
+    }
+
     pub async fn head(&self) -> u64 {
         quantity(&self.rpc("eth_blockNumber", json!([])).await)
     }
@@ -196,6 +211,32 @@ impl Anvil {
             tokio::time::sleep(RECEIPT_PAUSE).await;
         }
         panic!("anvil mined no block for transaction {hash}");
+    }
+
+    /// Sends each of `transactions`, each with its `from` account, and mines them all in one
+    /// block, in order. Returns their receipts in order, and panics when one reverted.
+    pub async fn send_in_one_block(&self, transactions: Vec<Value>) -> Vec<Value> {
+        self.rpc("evm_setAutomine", json!([false])).await;
+        let mut hashes = Vec::with_capacity(transactions.len());
+        for transaction in transactions {
+            hashes.push(self.rpc("eth_sendTransaction", json!([transaction])).await);
+        }
+        self.rpc("evm_mine", json!([])).await;
+        self.rpc("evm_setAutomine", json!([true])).await;
+        let mut receipts = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let receipt = self.rpc("eth_getTransactionReceipt", json!([hash])).await;
+            assert_eq!(receipt["status"], json!("0x1"), "reverted: {receipt}");
+            receipts.push(receipt);
+        }
+        let block = &receipts[0]["blockNumber"];
+        assert!(
+            receipts
+                .iter()
+                .all(|receipt| &receipt["blockNumber"] == block),
+            "the transactions are in more than one block: {receipts:?}"
+        );
+        receipts
     }
 }
 

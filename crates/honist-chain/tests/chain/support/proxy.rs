@@ -13,6 +13,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use url::Url;
 
 /// Changes the answer to one call: the method, its params, and the answer object (with its
@@ -38,9 +39,52 @@ pub enum Behavior {
     /// Waits before it forwards a request that holds a call the match picks, single or in a
     /// batch, and forwards every other request at once.
     DelayCalls(CallMatch, Duration),
+    /// Holds a request that holds a call the match picks, single or in a batch, at the gate until
+    /// the gate opens, and forwards every other request at once.
+    HoldCalls(CallMatch, Arc<Gate>),
     /// Answers with this HTTP status and a body that names the request's path and query, as a
     /// web server's error page does.
     Refuse(u16),
+}
+
+/// A point where proxies hold requests until the test lets them go, so a test acts at a known
+/// point of a poll. Each held request counts itself as arrived, then waits until the gate opens.
+/// An open gate holds nothing.
+pub struct Gate {
+    arrived: watch::Sender<usize>,
+    open: watch::Sender<bool>,
+}
+
+impl Gate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            arrived: watch::Sender::new(0),
+            open: watch::Sender::new(false),
+        })
+    }
+
+    /// Waits until `count` requests have arrived at the gate.
+    pub async fn arrived(&self, count: usize) {
+        self.arrived
+            .subscribe()
+            .wait_for(|arrived| *arrived >= count)
+            .await
+            .expect("gate");
+    }
+
+    /// Lets every held request through, and every later one.
+    pub fn open(&self) {
+        self.open.send_replace(true);
+    }
+
+    async fn pass(&self) {
+        self.arrived.send_modify(|arrived| *arrived += 1);
+        self.open
+            .subscribe()
+            .wait_for(|open| *open)
+            .await
+            .expect("gate");
+    }
 }
 
 /// One call the proxy received, as the reader sent it.
@@ -134,6 +178,15 @@ impl Proxy {
         self.set(Behavior::DelayCalls(Arc::new(matches), delay));
     }
 
+    /// Holds each request that holds a call `matches` picks at `gate` until it opens.
+    pub fn hold_calls(
+        &self,
+        gate: &Arc<Gate>,
+        matches: impl Fn(&str, &Value) -> bool + Send + Sync + 'static,
+    ) {
+        self.set(Behavior::HoldCalls(Arc::new(matches), Arc::clone(gate)));
+    }
+
     /// Changes the params of each call before it is forwarded, until `pass`.
     pub fn rewrite_requests(&self, rewrite: impl Fn(&str, &mut Value) + Send + Sync + 'static) {
         *self.requests.lock().expect("requests") = Some(Arc::new(rewrite));
@@ -202,6 +255,14 @@ async fn forward(
                 tokio::time::sleep(*delay).await;
             }
         }
+        Behavior::HoldCalls(matches, gate) => {
+            let picked = calls_of(&mut sent.clone())
+                .iter()
+                .any(|call| matches(call["method"].as_str().unwrap_or_default(), &call["params"]));
+            if picked {
+                gate.pass().await;
+            }
+        }
         Behavior::Refuse(status) => {
             return Ok(Response::builder()
                 .status(*status)
@@ -231,6 +292,7 @@ async fn forward(
         | Behavior::Drop
         | Behavior::Delay(_)
         | Behavior::DelayCalls(..)
+        | Behavior::HoldCalls(..)
         | Behavior::Refuse(_) => answer,
     };
     Ok(Response::builder()

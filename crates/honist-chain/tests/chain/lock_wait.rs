@@ -5,14 +5,17 @@
 
 use std::time::{Duration, Instant};
 
-use honist_chain::{LOCK_TIMEOUT, Polled};
+use honist_chain::{LOCK_TIMEOUT, MAX_BLOCKS_PER_POLL, Polled};
 
 use crate::support::alerts::Alerts;
 use crate::support::anvil::FAR_FINALIZED;
+use crate::support::proxy::is_header;
 use crate::support::{CHAIN, TestChain, TestDb};
 
 /// How much longer than `LOCK_TIMEOUT` a poll may take.
 const SLACK: Duration = Duration::from_secs(2);
+/// Blocks mined past one poll range, so a reorg can reach deeper than one walk-back read.
+const DEEP: u64 = 40;
 
 #[tokio::test]
 async fn a_write_that_waits_for_another_session_alerts_and_stores_the_block_later() {
@@ -40,7 +43,7 @@ async fn a_write_that_waits_for_another_session_alerts_and_stores_the_block_late
     assert_eq!(polled.expect("poll"), Polled::Idle);
     assert!(started.elapsed() >= LOCK_TIMEOUT);
     assert_eq!(db.stored(CHAIN).await, stored);
-    let raised = alerts.take();
+    let raised = alerts.take_besides_emitter(emitter);
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].name, "lock_timeout");
     assert_eq!(raised[0].field("chain"), CHAIN.get().to_string());
@@ -54,13 +57,126 @@ async fn a_write_that_waits_for_another_session_alerts_and_stores_the_block_late
         .expect("let go");
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }
 
-/// Each table a poll reads, and what the alert names as waiting when another session holds it.
-const READ_TABLES: [(&str, &str); 2] = [
+/// How long the secondary holds back the call a test takes its table lock during.
+const HOLD: Duration = Duration::from_millis(500);
+const RETRY_PAUSE: Duration = Duration::from_millis(10);
+
+/// Polls once while, from the moment the secondary receives a call that `held` picks, another
+/// session holds `block_fingerprints` in ACCESS EXCLUSIVE mode. The secondary holds that call back
+/// by `HOLD`, so the reader's next read of the stored blocks waits for the lock.
+async fn poll_with_a_lock_from(
+    db: &TestDb,
+    chain: &TestChain,
+    reader: &mut honist_chain::ChainReader,
+    held: impl Fn(&str, &serde_json::Value) -> bool + Send + Sync + Clone + 'static,
+) -> Polled {
+    let picks = held.clone();
+    chain.secondary.delay_calls(HOLD, held);
+    let lock = async {
+        let started = Instant::now();
+        let seen = |calls: Vec<serde_json::Value>| {
+            calls
+                .iter()
+                .any(|params| picks("eth_getBlockByNumber", params))
+        };
+        while !seen(chain.secondary.calls("eth_getBlockByNumber")) {
+            assert!(
+                started.elapsed() < HOLD * 10,
+                "the secondary got no held call"
+            );
+            tokio::time::sleep(RETRY_PAUSE).await;
+        }
+        let mut holder = db.superuser.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE block_fingerprints IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *holder)
+            .await
+            .expect("lock the table");
+        holder
+    };
+    let (polled, holder) = tokio::join!(reader.poll(), lock);
+    holder.rollback().await.expect("let go");
+    chain.secondary.pass();
+    polled.expect("a lock wait ends the poll, not the reader")
+}
+
+/// The walk-back of a reorg deeper than one read reads the stored hashes again for its second
+/// window. A lock on the stored blocks while it walks ends the poll with an alert, and the next
+/// poll recovers.
+#[tokio::test]
+async fn a_walk_back_read_that_waits_for_a_lock_alerts_and_the_next_poll_recovers() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    chain.anvil.mine(MAX_BLOCKS_PER_POLL + DEEP).await;
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    crate::support::poll_until_idle(&mut reader).await;
+    let stored = db.stored(CHAIN).await;
+    let tip = stored.last().expect("tip").number;
+
+    // The split point lies below the first window of the walk-back, which ends one poll range
+    // below the tip.
+    chain.anvil.reorg(MAX_BLOCKS_PER_POLL + DEEP / 2).await;
+    chain.secondary.forget_calls();
+    // The first window of the walk-back is the one read that holds the header below the tip.
+    let below_tip = tip - 1;
+    let polled = poll_with_a_lock_from(&db, &chain, &mut reader, move |method, params| {
+        is_header(method, params, below_tip)
+    })
+    .await;
+    assert_eq!(polled, Polled::Idle);
+    assert_eq!(db.stored(CHAIN).await, stored);
+    let raised = alerts.take_besides_emitter(emitter);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "lock_timeout");
+    assert_eq!(raised[0].field("waited"), "stored_blocks");
+
+    crate::support::poll_until_idle(&mut reader).await;
+    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+}
+
+/// A recovery reads the lowest stored block after both providers' finalized blocks. A lock on the
+/// stored blocks then ends the poll with an alert, and the next poll recovers.
+#[tokio::test]
+async fn a_read_of_the_lowest_block_that_waits_for_a_lock_alerts_and_the_next_poll_recovers() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, FAR_FINALIZED).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    chain.anvil.mine(DEEP).await;
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    reader.poll().await.expect("poll");
+    let stored = db.stored(CHAIN).await;
+
+    chain.anvil.reorg(DEEP / 2).await;
+    chain.secondary.forget_calls();
+    let polled = poll_with_a_lock_from(&db, &chain, &mut reader, |method, params| {
+        method == "eth_getBlockByNumber" && params[0] == serde_json::json!("finalized")
+    })
+    .await;
+    assert_eq!(polled, Polled::Idle);
+    assert_eq!(db.stored(CHAIN).await, stored);
+    let raised = alerts.take_besides_emitter(emitter);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "lock_timeout");
+    assert_eq!(raised[0].field("waited"), "stored_blocks");
+
+    reader.poll().await.expect("poll");
+    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+}
+
+/// Each table a poll reads, and what the alert names as waiting when another session holds it:
+/// the contract rows first, then the stored tip, then the check of the payment records that are
+/// not applied.
+const READ_TABLES: [(&str, &str); 3] = [
     ("checkout_contracts", "contract_rows"),
     ("block_fingerprints", "stored_blocks"),
+    ("payment_records", "records"),
 ];
 
 #[tokio::test]
@@ -93,7 +209,7 @@ async fn a_read_that_waits_for_a_table_lock_alerts_and_the_next_poll_stores_the_
         assert!(started.elapsed() >= LOCK_TIMEOUT, "{table}");
         holder.rollback().await.expect("let go");
         assert_eq!(db.stored(CHAIN).await, stored, "{table}");
-        let raised = alerts.take();
+        let raised = alerts.take_besides_emitter(emitter);
         assert_eq!(raised.len(), 1, "{table}: {raised:?}");
         assert_eq!(raised[0].name, "lock_timeout", "{table}");
         assert_eq!(raised[0].field("chain"), CHAIN.get().to_string());
@@ -102,6 +218,6 @@ async fn a_read_that_waits_for_a_table_lock_alerts_and_the_next_poll_stores_the_
 
         reader.poll().await.expect("poll");
         assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-        assert_eq!(alerts.take(), vec![]);
+        assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
     }
 }

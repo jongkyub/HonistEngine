@@ -31,7 +31,7 @@ async fn a_provider_that_never_gets_past_a_height_raises_reader_stalled_once_the
     // A reader that is catching up stores blocks in every poll, and raises nothing.
     assert!(poll_until_idle(&mut reader).await > 1);
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 
     // The secondary never gets past `frozen`: its head stays there, and it lacks every block
     // above it.
@@ -53,13 +53,13 @@ async fn a_provider_that_never_gets_past_a_height_raises_reader_stalled_once_the
     chain.anvil.mine(MAX_BLOCKS_PER_POLL).await;
     assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
     assert_eq!(db.stored(CHAIN).await, stored);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 
     // One block more.
     chain.anvil.mine(1).await;
     assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
     assert_eq!(db.stored(CHAIN).await, stored);
-    let raised = alerts.take();
+    let raised = alerts.take_besides_emitter(emitter);
     assert_eq!(raised.len(), 1, "{raised:?}");
     let alert = &raised[0];
     assert_eq!(alert.name, "reader_stalled");
@@ -75,7 +75,7 @@ async fn a_provider_that_never_gets_past_a_height_raises_reader_stalled_once_the
     chain.secondary.pass();
     poll_until_idle(&mut reader).await;
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }
 
 /// The chain drops its newest blocks and makes no new one, so both providers report a head below
@@ -94,7 +94,7 @@ async fn both_providers_below_the_stored_tip_raise_reader_stalled_in_every_poll(
     reader.poll().await.expect("poll");
     // Both heads at the stored tip: nothing to say.
     assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
     let stored = db.stored(CHAIN).await;
     let tip = stored.last().expect("tip").number;
 
@@ -103,7 +103,7 @@ async fn both_providers_below_the_stored_tip_raise_reader_stalled_in_every_poll(
     for poll in 0..POLLS_BELOW_TIP {
         assert_eq!(reader.poll().await.expect("poll"), Polled::Idle);
         assert_eq!(db.stored(CHAIN).await, stored, "poll {poll}");
-        let raised = alerts.take();
+        let raised = alerts.take_besides_emitter(emitter);
         assert_eq!(raised.len(), 1, "poll {poll}: {raised:?}");
         let alert = &raised[0];
         assert_eq!(alert.name, "reader_stalled");
@@ -117,5 +117,5 @@ async fn both_providers_below_the_stored_tip_raise_reader_stalled_in_every_poll(
     chain.anvil.emit(emitter, b"new chain").await;
     reader.poll().await.expect("poll");
     assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take(), vec![]);
+    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
 }
