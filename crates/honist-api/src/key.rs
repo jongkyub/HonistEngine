@@ -58,6 +58,11 @@ impl fmt::Debug for ApiKeyHash {
 #[error("the operating system's random source failed: {0}")]
 pub struct RandomSourceError(getrandom::Error);
 
+/// Fills `bytes` from the operating system's random source.
+pub(crate) fn fill_random(bytes: &mut [u8]) -> Result<(), RandomSourceError> {
+    getrandom::fill(bytes).map_err(RandomSourceError)
+}
+
 /// Makes a key for `app` and the hash to store in its `apps` row.
 pub fn new_api_key(app: AppId) -> Result<(ApiKey, ApiKeyHash), RandomSourceError> {
     let mut secret = [0u8; SECRET_BYTES];

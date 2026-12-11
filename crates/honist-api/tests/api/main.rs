@@ -3,8 +3,18 @@
 //! exports HONIST_TEST_DATABASE_URL, its superuser address. With no server there, every test here
 //! fails.
 
+// anvil and the JSON-RPC proxy of the chain reader's tests, for the wallet proof tests.
+#[allow(dead_code)]
+#[path = "../../../honist-chain/tests/chain/support/anvil.rs"]
+mod anvil;
+mod chain;
 mod create;
 mod keys;
+mod payout_pages;
+#[allow(dead_code)]
+#[path = "../../../honist-chain/tests/chain/support/proxy.rs"]
+mod proxy;
 mod reads;
 mod refusals;
 mod support;
+mod wallet_proof;

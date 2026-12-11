@@ -1,0 +1,6 @@
+# The test wallets of the wallet proof tests. The tests build them with forge once per test process.
+[profile.default]
+src = "."
+out = "out"
+libs = []
+solc_version = "0.8.28"

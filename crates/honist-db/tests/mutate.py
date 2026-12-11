@@ -18,7 +18,8 @@ Mutants of the schema come from two places:
     search_path removed or with pg_temp first; and the hand-written mutants of
     HAND_SCHEMA_MUTANTS and HAND_SCHEMA_EDITS: boundaries, row locks, and chain locks.
   - HAND_SQL_MUTANTS: one more migration that gives a run-time role a privilege of its database, or
-    a default privilege on each object a later migration creates.
+    a default privilege on each object a later migration creates, or turns row-level security on
+    for a table without one.
 Mutants of roles.sql add or remove one role attribute, or grant a run-time role a privilege on
 the cluster (HAND_ROLES_MUTANTS). Mutants of the Rust source change one line of src/
 (RUST_MUTANTS) and run on test binaries built from a copy of the workspace.
@@ -61,12 +62,13 @@ SCHEMA_FILE = "0001_schema.sql"
 MUTANT_MIGRATION = "9999_mutant.sql"
 PG_MAJOR = "18"
 
-# Ten slots of four test threads keep ten cores busy. Each test holds about ten connections.
-SLOTS = min(os.cpu_count() or 4, 10)
+# Four slots of four test threads. Every test creates a database and migrates it, and more slots
+# at once slow each run by more than they add. Each test holds about ten connections.
+SLOTS = min(os.cpu_count() or 4, 4)
 TEST_THREADS = 4
 MAX_CONNECTIONS = 100
-# The slowest test waits up to 10 seconds for a lock, and a full run takes about 20 seconds.
-MUTANT_TIMEOUT_SECONDS = 300
+# The slowest test waits up to 10 seconds for a lock. A whole run takes minutes on a loaded machine.
+MUTANT_TIMEOUT_SECONDS = 900
 
 ROLES = {"owner": "honist_owner", "http": "honist_http", "worker": "honist_worker"}
 GRANTEES = {"http": "honist_http", "worker": "honist_worker"}
@@ -203,6 +205,71 @@ HAND_SCHEMA_MUTANTS = [
      "CONSTRAINT uint64_whole CHECK (VALUE = trunc(VALUE))"),
     ("history check refuses only a sequence above its order's", "IF NEW.sequence <> current_order.sequence THEN",
      "IF NEW.sequence > current_order.sequence THEN"),
+    # A payout page is used once, before its expiry, and holds a whole registration or none.
+    ("payout page used at its expiry time", "CHECK (used_at < expires_at)", "CHECK (used_at <= expires_at)"),
+    ("payout page expiry check compares the creation time", "CHECK (used_at < expires_at)",
+     "CHECK (used_at > created_at)"),
+    ("payout page used time cleared after it is set",
+     "NEW.used_at IS DISTINCT FROM OLD.used_at THEN\n        RAISE EXCEPTION 'payout page was used at %'",
+     "NEW.used_at <> OLD.used_at THEN\n        RAISE EXCEPTION 'payout page was used at %'"),
+    ("payout page used-once check fires only on registration pages",
+     "BEFORE UPDATE ON payout_pages\n    FOR EACH ROW EXECUTE",
+     "BEFORE UPDATE ON payout_pages\n    FOR EACH ROW WHEN (OLD.name IS NOT NULL) EXECUTE"),
+    ("payout page used-once check fires only on change pages",
+     "BEFORE UPDATE ON payout_pages\n    FOR EACH ROW EXECUTE",
+     "BEFORE UPDATE ON payout_pages\n    FOR EACH ROW WHEN (OLD.name IS NULL) EXECUTE"),
+    ("payout page used-once check fires after the update, not before it",
+     "BEFORE UPDATE ON payout_pages\n    FOR EACH ROW EXECUTE FUNCTION payout_pages_check_update();",
+     "AFTER UPDATE ON payout_pages\n    FOR EACH ROW EXECUTE FUNCTION payout_pages_check_update();"),
+    ("payout page used-once check runs as its definer",
+     "CREATE FUNCTION payout_pages_check_update() RETURNS trigger\nLANGUAGE plpgsql\n",
+     "CREATE FUNCTION payout_pages_check_update() RETURNS trigger\nLANGUAGE plpgsql SECURITY DEFINER\n"),
+    ("payout page used_at may move to a later time",
+     "NEW.used_at IS DISTINCT FROM OLD.used_at THEN\n        RAISE EXCEPTION 'payout page was used at %'",
+     "NEW.used_at < OLD.used_at THEN\n        RAISE EXCEPTION 'payout page was used at %'"),
+    ("payout page used_at may be cleared",
+     "NEW.used_at IS DISTINCT FROM OLD.used_at THEN\n        RAISE EXCEPTION 'payout page was used at %'",
+     "NEW.used_at IS NOT NULL AND NEW.used_at IS DISTINCT FROM OLD.used_at THEN\n"
+     "        RAISE EXCEPTION 'payout page was used at %'"),
+    ("payout page registration may hold a name without a webhook url",
+     "        (name IS NULL) = (webhook_url IS NULL)\n        AND (name IS NULL) = (api_key_hash IS NULL)",
+     "        (name IS NULL) = (name IS NULL)\n        AND (name IS NULL) = (api_key_hash IS NULL)"),
+    # The payout_pages columns: each one's type and NOT NULL, and an app id with no reference, since
+    # a registration page names an app that does not exist yet.
+    ("payout page app_id may be null",
+     "    app_id uuid NOT NULL,\n    -- The message a wallet signs on the page states both times.",
+     "    app_id uuid,\n    -- The message a wallet signs on the page states both times."),
+    ("payout page app_id references apps",
+     "    app_id uuid NOT NULL,\n    -- The message a wallet signs on the page states both times.",
+     "    app_id uuid NOT NULL REFERENCES apps (id),\n    -- The message a wallet signs on the page states both times."),
+    ("payout page created_at may be null",
+     "    created_at timestamptz NOT NULL,\n    expires_at timestamptz NOT NULL,\n    -- Set once,",
+     "    created_at timestamptz,\n    expires_at timestamptz NOT NULL,\n    -- Set once,"),
+    ("payout page expires_at may be null",
+     "    expires_at timestamptz NOT NULL,\n    -- Set once, when a wallet proves itself on the page, and only before expires_at.",
+     "    expires_at timestamptz,\n    -- Set once, when a wallet proves itself on the page, and only before expires_at."),
+    ("payout page token hash stored as bytea",
+     "    token_hash bytes32 PRIMARY KEY,\n    -- The new app's id for a registration",
+     "    token_hash bytea PRIMARY KEY,\n    -- The new app's id for a registration"),
+    ("payout page API key hash stored as bytea",
+     "    api_key_hash bytes32,\n    webhook_secret bytea,\n    webhook_secret_nonce bytea,\n"
+     "    CONSTRAINT payout_pages_used_before_expiry",
+     "    api_key_hash bytea,\n    webhook_secret bytea,\n    webhook_secret_nonce bytea,\n"
+     "    CONSTRAINT payout_pages_used_before_expiry"),
+    # The worker's privileges on payout_pages: it reads every column, inserts a page unused, and
+    # sets used_at only.
+    ("payout page used_at inserted by the worker",
+     "    webhook_secret, webhook_secret_nonce) ON payout_pages",
+     "    webhook_secret, webhook_secret_nonce, used_at) ON payout_pages"),
+    ("payout page expires_at updated by the worker",
+     "GRANT UPDATE (used_at) ON payout_pages TO honist_worker;",
+     "GRANT UPDATE (used_at, expires_at) ON payout_pages TO honist_worker;"),
+    ("payout page columns all updated by the worker",
+     "GRANT UPDATE (used_at) ON payout_pages TO honist_worker;",
+     "GRANT UPDATE ON payout_pages TO honist_worker;"),
+    ("payout_pages not read by the worker",
+     "    order_history, messages, payout_pages\n    TO honist_worker;",
+     "    order_history, messages\n    TO honist_worker;"),
 ]
 
 # (name, [(text, replacement), ...]) for a mutant that changes two places of
@@ -231,6 +298,16 @@ HAND_SQL_MUTANTS = [
      "DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO honist_http', current_database()); END $$"),
     ("HTTP role moves the payment record sequence",
      "GRANT USAGE, UPDATE ON SEQUENCE payment_records_id_seq TO honist_http"),
+    ("HTTP role reads payout pages through a view that runs as its owner",
+     "CREATE VIEW payout_pages_for_http AS SELECT * FROM payout_pages;\n"
+     "GRANT SELECT ON payout_pages_for_http TO honist_http"),
+    ("worker deletes payout pages", "GRANT DELETE ON payout_pages TO honist_worker"),
+    ("worker truncates payout pages", "GRANT TRUNCATE ON payout_pages TO honist_worker"),
+    ("HTTP role reads the token hash column of payout pages", "GRANT SELECT (token_hash) ON payout_pages TO honist_http"),
+    ("HTTP role inserts payout pages",
+     "GRANT INSERT (token_hash, app_id, created_at, expires_at) ON payout_pages TO honist_http"),
+    ("PUBLIC reads payout pages", "GRANT SELECT ON payout_pages TO PUBLIC"),
+    ("payout_pages row-level security on with no policy", "ALTER TABLE payout_pages ENABLE ROW LEVEL SECURITY"),
     *[(f"new {kind.lower()} granted ALL to {grantee} by default",
        f"ALTER DEFAULT PRIVILEGES FOR ROLE honist_owner IN SCHEMA public GRANT ALL ON {kind} TO {grantee}")
       for kind in ("TABLES", "SEQUENCES", "FUNCTIONS")
@@ -308,6 +385,10 @@ EQUIVALENT = {
     "constraint block_fingerprints_number_not_null":
         "Postgres refuses to drop the NOT NULL of a primary key column, so the mutant changes nothing, and the key "
         "that holds it, block_fingerprints_pkey, is equivalent",
+    "privilege payout_pages row-level security on with no policy":
+        "no role meets it: honist_worker has BYPASSRLS, honist_http and PUBLIC hold no privilege on payout_pages, "
+        "so their statements fail with 42501 either way, and row-level security binds the table's owner, "
+        "honist_owner, only with FORCE ROW LEVEL SECURITY",
 }
 
 

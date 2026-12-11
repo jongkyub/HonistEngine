@@ -192,6 +192,37 @@ CREATE TABLE link_pages (
     used_at timestamptz
 );
 
+-- A page that waits for a payout wallet proof (docs/requirements.md item 1, decision 12): the
+-- registration of a new app, which holds the new app's row until a wallet proves itself on the
+-- page, or a payout wallet change of an existing app. Only honist_worker reads and writes it: no
+-- app is known before the page token is checked, and the HTTP role sees one app per transaction.
+-- app_id has no foreign key, because a registration's app has no row until the proof.
+CREATE TABLE payout_pages (
+    -- SHA-256 of the page token. The token itself is shown once and never stored.
+    token_hash bytes32 PRIMARY KEY,
+    -- The new app's id for a registration, the existing app's id for a change.
+    app_id uuid NOT NULL,
+    -- The message a wallet signs on the page states both times.
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    -- Set once, when a wallet proves itself on the page, and only before expires_at.
+    used_at timestamptz,
+    -- The new app's columns of a registration, all null for a change.
+    name text,
+    webhook_url text,
+    api_key_hash bytes32,
+    webhook_secret bytea,
+    webhook_secret_nonce bytea,
+    CONSTRAINT payout_pages_used_before_expiry CHECK (used_at < expires_at),
+    -- A registration holds every column of the new app, and a change none.
+    CONSTRAINT payout_pages_registration_whole CHECK (
+        (name IS NULL) = (webhook_url IS NULL)
+        AND (name IS NULL) = (api_key_hash IS NULL)
+        AND (name IS NULL) = (webhook_secret IS NULL)
+        AND (name IS NULL) = (webhook_secret_nonce IS NULL)
+    )
+);
+
 CREATE TABLE orders (
     id uuid PRIMARY KEY,
     app_id uuid NOT NULL REFERENCES apps (id),
@@ -436,6 +467,24 @@ $$;
 CREATE TRIGGER link_pages_check_update
     BEFORE UPDATE ON link_pages
     FOR EACH ROW EXECUTE FUNCTION link_pages_check_update();
+
+-- A payout page's used_at goes from null to a time once and never changes again.
+CREATE FUNCTION payout_pages_check_update() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+    IF OLD.used_at IS NOT NULL AND NEW.used_at IS DISTINCT FROM OLD.used_at THEN
+        RAISE EXCEPTION 'payout page was used at %', OLD.used_at
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'payout_pages_used_once';
+    END IF;
+    RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER payout_pages_check_update
+    BEFORE UPDATE ON payout_pages
+    FOR EACH ROW EXECUTE FUNCTION payout_pages_check_update();
 
 -- The two rows a new order reads that the HTTP role may not lock: the checkout contract row and
 -- the app row, each locked FOR SHARE until the order's transaction ends, so a retire or a payout
@@ -781,12 +830,17 @@ GRANT INSERT (event_id, app_id, kind, body) ON messages TO honist_http;
 GRANT UPDATE (address, proven_at) ON wallet_links TO honist_http;
 GRANT UPDATE (used_at) ON link_pages TO honist_http;
 
--- Chain reading, message delivery, and operator commands. Wallet links and link pages belong to
--- the HTTP path alone. An identity column takes the next value of its sequence, so the worker
--- inserts every other column of its table and never an id of its own (OVERRIDING SYSTEM VALUE).
+-- Chain reading, message delivery, operator commands, and payout wallet proofs. Wallet links and
+-- link pages belong to the HTTP path alone, and payout pages to the worker alone. An identity
+-- column takes the next value of its sequence, so the worker inserts every other column of its
+-- table and never an id of its own (OVERRIDING SYSTEM VALUE). A payout page is inserted unused.
 GRANT SELECT ON apps, tokens, checkout_contracts, payment_records, block_fingerprints, orders,
-    order_history, messages
+    order_history, messages, payout_pages
     TO honist_worker;
+GRANT INSERT (token_hash, app_id, created_at, expires_at, name, webhook_url, api_key_hash,
+    webhook_secret, webhook_secret_nonce) ON payout_pages
+    TO honist_worker;
+GRANT UPDATE (used_at) ON payout_pages TO honist_worker;
 GRANT INSERT ON apps, block_fingerprints, order_history, messages TO honist_worker;
 GRANT INSERT (chain_id, address, decimals) ON tokens TO honist_worker;
 GRANT INSERT (chain_id, address, signer, deployed_block, code_hash, verified_at, retired_at)

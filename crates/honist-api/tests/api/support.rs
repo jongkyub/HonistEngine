@@ -14,12 +14,13 @@ use alloy_primitives::{Address, B256, Signature, U256, address, hex};
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
-use honist_api::{ApiState, new_api_key, router};
+use honist_api::wallet_proof::Providers;
+use honist_api::{ApiState, PublicOrigin, new_api_key, router};
 use honist_checkout::{
     Amount, ChainId, CheckoutDeployment, Deadline, OrderId, OrderSigner, OrderTerms, TokenAddress,
     WalletAddress,
 };
-use honist_db::{AppId, Db, HttpPool};
+use honist_db::{AppId, Db, HttpPool, WorkerPool};
 use honist_keys::{KeySource, Secret, open_order_signer};
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -36,10 +37,16 @@ const DATABASE_PREFIX: &str = "honist_api_test_";
 /// Enough for fifty requests at once: each holds one connection at a time.
 pub const HTTP_CONNECTIONS: u32 = 10;
 const OTHER_CONNECTIONS: u32 = 2;
+/// Enough for twenty proofs of one page at once: each holds one connection at a time.
+const WORKER_CONNECTIONS: u32 = 10;
 /// The id an identity column gives a table's first row.
 const FIRST_ROW_ID: i64 = 1;
 /// Longer than any request takes, so a request that hangs fails its test.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Node provider endpoints where nothing listens (port 9, discard), for an engine whose tests read
+/// no chain: a wallet proof that reads the chain through them gets no answer.
+const NO_PRIMARY_PROVIDER: &str = "http://127.0.0.1:9/primary";
+const NO_SECONDARY_PROVIDER: &str = "http://127.0.0.1:9/secondary";
 
 /// Anvil, a test chain, the only kind on which a plain key opens.
 pub const CHAIN: ChainId = ChainId::new(31337);
@@ -93,6 +100,47 @@ pub fn logs() -> String {
     String::from_utf8_lossy(&LOGS.lock().unwrap()).into_owned()
 }
 
+/// The log lines of the events at `level` and above that this thread writes while the capture
+/// lives, as a subscriber at that level writes them, with no span below that level. A test's
+/// current-thread runtime runs the test, its server, and its HTTP clients on this thread.
+pub struct ThreadLogs {
+    lines: Arc<Mutex<Vec<u8>>>,
+    _default: tracing::subscriber::DefaultGuard,
+}
+
+impl ThreadLogs {
+    pub fn capture(level: tracing::Level) -> Self {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&lines);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(level)
+            .with_ansi(false)
+            .with_writer(move || BufferWriter(Arc::clone(&writer)))
+            .finish();
+        Self {
+            lines,
+            _default: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.lines.lock().unwrap()).into_owned()
+    }
+}
+
+struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for BufferWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn capture_logs() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
@@ -110,6 +158,8 @@ pub struct TestDb {
     admin: PgConnectOptions,
     pub http: HttpPool,
     pub worker: PgPool,
+    /// `worker` as the API takes it.
+    pub worker_pool: WorkerPool,
     /// The server's superuser on this database. It bypasses row-level security and every grant,
     /// so a test reads the rows that are really there through it.
     pub superuser: PgPool,
@@ -151,7 +201,8 @@ impl TestDb {
         owner.close().await;
         let http_raw = pool(&admin, &name, honist_db::HTTP_ROLE, HTTP_CONNECTIONS).await;
         let http = HttpPool::new(http_raw).await.expect("HttpPool");
-        let worker = pool(&admin, &name, honist_db::WORKER_ROLE, OTHER_CONNECTIONS).await;
+        let worker = pool(&admin, &name, honist_db::WORKER_ROLE, WORKER_CONNECTIONS).await;
+        let worker_pool = WorkerPool::new(worker.clone()).await.expect("WorkerPool");
         let superuser = PgPoolOptions::new()
             .max_connections(OTHER_CONNECTIONS)
             .connect_with(admin.clone().database(&name))
@@ -162,6 +213,7 @@ impl TestDb {
             admin,
             http,
             worker,
+            worker_pool,
             superuser,
         }
     }
@@ -212,26 +264,40 @@ async fn plain_signer(key: &str, deployment: CheckoutDeployment) -> OrderSigner 
         .expect("open the test signer")
 }
 
-/// The router over `pool` with `signer`, served on a port of its own: its base URL and the task
-/// that serves it.
+/// Node providers where nothing listens.
+pub fn no_providers() -> Providers {
+    Providers::new(
+        NO_PRIMARY_PROVIDER.parse().expect("url"),
+        NO_SECONDARY_PROVIDER.parse().expect("url"),
+    )
+    .expect("two endpoints")
+}
+
+/// The router over `db` with `signer` and `providers`, served on a port of its own, whose
+/// address is the engine's public origin: that origin, and the task that serves it.
 async fn start_server(
-    pool: HttpPool,
+    db: &TestDb,
     signer: OrderSigner,
-) -> (String, tokio::task::JoinHandle<()>) {
-    let routes = router(ApiState {
-        pool,
-        signer,
-        order_lifetime: Duration::from_secs(ORDER_LIFETIME_SECONDS),
-        checkout_page_base: CHECKOUT_PAGE.to_owned(),
-    });
+    providers: Providers,
+) -> (PublicOrigin, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("address"));
+    let origin = PublicOrigin::parse(&base).expect("origin");
+    let routes = router(ApiState {
+        pool: db.http.clone(),
+        signer,
+        order_lifetime: Duration::from_secs(ORDER_LIFETIME_SECONDS),
+        checkout_page_base: CHECKOUT_PAGE.to_owned(),
+        worker: db.worker_pool.clone(),
+        public_origin: origin.clone(),
+        providers,
+    });
     let server = tokio::spawn(async move {
         axum::serve(listener, routes).await.expect("serve");
     });
-    (base, server)
+    (origin, server)
 }
 
 pub fn unique_address() -> Address {
@@ -301,6 +367,8 @@ pub struct TestApi {
     /// Shared with each engine that `another_engine` starts on this database. The last of them
     /// to drop drops the database.
     pub db: Arc<TestDb>,
+    /// The engine's public origin, the address it is served at.
+    pub origin: PublicOrigin,
     base: String,
     client: reqwest::Client,
     pub token: Address,
@@ -321,20 +389,31 @@ impl TestApi {
         Self::with_signer(SIGNER_KEY, DEPLOYMENT).await
     }
 
+    /// The engine with the signer of the checkout contract in use, reading the chain through
+    /// `providers`.
+    pub async fn with_providers(providers: Providers) -> Self {
+        Self::serve(plain_signer(SIGNER_KEY, DEPLOYMENT).await, providers).await
+    }
+
     /// The engine with a signer that `key` opens for `deployment`.
     pub async fn with_signer(key: &str, deployment: CheckoutDeployment) -> Self {
-        Self::serve(plain_signer(key, deployment).await).await
+        Self::serve(plain_signer(key, deployment).await, no_providers()).await
     }
 
     /// A second engine on this engine's database, with a signer that `key` opens for
     /// `deployment`: another server of the engine running at the same time, such as the one that
     /// takes over during a checkout contract rotation.
     pub async fn another_engine(&self, key: &str, deployment: CheckoutDeployment) -> Self {
-        let (base, server) =
-            start_server(self.db.http.clone(), plain_signer(key, deployment).await).await;
+        let (origin, server) = start_server(
+            &self.db,
+            plain_signer(key, deployment).await,
+            no_providers(),
+        )
+        .await;
         Self {
             db: Arc::clone(&self.db),
-            base,
+            base: origin.to_string(),
+            origin,
             client: self.client.clone(),
             token: self.token,
             token_id: self.token_id,
@@ -345,10 +424,14 @@ impl TestApi {
 
     /// The engine with the signer of the checkout contract in use, over a key the test steers.
     pub async fn with_key(key: Arc<ControlledKey>) -> Self {
-        Self::serve(OrderSigner::new(DEPLOYMENT, key).expect("the key is SIGNER's")).await
+        Self::serve(
+            OrderSigner::new(DEPLOYMENT, key).expect("the key is SIGNER's"),
+            no_providers(),
+        )
+        .await
     }
 
-    async fn serve(signer: OrderSigner) -> Self {
+    async fn serve(signer: OrderSigner, providers: Providers) -> Self {
         capture_logs();
         let db = TestDb::new().await;
         // Rows before the token and the checkout contract in use, so neither is row 1 and their
@@ -362,14 +445,15 @@ impl TestApi {
         set_contract_time(&db, contract_id, "verified_at").await;
         assert!(token_id != FIRST_ROW_ID && contract_id != FIRST_ROW_ID && token_id != contract_id);
 
-        let (base, server) = start_server(db.http.clone(), signer).await;
+        let (origin, server) = start_server(&db, signer, providers).await;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("client");
         let api = Self {
             db: Arc::new(db),
-            base,
+            base: origin.to_string(),
+            origin,
             client,
             token,
             token_id,
@@ -496,6 +580,20 @@ impl TestApi {
              Content-Type: application/json\r\nExpect: 100-continue\r\n\
              Content-Length: {body_len}\r\n\r\n"
         )
+    }
+
+    /// Each `honist_http` and `honist_worker` backend of this test's database, by its process id,
+    /// with the time its state last changed: a statement sent on any of them changes the list.
+    pub async fn run_time_backends(&self) -> Vec<(i32, String)> {
+        sqlx::query_as(
+            "SELECT pid, coalesce(state_change::text, '') FROM pg_stat_activity \
+             WHERE datname = current_database() AND usename IN ($1, $2) ORDER BY pid",
+        )
+        .bind(honist_db::HTTP_ROLE)
+        .bind(honist_db::WORKER_ROLE)
+        .fetch_all(&self.db.superuser)
+        .await
+        .expect("pg_stat_activity")
     }
 
     /// How many `honist_http` backends of this test's database are inside a transaction.

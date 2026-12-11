@@ -10,7 +10,7 @@ use honist_db::{HTTP_ROLE, WORKER_ROLE};
 
 use crate::support::{OWNER_ROLE, TestDb};
 
-const TABLES: [&str; 10] = [
+const TABLES: [&str; 11] = [
     "apps",
     "block_fingerprints",
     "checkout_contracts",
@@ -19,12 +19,13 @@ const TABLES: [&str; 10] = [
     "order_history",
     "orders",
     "payment_records",
+    "payout_pages",
     "tokens",
     "wallet_links",
 ];
 
 /// Every column that may hold null. Every other column of `TABLES` is NOT NULL.
-const NULLABLE: [(&str, &str); 15] = [
+const NULLABLE: [(&str, &str); 21] = [
     ("checkout_contracts", "retired_at"),
     ("checkout_contracts", "verified_at"),
     ("link_pages", "used_at"),
@@ -40,6 +41,13 @@ const NULLABLE: [(&str, &str); 15] = [
     ("payment_records", "applied_at"),
     ("payment_records", "dropped_at"),
     ("payment_records", "transfer_log_index"),
+    // A registration page holds the new app's columns, and a change page none.
+    ("payout_pages", "api_key_hash"),
+    ("payout_pages", "name"),
+    ("payout_pages", "used_at"),
+    ("payout_pages", "webhook_secret"),
+    ("payout_pages", "webhook_secret_nonce"),
+    ("payout_pages", "webhook_url"),
 ];
 
 /// The columns of each domain that checks a value, so a column cannot lose its check by being
@@ -80,6 +88,8 @@ const DOMAIN_COLUMNS: [(&str, &[&str]); 6] = [
             "payment_records.block_hash",
             "payment_records.terms_digest",
             "payment_records.tx_hash",
+            "payout_pages.api_key_hash",
+            "payout_pages.token_hash",
         ],
     ),
     ("token_amount", &["orders.amount", "payment_records.amount"]),
@@ -269,6 +279,20 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
     ),
     (WORKER_ROLE, "order_history", "SELECT", Columns::All),
     (WORKER_ROLE, "order_history", "INSERT", Columns::All),
+    // A payout page belongs to the worker alone: it is inserted unused and used once.
+    (WORKER_ROLE, "payout_pages", "SELECT", Columns::All),
+    (
+        WORKER_ROLE,
+        "payout_pages",
+        "INSERT",
+        Columns::AllExcept(&["used_at"]),
+    ),
+    (
+        WORKER_ROLE,
+        "payout_pages",
+        "UPDATE",
+        Columns::Only(&["used_at"]),
+    ),
     (WORKER_ROLE, "messages", "SELECT", Columns::All),
     (WORKER_ROLE, "messages", "INSERT", Columns::All),
     (
@@ -283,7 +307,7 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
 /// Order creation locks its checkout contract row and its app row through the two that run as
 /// their owner, because the HTTP role may not lock them. The worker computes a history row's
 /// message kind. A trigger function fires with no EXECUTE.
-const FUNCTIONS: [(&str, bool, &[&str]); 15] = [
+const FUNCTIONS: [(&str, bool, &[&str]); 16] = [
     ("block_fingerprints_check_delete()", false, &[]),
     ("block_fingerprints_check_new()", false, &[]),
     (
@@ -306,6 +330,7 @@ const FUNCTIONS: [(&str, bool, &[&str]); 15] = [
     ("orders_check_reversal()", false, &[]),
     ("orders_check_update()", false, &[]),
     ("payment_records_check_paid_order()", false, &[]),
+    ("payout_pages_check_update()", false, &[]),
     ("payout_wallet_for_new_order(uuid)", true, &[HTTP_ROLE]),
 ];
 

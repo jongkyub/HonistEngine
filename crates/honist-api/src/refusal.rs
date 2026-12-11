@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
-use crate::request::{MAX_ID_LEN, MAX_PURCHASE_BODY_BYTES};
+use crate::request::MAX_ID_LEN;
 
 #[derive(Debug)]
 pub enum Refusal {
@@ -21,8 +21,8 @@ pub enum Refusal {
     Unauthorized,
     MissingRequestId,
     InvalidRequestId,
-    /// The body is longer than `MAX_PURCHASE_BODY_BYTES`.
-    BodyTooLarge,
+    /// The body is longer than the route reads, this many bytes.
+    BodyTooLarge(usize),
     /// The body is not the JSON of a purchase. Holds serde's account of where.
     InvalidBody(String),
     InvalidAmount,
@@ -42,6 +42,16 @@ pub enum Refusal {
     /// The signer is for a deployment other than the checkout contract in use.
     SignerNotForContract,
     SignerFailed,
+    /// No payout page has this token, or its page was used or expired. Every case gets the same
+    /// reply.
+    PageUnavailable,
+    /// The signature does not prove that the wallet signed the page's message.
+    WalletNotProven,
+    /// A node provider gave no answer, or the two gave different answers, so the wallet proof
+    /// could not be checked.
+    ProvidersUnavailable,
+    /// The proven wallet is a checkout contract or a token contract.
+    PayoutWalletRefused,
     /// A fault of the engine. The cause is in the log, not in the reply.
     Internal,
 }
@@ -84,10 +94,10 @@ impl Refusal {
                 )
                 .into(),
             ),
-            Self::BodyTooLarge => (
+            Self::BodyTooLarge(limit) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "body_too_large",
-                format!("the body must be at most {MAX_PURCHASE_BODY_BYTES} bytes").into(),
+                format!("the body must be at most {limit} bytes").into(),
             ),
             Self::InvalidBody(detail) => (StatusCode::BAD_REQUEST, "invalid_body", detail.into()),
             Self::InvalidAmount => (
@@ -154,6 +164,29 @@ impl Refusal {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "signer_failed",
                 "the engine's signing key gave no signature".into(),
+            ),
+            Self::PageUnavailable => (
+                StatusCode::NOT_FOUND,
+                "page_unavailable",
+                "this page does not exist, was used, or expired; ask the operator for a new one"
+                    .into(),
+            ),
+            Self::WalletNotProven => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "wallet_not_proven",
+                "the signature does not prove that this wallet signed the page's message".into(),
+            ),
+            Self::ProvidersUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "providers_unavailable",
+                "the engine could not read the chain through both node providers in agreement; \
+                 sign again later"
+                    .into(),
+            ),
+            Self::PayoutWalletRefused => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "payout_wallet_refused",
+                "a checkout contract or a token contract cannot be a payout wallet".into(),
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

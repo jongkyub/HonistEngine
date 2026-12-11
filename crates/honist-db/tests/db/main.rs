@@ -12,6 +12,7 @@ mod isolation;
 mod new_orders;
 mod order_history;
 mod order_status;
+mod payout_pages;
 mod pools;
 mod schema;
 mod shadowing;

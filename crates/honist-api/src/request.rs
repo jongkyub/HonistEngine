@@ -137,7 +137,7 @@ impl Purchase {
             .await
             .map_err(|error| {
                 if error.into_inner().is::<LengthLimitError>() {
-                    Refusal::BodyTooLarge
+                    Refusal::BodyTooLarge(MAX_PURCHASE_BODY_BYTES)
                 } else {
                     Refusal::InvalidBody("the body could not be read".to_owned())
                 }
@@ -178,9 +178,11 @@ impl Purchase {
     }
 }
 
-/// `0x` and 40 hex digits in any case. The checksum is not required, because the address only
-/// selects a row of the `tokens` table, never where money goes.
-fn parse_address(text: &str) -> Option<Address> {
+/// `0x` and 40 hex digits in any case. The checksum is not required. A purchase's token address
+/// only selects a row of the `tokens` table. A payout page's address names the wallet that will
+/// receive an app's money, and it counts only when that wallet's signature over a message that
+/// holds the address proves it, so a mistyped address proves nothing.
+pub(crate) fn parse_address(text: &str) -> Option<Address> {
     let hex = text.strip_prefix("0x")?;
     if hex.len() != Address::len_bytes() * 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

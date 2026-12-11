@@ -1,5 +1,7 @@
 //! The HTTP API for app servers (`docs/requirements.md`, items 1, 2, 4, and 11): API keys,
-//! purchase order creation with a request id, order lookup, and a user's orders.
+//! purchase order creation with a request id, order lookup, and a user's orders. Beside it, the
+//! payout pages, on which a wallet proves itself to become an app's payout wallet, with the
+//! operator's functions that open them (`payout_page`, `wallet_proof`).
 //!
 //! `router` builds the routes from their state. Reading settings and binding a port belong to the
 //! engine's binary. Every request runs as `honist_http` in transactions begun for the app its API
@@ -10,9 +12,12 @@
 //! the order has committed, and every order reply is read back from the stored row.
 
 mod key;
+mod origin;
+pub mod payout_page;
 mod refusal;
 mod request;
 mod store;
+pub mod wallet_proof;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,16 +29,18 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use honist_checkout::{ChainId, Deadline, OrderId, OrderSigner, OrderTerms, SignOrderError};
-use honist_db::{AppId, HttpPool};
+use honist_db::{AppId, HttpPool, WorkerPool};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
+pub use origin::{OriginError, PublicOrigin};
 
 use key::authenticate;
 use refusal::{Refusal, internal};
 use request::{Purchase, RequestId, UserId};
 use store::{NewPurchase, StoredOrder};
+use wallet_proof::Providers;
 
 /// The most orders one page of a user's orders holds.
 pub const ORDERS_PAGE_SIZE: u16 = 50;
@@ -48,6 +55,12 @@ pub struct ApiState {
     pub order_lifetime: Duration,
     /// The checkout page's address. An order's link is this, then the app id, then the order id.
     pub checkout_page_base: String,
+    /// The payout pages' connections. No API key route uses them.
+    pub worker: WorkerPool,
+    /// Where the engine's payout pages are served, which the message a wallet signs names.
+    pub public_origin: PublicOrigin,
+    /// The node providers a wallet proof reads the chain through.
+    pub providers: Providers,
 }
 
 struct Api {
@@ -55,6 +68,9 @@ struct Api {
     signer: OrderSigner,
     order_lifetime_seconds: u64,
     checkout_page_base: String,
+    worker: WorkerPool,
+    public_origin: PublicOrigin,
+    providers: Providers,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -63,11 +79,15 @@ pub fn router(state: ApiState) -> Router {
         signer: state.signer,
         order_lifetime_seconds: state.order_lifetime.as_secs(),
         checkout_page_base: state.checkout_page_base.trim_end_matches('/').to_owned(),
+        worker: state.worker,
+        public_origin: state.public_origin,
+        providers: state.providers,
     };
     Router::new()
         .route("/v1/orders", post(create_order))
         .route("/v1/orders/{order_id}", get(get_order))
         .route("/v1/users/{user_id}/orders", get(list_user_orders))
+        .merge(payout_page::routes())
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(Arc::new(api))

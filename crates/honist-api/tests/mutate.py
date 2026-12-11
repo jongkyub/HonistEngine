@@ -9,7 +9,10 @@ the wrong clock or block, a request hash that skips a field or part of one, an i
 as sent, a reply that takes a field from the request's own reads instead of the stored row, a key
 check that lets a wrong key in, a body read before the key is checked in full, a key replaced while
 the body was held back and not checked again, a reply that is not JSON, a list that shows another
-user's orders, and so on. MUTANTS below lists them, each with what it gets wrong.
+user's orders, a wallet proof that checks a message other than the engine's own or takes one node
+provider's word, a payout page that works twice or after its expiry, a used mark outside the
+proof's transaction, a secret in a log line, and so on. MUTANTS below lists them, each with what
+it gets wrong.
 `just check-api-mutants` runs this script.
 
 Usage: python3 -I crates/honist-api/tests/mutate.py [WORD...]
@@ -54,7 +57,8 @@ LOG_DIR = WORK / "logs"
 DATABASE_URL_VAR = "HONIST_TEST_DATABASE_URL"
 COPIED_FILES = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
 COPIED_DIRECTORIES = ["crates", "test-vectors", "contracts/src"]
-# A full run of the API tests takes a few seconds; a request that hangs fails at its 30 s timeout.
+# A full run of the API tests takes one to two minutes; a request that hangs fails at its 30 s
+# timeout.
 RUN_TIMEOUT_SECONDS = 600
 BUILD_ERROR_TAIL = 2000
 FAILURE_NAMES_SHOWN = 3
@@ -70,6 +74,86 @@ KEY = "src/key.rs"
 REQUEST = "src/request.rs"
 STORE = "src/store.rs"
 REFUSAL = "src/refusal.rs"
+ORIGIN = "src/origin.rs"
+PROOF = "src/wallet_proof/mod.rs"
+MESSAGE = "src/wallet_proof/message.rs"
+PROVIDERS = "src/wallet_proof/providers.rs"
+PAGE = "src/payout_page/mod.rs"
+OPERATOR = "src/payout_page/operator.rs"
+
+# The proof route's body and its wallet proof, from the end of `ProofBody` to the proof's check.
+PROOF_ROUTE_START = "    signature: String,\n}\n\n#[derive(Serialize)]\nstruct ProofReply {"
+PROOF_CHECK = ("    prove(&api.providers, &message, &signature)\n"
+               "        .await\n"
+               "        .map_err(proof_refusal)?;\n")
+
+
+def client_message() -> tuple[str, str]:
+    """The proof route with a `message` field the client may send: the engine checks the
+    signature over the client's text when the signature recovers to the address."""
+    text = (REPO / CRATE / PAGE).read_text()
+    start = text.index(PROOF_ROUTE_START)
+    end = text.index(PROOF_CHECK, start) + len(PROOF_CHECK)
+    old = text[start:end]
+    new = old.replace("    signature: String,\n}", "    signature: String,\n    message: Option<String>,\n}", 1)
+    new = new.replace(PROOF_CHECK, (
+        "    let text = body.message.clone().unwrap_or_else(|| message.text());\n"
+        "    let recovered = alloy_primitives::Signature::from_raw(&signature)\n"
+        "        .ok()\n"
+        "        .and_then(|s| s.recover_address_from_msg(text.as_bytes()).ok());\n"
+        "    if recovered != Some(address) {\n" + PROOF_CHECK + "    }\n"))
+    return old, new
+
+
+# The registration's page insert, which an early app insert goes before.
+REGISTRATION_INSERT = ("        \"INSERT INTO payout_pages (token_hash, app_id, created_at, expires_at, name, "
+                       "webhook_url, \\\n")
+EARLY_APP = ("        \"WITH early_app AS (INSERT INTO apps (id, name, payout_wallet, payout_wallet_proven_at, \\\n"
+             "             webhook_url, api_key_hash, webhook_secret, webhook_secret_nonce) \\\n"
+             "             VALUES ($2, $4, '\\\\x0000000000000000000000000000000000000001', now(), $5, $6, $7, \\\n"
+             "             $8)) \\\n"
+             "         INSERT INTO payout_pages (token_hash, app_id, created_at, expires_at, name, "
+             "webhook_url, \\\n")
+# The proof route's transaction, which marks the page used and writes the app.
+PROOF_TRANSACTION = "        .map_err(proof_refusal)?;\n\n    let mut tx = api.worker.begin().await?;"
+# The proof's mark: a page only while unused and unexpired.
+USE_PAGE = "WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \\\n         RETURNING"
+OPEN_PAGE = "WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()\","
+ERC1271_CHECK = "CallAnswer::Returned(bytes) if bytes[..] == ERC1271_MAGIC_WORD[..] => Ok(Proof::Contract),"
+VALIDATOR_CHECK = "CallAnswer::Returned(bytes) if bytes[..] == VALIDATOR_VALID => Ok(Proof::Undeployed),"
+VALIDATOR_BRANCH = ("            " + VALIDATOR_CHECK + "\n"
+                    "            CallAnswer::Returned(_) | CallAnswer::Reverted => Err(ProofError::NotProven),\n")
+BOTH_ANSWERS = "        let (primary, secondary) = (primary?, secondary?);\n"
+BOTH_AT_ONCE = ("        let (primary, secondary) = tokio::join!(\n"
+                "            self.primary.call(chain_id, &request),\n"
+                "            self.secondary.call(chain_id, &request)\n"
+                "        );\n")
+REVERT_TEST = "payload.code == REVERTED_CODE || payload.message.starts_with(REVERTED_MESSAGE)"
+STATEMENT_CHARACTERS = 'b" -._~:/?#[]@!$&\'()*+,;="'
+# The proof's write of the app's row: a payout change's update and a registration's insert, each
+# with its check that it wrote one row.
+SET_WALLET = ('        "UPDATE apps SET payout_wallet = $2, payout_wallet_proven_at = now() WHERE id = $1",\n'
+              "    )\n"
+              "    .bind(Db(app))\n"
+              "    .bind(Db(payout_wallet))\n"
+              "    .execute(&mut **tx)\n"
+              "    .await?;\n"
+              "    if updated.rows_affected() != 1 {\n")
+INSERT_APP = ('         FROM payout_pages WHERE token_hash = $1",\n'
+              "    )\n"
+              "    .bind(Db(sha256(token.as_bytes())))\n"
+              "    .bind(Db(payout_wallet))\n"
+              "    .execute(&mut **tx)\n"
+              "    .await?;\n"
+              "    if inserted.rows_affected() != 1 {\n")
+REFUSAL_OF_PROVIDERS = ("        ProofError::ProvidersDisagree | ProofError::ProviderUnavailable(_) => {\n"
+                        "            Refusal::ProvidersUnavailable\n"
+                        "        }\n")
+PAGE_LOOKUP = "    let (Db(app), registration, created_at, expires_at) = page.ok_or(Refusal::PageUnavailable)?;"
+MESSAGE_BODY = "        MAX_MESSAGE_BODY_BYTES,\n"
+PROOF_BODY = "        MAX_PROOF_BODY_BYTES,\n"
+LIFETIME_BOUNDS = ".filter(|&seconds| seconds > 0 && lifetime <= MAX_PAGE_LIFETIME)"
+VALIDATOR_CODE = '"608060405234801561001057600080fd5b50604051610d65380380610d6583398101604081905261002f91610124565b"'
 
 # The read-back of the order a request id names, right after the insert.
 READ_BACK = ("    let stored = store::order_by_request_id(&mut insert, app, &request_id)\n"
@@ -92,6 +176,18 @@ class Mutant:
 
 # (what the wrong version gets wrong, file under the crate, text, replacement). Each text appears
 # exactly once in its file.
+#
+# Left out, because no test can tell them from the right version:
+# - The key route for signatures of 65 bytes or more (`>=` for `==` before `Signature::from_raw`).
+#   `from_raw` refuses every length but 65 ("expected exactly 65 bytes", alloy-primitives 1.7.3),
+#   and both versions then make the same EIP-1271 call.
+# - A commit in place of the rollback after the message route's `open_page`. The transaction ran
+#   one SELECT and wrote nothing, so the commit and the rollback leave the same rows.
+# - The validator built with `optimizer_runs = 201`, and a comment of ValidateSigOffchain.sol
+#   changed. forge builds the same init code from either: erc6492/foundry.toml appends no metadata,
+#   so a comment cannot reach the code, and this contract's code is the same at 200 and 201 runs.
+# - Row-level security turned on for payout_pages with no policy: crates/honist-db/tests/mutate.py
+#   lists it among its equivalent versions, with the reason.
 MUTANTS = [Mutant(*m) for m in [
     # A signature leaves before its order is committed.
     ("replies with the signature when the commit fails", LIB,
@@ -297,9 +393,10 @@ MUTANTS = [Mutant(*m) for m in [
     ("reads one byte more than the body limit", REQUEST,
      "to_bytes(body, MAX_PURCHASE_BODY_BYTES)", "to_bytes(body, MAX_PURCHASE_BODY_BYTES + 1)"),
     ("answers a body that failed to arrive as a body over the limit", REQUEST,
-     "Refusal::InvalidBody(\"the body could not be read\".to_owned())", "Refusal::BodyTooLarge"),
+     "Refusal::InvalidBody(\"the body could not be read\".to_owned())",
+     "Refusal::BodyTooLarge(MAX_PURCHASE_BODY_BYTES)"),
     ("answers a body over the limit as invalid_body", REQUEST,
-     "                    Refusal::BodyTooLarge\n",
+     "                    Refusal::BodyTooLarge(MAX_PURCHASE_BODY_BYTES)\n",
      "                    Refusal::InvalidBody(\"the body is too long\".to_owned())\n"),
     ("answers a body over the limit with a plain-text 413", REFUSAL,
      "        let (status, code, message) = self.parts();\n",
@@ -406,6 +503,233 @@ MUTANTS = [Mutant(*m) for m in [
     ("leaves the app id out of the checkout link", LIB,
      "format!(\"{}/{}/{id}\", api.checkout_page_base, app.as_uuid())",
      "format!(\"{}/{id}\", api.checkout_page_base)"),
+    # The message a wallet signs: each field the engine's own, each in the text.
+    ("the nonce left out of the message", MESSAGE, "nonce = self.nonce.0,", "nonce = \"00000000\","),
+    ("the chain id left out of the message", MESSAGE, "chain_id = self.chain_id,", "chain_id = 31337,"),
+    ("the origin left out of the message", MESSAGE,
+     "origin = self.origin,", "origin = \"https://engine.example\","),
+    ("the issue time left out of the message", MESSAGE,
+     "issued_at = self.issued_at.0,", "issued_at = \"2026-01-01T00:00:00Z\","),
+    ("the expiry time left out of the message", MESSAGE,
+     "expires_at = self.expires_at.0,", "expires_at = \"2026-01-01T00:15:00Z\","),
+    ("the statement left out of the message", MESSAGE,
+     "statement = self.statement.0,", "statement = \"Sign in.\","),
+    ("the address left out of the message", MESSAGE,
+     "address = self.address.to_checksum(None),", "address = \"0x0000000000000000000000000000000000000001\","),
+    ("the address written in lower case, not EIP-55", MESSAGE,
+     "address = self.address.to_checksum(None),", "address = format!(\"{:#x}\", self.address),"),
+    ("the page URI left out of the message", MESSAGE, "uri = self.uri,", "uri = \"https://engine.example/\","),
+    ("a statement may hold any character", MESSAGE,
+     "text.bytes().all(allowed).then_some(Self(text))", "Some(Self(text)).filter(|_| allowed(b' '))"),
+    ("a nonce shorter than EIP-4361 allows", MESSAGE, "text.len() >= MIN_NONCE_LEN", "!text.is_empty()"),
+    ("the message's chain is not the engine's", PAGE,
+     "chain_id: api.signer.deployment().chain_id.get(),", "chain_id: 1,"),
+    ("a message from the client", PAGE, *client_message()),
+    ("the message's version is 2", MESSAGE, 'const SIGN_IN_VERSION: &str = "1";', 'const SIGN_IN_VERSION: &str = "2";'),
+    ("a statement may hold a carriage return", MESSAGE,
+     STATEMENT_CHARACTERS, STATEMENT_CHARACTERS.replace(';="', ';=\\r"')),
+    ("a statement may not hold a semicolon", MESSAGE, STATEMENT_CHARACTERS, STATEMENT_CHARACTERS.replace(",;=", ",=")),
+    ("a nonce may hold any printable character", MESSAGE,
+     "text.bytes().all(|b| b.is_ascii_alphanumeric())", "text.bytes().all(|b| b.is_ascii_graphic())"),
+    ("the message's URI is the message route", PAGE,
+     "uri: api.public_origin.join(PAGE_PATH),", "uri: api.public_origin.join(MESSAGE_PATH),"),
+    ("the message's issue time is the page's expiry", PAGE,
+     "issued_at: time(page.created_at)?,", "issued_at: time(page.expires_at)?,"),
+    ("every page's statement is the registration's", PAGE, "let statement = if page.registration {", "let statement = if true {"),
+    # The wallet proof.
+    ("any nonzero EIP-1271 answer proves the wallet", PROOF,
+     ERC1271_CHECK, ERC1271_CHECK.replace("bytes[..] == ERC1271_MAGIC_WORD[..]", "bytes.iter().any(|b| *b != 0)")),
+    ("an EIP-1271 answer checked on its first four bytes", PROOF,
+     ERC1271_CHECK, ERC1271_CHECK.replace("bytes[..] == ERC1271_MAGIC_WORD[..]",
+                                          "bytes.starts_with(&ERC1271_MAGIC_WORD[..4])")),
+    ("a reverting wallet contract proves itself", PROOF,
+     "        CallAnswer::Returned(_) | CallAnswer::Reverted => Err(ProofError::NotProven),\n    }\n}",
+     "        CallAnswer::Reverted => Ok(Proof::Contract),\n"
+     "        CallAnswer::Returned(_) => Err(ProofError::NotProven),\n    }\n}"),
+    ("any answer of the ERC-6492 validator proves the wallet", PROOF,
+     "CallAnswer::Returned(bytes) if bytes[..] == VALIDATOR_VALID => Ok(Proof::Undeployed),",
+     "CallAnswer::Returned(_) => Ok(Proof::Undeployed),"),
+    ("an ERC-6492 signature checked as a wallet contract's", PROOF,
+     "if signature.ends_with(ERC6492_SUFFIX.as_slice()) {", "if signature.is_empty() {"),
+    ("any key's signature proves the address", PROOF, "if recovered == Some(address) {", "if recovered.is_some() {"),
+    ("the message hashed without the EIP-191 prefix", PROOF,
+     "let hash = eip191_hash_message(message.text());", "let hash = alloy_primitives::keccak256(message.text());"),
+    ("an EIP-1271 answer of 32 bytes checked on its first four bytes", PROOF, ERC1271_CHECK,
+     ERC1271_CHECK.replace("bytes[..] == ERC1271_MAGIC_WORD[..]",
+                           "bytes.len() == 32 && bytes[..4] == ERC1271_MAGIC_WORD[..4]")),
+    ("an EIP-1271 answer longer than the word proves when it starts with the word", PROOF, ERC1271_CHECK,
+     ERC1271_CHECK.replace("bytes[..] == ERC1271_MAGIC_WORD[..]",
+                           "bytes.len() >= 32 && bytes[..32] == ERC1271_MAGIC_WORD[..]")),
+    ("an EIP-1271 answer with the magic value in its last four bytes proves too", PROOF, ERC1271_CHECK,
+     ERC1271_CHECK.replace("bytes[..] == ERC1271_MAGIC_WORD[..]",
+                           "bytes[..] == ERC1271_MAGIC_WORD[..] || (bytes.len() == 32 && bytes[28..] == ERC1271_MAGIC_WORD[..4])")),
+    ("a validator answer of several bytes that starts with 1 proves", PROOF,
+     VALIDATOR_CHECK, VALIDATOR_CHECK.replace("bytes[..] == VALIDATOR_VALID", "bytes.first() == Some(&1)")),
+    ("a reverting validator proves the wallet", PROOF, VALIDATOR_BRANCH,
+     "            " + VALIDATOR_CHECK + "\n"
+     "            CallAnswer::Returned(_) => Err(ProofError::NotProven),\n"
+     "            CallAnswer::Reverted => Ok(Proof::Undeployed),\n"),
+    ("the key route skipped", PROOF, "if signature.len() == KEY_SIGNATURE_LEN {", "if false {"),
+    ("the ERC-6492 suffix looked for at the start", PROOF,
+     "if signature.ends_with(ERC6492_SUFFIX.as_slice()) {", "if signature.starts_with(ERC6492_SUFFIX.as_slice()) {"),
+    ("the validator called at the address instead of run as init code", PROOF,
+     "providers.call(message.chain_id, None, init.into())", "providers.call(message.chain_id, Some(address), init.into())"),
+    ("the validator given a zero hash", PROOF,
+     "(address, hash, Bytes::copy_from_slice(signature))",
+     "(address, alloy_primitives::B256::ZERO, Bytes::copy_from_slice(signature))"),
+    ("the EIP-1271 call sent to the zero address", PROOF,
+     ".call(message.chain_id, Some(address), call.abi_encode().into())",
+     ".call(message.chain_id, Some(alloy_primitives::Address::ZERO), call.abi_encode().into())"),
+    ("one digit of the validator's init code changed", "src/wallet_proof/erc6492.rs",
+     VALIDATOR_CODE, VALIDATOR_CODE.replace("91610124565b", "91610125565b")),
+    ("the validator source skips the prepare call for a deployed wallet", "erc6492/ValidateSigOffchain.sol",
+     "if (contractCodeLen == 0 || tryPrepare) {", "if (contractCodeLen == 0) {"),
+    # The two node providers.
+    ("one provider only", PROVIDERS,
+     BOTH_ANSWERS, "        let primary = primary?;\n        let _ = secondary;\n        let secondary = primary.clone();\n"),
+    ("a provider without an answer is skipped", PROVIDERS,
+     BOTH_ANSWERS,
+     "        let (primary, secondary) = match (primary, secondary) {\n"
+     "            (Ok(a), Ok(b)) => (a, b),\n"
+     "            (Ok(a), Err(_)) | (Err(_), Ok(a)) => (a.clone(), a),\n"
+     "            (Err(e), Err(_)) => return Err(e),\n"
+     "        };\n"),
+    ("two answers pass on the primary's", PROVIDERS, "            return Err(ProofError::ProvidersDisagree);\n", ""),
+    ("a provider on another chain is read", PROVIDERS,
+     "            Ok((id, answer)) if id == chain_id => return Ok(answer),",
+     "            Ok((_, answer)) => return Ok(answer),"),
+    ("no time limit on a provider", PROVIDERS,
+     "tokio::time::timeout(PROVIDER_CALL_TIMEOUT, self.read(request))",
+     "tokio::time::timeout(Duration::MAX, self.read(request))"),
+    ("a provider's error answer counted as a revert", PROVIDERS,
+     "            Err(error) if reverted(&error) => CallAnswer::Reverted,\n            Err(_) => return Err(Failure::NoAnswer),",
+     "            Err(_) => CallAnswer::Reverted,"),
+    ("two equal endpoints accepted as two providers", PROVIDERS, "if primary == secondary {", "if false {"),
+    ("the time limit holds the primary only", PROVIDERS,
+     "let read = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, self.read(request))",
+     "let limit = if self.name == ProviderName::Primary { PROVIDER_CALL_TIMEOUT } else { Duration::MAX };\n"
+     "        let read = tokio::time::timeout(limit, self.read(request))"),
+    ("the secondary's chain not compared", PROVIDERS,
+     "Ok((id, answer)) if id == chain_id => return Ok(answer),",
+     "Ok((id, answer)) if id == chain_id || self.name == ProviderName::Secondary => return Ok(answer),"),
+    ("a revert told by its message only", PROVIDERS, REVERT_TEST, "payload.message.starts_with(REVERTED_MESSAGE)"),
+    ("a revert told by its code only", PROVIDERS, REVERT_TEST, "payload.code == REVERTED_CODE"),
+    ("the call run on the pending block", PROVIDERS, 'const LATEST: &str = "latest";', 'const LATEST: &str = "pending";'),
+    ("the call run on the finalized block", PROVIDERS, 'const LATEST: &str = "latest";', 'const LATEST: &str = "finalized";'),
+    ("the providers asked one after the other", PROVIDERS, BOTH_AT_ONCE,
+     "        let primary = self.primary.call(chain_id, &request).await;\n"
+     "        let secondary = self.secondary.call(chain_id, &request).await;\n"),
+    ("two answers of one kind counted as agreement", PROVIDERS,
+     "        if primary != secondary {",
+     "        if std::mem::discriminant(&primary) != std::mem::discriminant(&secondary) {"),
+    ("two answers that disagree logged whole", PROVIDERS,
+     "                primary = %primary.logged(),\n                secondary = %secondary.logged(),\n",
+     "                ?primary,\n                ?secondary,\n"),
+    # A page works once, before its expiry by the database's clock, and in one transaction.
+    ("the used mark outside the proof's transaction", PAGE,
+     "        return Err(Refusal::PageUnavailable);\n    };\n    if contract_address(&mut tx, address).await? {",
+     "        return Err(Refusal::PageUnavailable);\n    };\n    tx.commit().await?;\n"
+     "    let mut tx = api.worker.begin().await?;\n    if contract_address(&mut tx, address).await? {"),
+    ("expiry by the engine's read before the chain read, not the database's clock at the use", PAGE,
+     USE_PAGE, USE_PAGE.replace(" AND expires_at > now()", "")),
+    ("a page that works twice", PAGE,
+     "\"UPDATE payout_pages SET used_at = now() \\", "\"UPDATE payout_pages SET used_at = used_at \\"),
+    ("a used page taken when it is marked", PAGE, USE_PAGE, USE_PAGE.replace(" AND used_at IS NULL", "")),
+    ("a used page still gives its message", PAGE, OPEN_PAGE, OPEN_PAGE.replace(" AND used_at IS NULL", "")),
+    ("an expired page still gives its message", PAGE, OPEN_PAGE, OPEN_PAGE.replace(" AND expires_at > now()", "")),
+    ("a used page refused unlike a missing one", PAGE,
+     "    let Some((Db(app), registration)) = used else {\n        return Err(Refusal::PageUnavailable);",
+     "    let Some((Db(app), registration)) = used else {\n        return Err(Refusal::WalletNotProven);"),
+    ("a change page inserts an app and a registration page changes one", PAGE,
+     "RETURNING app_id, name IS NOT NULL\",", "RETURNING app_id, name IS NULL\","),
+    ("the proof writes through honist_http", PAGE,
+     PROOF_TRANSACTION, PROOF_TRANSACTION.replace("api.worker.begin()", "api.pool.begin(page.app)")),
+    ("the page mark ignores which page", PAGE, USE_PAGE, USE_PAGE.replace("WHERE token_hash = $1 AND", "WHERE (token_hash = $1 OR true) AND")),
+    ("the page lookup ignores which page", PAGE, OPEN_PAGE, OPEN_PAGE.replace("WHERE token_hash = $1 AND", "WHERE (token_hash = $1 OR true) AND")),
+    ("a refused wallet leaves the page used", PAGE,
+     "    if contract_address(&mut tx, address).await? {\n        return Err(Refusal::PayoutWalletRefused);",
+     "    if contract_address(&mut tx, address).await? {\n        tx.commit().await?;\n        return Err(Refusal::PayoutWalletRefused);"),
+    ("a refusal of two disagreeing providers is wallet_not_proven", PAGE, REFUSAL_OF_PROVIDERS,
+     "        ProofError::ProvidersDisagree => Refusal::WalletNotProven,\n"
+     "        ProofError::ProviderUnavailable(_) => Refusal::ProvidersUnavailable,\n"),
+    ("a refusal of a silent provider is wallet_not_proven", PAGE, REFUSAL_OF_PROVIDERS,
+     "        ProofError::ProvidersDisagree => Refusal::ProvidersUnavailable,\n"
+     "        ProofError::ProviderUnavailable(_) => Refusal::WalletNotProven,\n"),
+    # The payout wallet and the app's row.
+    ("a token accepted as a payout wallet", PAGE,
+     "    if contract_address(&mut tx, address).await? {", "    if false && contract_address(&mut tx, address).await? {"),
+    ("a checkout contract accepted as a payout wallet", PAGE,
+     "\"SELECT EXISTS (SELECT 1 FROM checkout_contracts WHERE address = $1) \\",
+     "\"SELECT EXISTS (SELECT 1 FROM checkout_contracts WHERE address = $1 AND false) \\"),
+    ("the payout wallet's proven time kept", PAGE,
+     "\"UPDATE apps SET payout_wallet = $2, payout_wallet_proven_at = now() WHERE id = $1\",",
+     "\"UPDATE apps SET payout_wallet = $2 WHERE id = $1\","),
+    ("the app row inserted before the proof", OPERATOR, REGISTRATION_INSERT, EARLY_APP),
+    ("the order route writes the payout wallet", LIB,
+     "    let receiver = store::payout_wallet(&mut reads, app).await?;",
+     "    let receiver = store::payout_wallet(&mut reads, app).await?;\n"
+     "    sqlx::query(\"UPDATE apps SET payout_wallet = payout_wallet WHERE id = $1\")\n"
+     "        .bind(honist_db::Db(app))\n        .execute(&mut *reads)\n        .await?;"),
+    ("a payout change sets the wallet of every app", PAGE,
+     SET_WALLET, SET_WALLET.replace("WHERE id = $1", "WHERE true OR id = $1").replace("!= 1 {", "== 0 {")),
+    ("a registration inserts an app for every registration page", PAGE,
+     INSERT_APP, INSERT_APP.replace("WHERE token_hash = $1", "WHERE token_hash = $1 OR name IS NOT NULL")
+     .replace("!= 1 {", "== 0 {")),
+    ("a token of another chain accepted as a payout wallet", PAGE,
+     "OR EXISTS (SELECT 1 FROM tokens WHERE address = $1)",
+     "OR EXISTS (SELECT 1 FROM tokens WHERE address = $1 AND chain_id = 31337)"),
+    ("a retired checkout contract accepted as a payout wallet", PAGE,
+     "SELECT 1 FROM checkout_contracts WHERE address = $1)",
+     "SELECT 1 FROM checkout_contracts WHERE address = $1 AND retired_at IS NULL)"),
+    ("the reply's wallet in lower case", PAGE,
+     "payout_wallet: address.to_checksum(None),", 'payout_wallet: format!("{address:#x}"),'),
+    # The nonce: one-way from the page token.
+    ("the nonce is part of the token's stored hash", PAGE, "        .chain_update(NONCE_DOMAIN)\n", ""),
+    ("every page has one nonce", PAGE, "        .chain_update(token.as_bytes())\n", ""),
+    ("a page token of 128 bits", PAGE, "const TOKEN_BYTES: usize = 32;", "const TOKEN_BYTES: usize = 16;"),
+    ("a nonce of 8 hex digits", PAGE, "const NONCE_BYTES: usize = 16;", "const NONCE_BYTES: usize = 4;"),
+    # The operator's functions.
+    ("the webhook URL check left out", OPERATOR,
+     "    if !https_or_loopback(&webhook_url) {", "    if false && !https_or_loopback(&webhook_url) {"),
+    ("http accepted to any host", ORIGIN, "        HTTP => match url.host() {", "        HTTP => true || match url.host() {"),
+    ("the webhook secret sealed for another app", OPERATOR,
+     "new_webhook_secret(secret_key, app_id)?", "new_webhook_secret(secret_key, AppId::from_uuid(Uuid::nil()))?"),
+    ("the webhook secret stored in the clear", OPERATOR,
+     ".bind(&sealed.ciphertext)", ".bind(webhook_secret.reveal().as_bytes().to_vec())"),
+    ("the page lives a day", OPERATOR,
+     "created_at + $3 * interval '1 second', $4", "created_at + $3 * interval '1 day', $4"),
+    ("a page may live for zero seconds", OPERATOR, LIFETIME_BOUNDS, LIFETIME_BOUNDS.replace("seconds > 0", "seconds >= 0")),
+    ("a page may live longer than a day", OPERATOR, LIFETIME_BOUNDS, LIFETIME_BOUNDS.replace(" && lifetime <= MAX_PAGE_LIFETIME", "")),
+    ("a host that ends in localhost is loopback", ORIGIN,
+     "name.eq_ignore_ascii_case(LOCALHOST)", "name.ends_with(LOCALHOST)"),
+    ("0.0.0.0 is loopback", ORIGIN,
+     "Some(Host::Ipv4(ip)) => ip.is_loopback(),", "Some(Host::Ipv4(ip)) => ip.is_loopback() || ip.is_unspecified(),"),
+    ("the public origin may carry a path", ORIGIN, 'url.path() == "/"', "true"),
+    ("the public origin may carry a user name", ORIGIN, "url.username().is_empty()", "true"),
+    ("the public origin may carry a query", ORIGIN, "&& url.query().is_none()\n", "\n"),
+    ("the public origin may carry a fragment", ORIGIN, "&& url.fragment().is_none();", ";"),
+    # Secrets out of logs and Debug output, and the page out of frames.
+    ("the page token logged", PAGE,
+     "        payout_wallet = %address,\n", "        payout_wallet = %address,\n        page = %body.page,\n"),
+    ("the page address shown in Debug", PAGE, "f.write_str(\"PageAddress(..)\")", "f.write_str(&self.0)"),
+    ("the page can be framed", PAGE, "            (X_FRAME_OPTIONS, \"DENY\"),\n", ""),
+    ("the page address puts the token in the query", PAGE,
+     'Self(format!("{}#{}", origin.join(PAGE_PATH), token.0))', 'Self(format!("{}?{}", origin.join(PAGE_PATH), token.0))'),
+    ("the page may be cached", PAGE, '(CACHE_CONTROL, "no-store"),', '(CACHE_CONTROL, "no-cache"),'),
+    ("the page sends no nosniff header", PAGE, '            (X_CONTENT_TYPE_OPTIONS, "nosniff"),\n', ""),
+    ("the page policy lets any source in", PAGE, "default-src 'none';", "default-src *;"),
+    ("the page may connect anywhere", PAGE, "connect-src 'self';", "connect-src *;"),
+    ("the page sends its address as referrer", PAGE, '(REFERRER_POLICY, "no-referrer"),', '(REFERRER_POLICY, "origin"),'),
+    ("the page token logged when no page has it", PAGE, PAGE_LOOKUP,
+     "    if page.is_none() {\n        tracing::warn!(page = %token, \"no payout page has this token\");\n    }\n" + PAGE_LOOKUP),
+    # The bodies of the payout page routes.
+    ("the message route reads up to the proof route's bound", PAGE, MESSAGE_BODY, PROOF_BODY),
+    ("the proof route reads one byte more than its bound", PAGE, PROOF_BODY, "        MAX_PROOF_BODY_BYTES + 1,\n"),
+    ("a payout page route reads a body of any length", PAGE, "to_bytes(body, limit)", "to_bytes(body, usize::MAX)"),
+    ("the message route takes fields it does not know", PAGE,
+     "#[serde(deny_unknown_fields)]\nstruct MessageBody {", "struct MessageBody {"),
+    ("the proof route takes fields it does not know", PAGE,
+     "#[serde(deny_unknown_fields)]\nstruct ProofBody {", "struct ProofBody {"),
 ]]
 
 

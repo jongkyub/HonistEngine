@@ -1,0 +1,14 @@
+# The build of ValidateSigOffchain.sol, whose init code crates/honist-api/src/erc6492.rs holds. Every
+# setting that changes the code is pinned here. No metadata is appended, so the code depends on the
+# source's code alone and not on its comments. The target is paris, the last version without PUSH0,
+# so the code runs on any EVM chain the engine may read.
+[profile.default]
+src = "."
+out = "out"
+libs = []
+solc_version = "0.8.28"
+evm_version = "paris"
+optimizer = true
+optimizer_runs = 200
+bytecode_hash = "none"
+cbor_metadata = false
