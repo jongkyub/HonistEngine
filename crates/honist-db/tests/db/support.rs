@@ -16,7 +16,6 @@ use uuid::Uuid;
 const DATABASE_URL_VAR: &str = "HONIST_TEST_DATABASE_URL";
 /// Set only by the mutation script, to run the tests against a changed copy of the migrations.
 const MIGRATIONS_DIR_VAR: &str = "HONIST_DB_TEST_MIGRATIONS";
-const ROLES_SQL: &str = include_str!("../../roles.sql");
 pub const OWNER_ROLE: &str = "honist_owner";
 const DATABASE_PREFIX: &str = "honist_test_";
 const CONNECTIONS_PER_ROLE: u32 = 2;
@@ -62,30 +61,31 @@ pub struct TestDb {
     pub superuser: PgPool,
 }
 
+/// The superuser address of the test server.
+pub fn admin() -> PgConnectOptions {
+    let url = env::var(DATABASE_URL_VAR).unwrap_or_else(|_| {
+        panic!(
+            "{DATABASE_URL_VAR} is not set: run `just check-rust`, or `just db-up` and export it"
+        )
+    });
+    url.parse().expect("HONIST_TEST_DATABASE_URL")
+}
+
 impl TestDb {
     pub async fn new() -> Self {
-        let url = env::var(DATABASE_URL_VAR).unwrap_or_else(|_| {
-            panic!("{DATABASE_URL_VAR} is not set: run `just check-rust`, or `just db-up` and export it")
-        });
-        let admin: PgConnectOptions = url.parse().expect("HONIST_TEST_DATABASE_URL");
-        let mut conn = PgConnection::connect_with(&admin)
-            .await
-            .unwrap_or_else(|e| panic!("no Postgres answers at {DATABASE_URL_VAR}={url}: {e}"));
-        sqlx::raw_sql(ROLES_SQL)
-            .execute(&mut conn)
-            .await
-            .expect("roles.sql");
-        let name = format!("{DATABASE_PREFIX}{}", Uuid::now_v7().simple());
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE DATABASE {name} OWNER {OWNER_ROLE}"
-        )))
-        .execute(&mut conn)
-        .await
-        .expect("CREATE DATABASE");
-        conn.close().await.expect("close");
+        let admin = admin();
+        let changed = match env::var(MIGRATIONS_DIR_VAR) {
+            Ok(dir) => Some(
+                Migrator::new(Path::new(&dir))
+                    .await
+                    .expect("read migrations"),
+            ),
+            Err(_) => None,
+        };
+        let migrations = changed.as_ref().unwrap_or(&honist_test_db::MIGRATIONS);
+        let name = honist_test_db::migrated_database(&admin, DATABASE_PREFIX, migrations).await;
 
         let owner = pool(&admin, &name, OWNER_ROLE).await;
-        migrate(&owner).await;
         let http_raw = pool(&admin, &name, honist_db::HTTP_ROLE).await;
         let http = HttpPool::new(http_raw.clone()).await.expect("HttpPool");
         let worker = pool(&admin, &name, honist_db::WORKER_ROLE).await;

@@ -9,6 +9,7 @@ mod constraints;
 mod flows;
 mod http_role;
 mod isolation;
+mod migrate;
 mod new_orders;
 mod order_history;
 mod order_status;

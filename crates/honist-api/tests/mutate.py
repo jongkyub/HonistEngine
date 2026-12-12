@@ -44,6 +44,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1121,7 +1122,18 @@ def sha256(data: bytes) -> str:
 
 
 def run(command: list[str], cwd: Path, env: dict[str, str], timeout: int | None = None):
-    return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+    """Runs `command` in a process group of its own. When a time-out or an interrupt stops it,
+    this ends the whole group, because a killed test binary runs no `Drop`, so a process its
+    tests started (an anvil) would outlive it."""
+    with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, start_new_session=True) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except BaseException:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
 def copy_workspace():

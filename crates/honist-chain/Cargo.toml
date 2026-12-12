@@ -28,6 +28,7 @@ uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
 alloy-signer-local = "2"
+honist-test-db = { path = "../honist-test-db" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

@@ -21,7 +21,6 @@ use honist_db::{Db, HttpPool, WorkerPool};
 use serde_json::Value;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
-use uuid::Uuid;
 
 use anvil::{Anvil, Block};
 use proxy::{Gate, Proxy};
@@ -33,8 +32,6 @@ pub const OTHER_CHAIN: ChainId = ChainId::new(8453);
 
 /// The superuser address of a throwaway Postgres 18, as `just db-up` exports it.
 const DATABASE_URL_VAR: &str = "HONIST_TEST_DATABASE_URL";
-const ROLES_SQL: &str = include_str!("../../../../honist-db/roles.sql");
-const OWNER_ROLE: &str = "honist_owner";
 const DATABASE_PREFIX: &str = "honist_chain_test_";
 const CONNECTIONS_PER_POOL: u32 = 4;
 /// How long a test waits for a closed reader connection to give up the chain's lock.
@@ -135,25 +132,10 @@ impl TestDb {
             panic!("{DATABASE_URL_VAR} is not set: run `just check-rust`, or `just db-up` and export it")
         });
         let admin: PgConnectOptions = url.parse().expect("HONIST_TEST_DATABASE_URL");
-        let mut conn = PgConnection::connect_with(&admin)
-            .await
-            .unwrap_or_else(|e| panic!("no Postgres answers at {DATABASE_URL_VAR}={url}: {e}"));
-        sqlx::raw_sql(ROLES_SQL)
-            .execute(&mut conn)
-            .await
-            .expect("roles.sql");
-        let name = format!("{DATABASE_PREFIX}{}", Uuid::now_v7().simple());
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE DATABASE {name} OWNER {OWNER_ROLE}"
-        )))
-        .execute(&mut conn)
-        .await
-        .expect("CREATE DATABASE");
-        conn.close().await.expect("close");
+        let name =
+            honist_test_db::migrated_database(&admin, DATABASE_PREFIX, &honist_test_db::MIGRATIONS)
+                .await;
 
-        let owner = pool(&admin, &name, OWNER_ROLE).await;
-        honist_db::migrate(&owner).await.expect("migrate");
-        owner.close().await;
         let worker = WorkerPool::new(pool(&admin, &name, honist_db::WORKER_ROLE).await)
             .await
             .expect("WorkerPool");

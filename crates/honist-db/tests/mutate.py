@@ -21,8 +21,9 @@ Mutants of the schema come from two places:
     a default privilege on each object a later migration creates, or turns row-level security on
     for a table without one.
 Mutants of roles.sql add or remove one role attribute, or grant a run-time role a privilege on
-the cluster (HAND_ROLES_MUTANTS). Mutants of the Rust source change one line of src/
-(RUST_MUTANTS) and run on test binaries built from a copy of the workspace.
+the cluster (HAND_ROLES_MUTANTS). Mutants of the Rust source change one line of src/, or replace
+one step of `honist_db::migrate` (RUST_MUTANTS), and run on test binaries built from a copy of the
+workspace.
 
 Each mutant runs on a throwaway Postgres 18 cluster of its own slot, with its roles dropped and
 made again first, because roles belong to the whole cluster. The test binary takes the mutant's
@@ -332,6 +333,9 @@ HAND_ROLES_MUTANTS = [
      "\\c template1\nGRANT CREATE ON SCHEMA public TO honist_worker;\n\\c postgres\n"),
 ]
 
+# The body of `honist_db::migrate`, which the migrate mutants below replace.
+MIGRATE_CALL = "    MIGRATOR.run(owner).await\n"
+
 # (name, file under the crate, text, replacement). Each text appears exactly once in its file.
 RUST_MUTANTS = [
     ("check_role accepts a superuser", "src/lib.rs",
@@ -355,6 +359,25 @@ RUST_MUTANTS = [
      "if !fraction.bytes().all(|b| b == b'0') {", "if false && !fraction.bytes().all(|b| b == b'0') {"),
     ("Deadline read saturates above u64::MAX", "src/codec.rs",
      "u64::try_from(raw.0)?", "u64::try_from(raw.0).unwrap_or(u64::MAX)"),
+    # `honist_db::migrate` is sqlx's `Migrator::run` of the crate's migrations, which creates the
+    # history table `_sqlx_migrations` and, for each migration the history lacks, runs its SQL and
+    # writes its history row. Every other test starts from a copy of honist-test-db's template, so
+    # migrate::migrate_makes_on_an_empty_database_what_a_copy_of_the_template_holds is the test
+    # that runs `honist_db::migrate`.
+    ("migrate does nothing", "src/lib.rs", MIGRATE_CALL, "    let _ = (&MIGRATOR, owner);\n    Ok(())\n"),
+    ("migrate leaves out its last migration", "src/lib.rs", MIGRATE_CALL,
+     "    let last = MIGRATOR.iter().map(|m| m.version).max().expect(\"a migration\");\n"
+     "    MIGRATOR.run_to(last - 1, owner).await\n"),
+    ("migrate writes each history row without running the migration's SQL", "src/lib.rs", MIGRATE_CALL,
+     "    MIGRATOR.skip(owner, None).await\n"),
+    ("migrate runs each migration's SQL and keeps no history", "src/lib.rs", MIGRATE_CALL,
+     "    for migration in MIGRATOR.iter() {\n"
+     "        sqlx::raw_sql(migration.sql.clone()).execute(owner).await?;\n"
+     "    }\n    Ok(())\n"),
+    ("migrate keeps its history in another table than _sqlx_migrations", "src/lib.rs", MIGRATE_CALL,
+     "    let mut migrator = Migrator::with_migrations(MIGRATOR.iter().cloned().collect());\n"
+     "    migrator.dangerous_set_table_name(\"_honist_migrations\");\n"
+     "    migrator.run(owner).await\n"),
 ]
 
 # Mutants no test can catch, by name, with the reason the engine behaves the same.

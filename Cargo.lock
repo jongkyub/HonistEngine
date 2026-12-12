@@ -2725,6 +2725,7 @@ dependencies = [
  "honist-db",
  "honist-dispatch",
  "honist-keys",
+ "honist-test-db",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2757,6 +2758,7 @@ dependencies = [
  "honist-checkout",
  "honist-db",
  "honist-order",
+ "honist-test-db",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2795,6 +2797,7 @@ dependencies = [
  "alloy-primitives",
  "honist-checkout",
  "honist-order",
+ "honist-test-db",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -2811,6 +2814,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hmac 0.13.0",
  "honist-db",
+ "honist-test-db",
  "http 1.6.0",
  "http-body 1.1.0",
  "http-body-util",
@@ -2853,6 +2857,17 @@ dependencies = [
 [[package]]
 name = "honist-order"
 version = "0.1.0"
+
+[[package]]
+name = "honist-test-db"
+version = "0.1.0"
+dependencies = [
+ "honist-db",
+ "sha2 0.11.3",
+ "sqlx",
+ "tokio",
+ "uuid 1.29.3",
+]
 
 [[package]]
 name = "http"

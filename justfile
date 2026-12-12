@@ -57,6 +57,16 @@ check-pages:
 check-dispatch-mutants: db-up
     python3 -I crates/honist-dispatch/tests/mutate.py
 
+# Applies one wrong version of crates/honist-test-db/src/lib.rs at a time and fails when a wrong
+# version passes the crate's tests (crates/honist-test-db/tests/mutate.py). Not part of `just
+# check`: it builds a copy of the workspace under target/test-db-mutants and runs the crate's tests
+# once per wrong version, each time against a throwaway Postgres 18 of its own, because a template
+# that a wrong version built would otherwise be copied by the next run. Needs PostgreSQL 18's
+# initdb, pg_ctl, and pg_dump on PATH.
+[doc('Applies each wrong version of the honist-test-db source in turn and fails when its tests still pass; takes about ten minutes')]
+check-test-db-mutants:
+    python3 -I crates/honist-test-db/tests/mutate.py
+
 [working-directory: 'contracts']
 check-contracts:
     forge fmt --check

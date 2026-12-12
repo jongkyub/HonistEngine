@@ -32,7 +32,6 @@ use uuid::Uuid;
 
 /// The superuser address of a throwaway Postgres 18, as `just db-up` exports it.
 const DATABASE_URL_VAR: &str = "HONIST_TEST_DATABASE_URL";
-const ROLES_SQL: &str = include_str!("../../../honist-db/roles.sql");
 const OWNER_ROLE: &str = "honist_owner";
 const DATABASE_PREFIX: &str = "honist_api_test_";
 /// Enough for fifty requests at once: each holds one connection at a time.
@@ -175,20 +174,12 @@ impl TestDb {
             panic!("{DATABASE_URL_VAR} is not set: run `just check-rust`, or `just db-up` and export it")
         });
         let admin: PgConnectOptions = url.parse().expect(DATABASE_URL_VAR);
+        let name =
+            honist_test_db::migrated_database(&admin, DATABASE_PREFIX, &honist_test_db::MIGRATIONS)
+                .await;
         let mut conn = PgConnection::connect_with(&admin)
             .await
             .unwrap_or_else(|e| panic!("no Postgres answers at {DATABASE_URL_VAR}={url}: {e}"));
-        sqlx::raw_sql(ROLES_SQL)
-            .execute(&mut conn)
-            .await
-            .expect("roles.sql");
-        let name = format!("{DATABASE_PREFIX}{}", Uuid::now_v7().simple());
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE DATABASE {name} OWNER {OWNER_ROLE}"
-        )))
-        .execute(&mut conn)
-        .await
-        .expect("CREATE DATABASE");
         // Every session on the database acknowledges a commit before it reaches the disk, as a
         // server or a role set up for speed does, so a test sees whether the API's own setting
         // holds.
@@ -200,9 +191,6 @@ impl TestDb {
         .expect("ALTER DATABASE");
         conn.close().await.expect("close");
 
-        let owner = pool(&admin, &name, OWNER_ROLE, 1).await;
-        honist_db::migrate(&owner).await.expect("migrate");
-        owner.close().await;
         let http_raw = pool(&admin, &name, honist_db::HTTP_ROLE, HTTP_CONNECTIONS).await;
         let http = HttpPool::new(http_raw).await.expect("HttpPool");
         let worker = pool(&admin, &name, honist_db::WORKER_ROLE, WORKER_CONNECTIONS).await;

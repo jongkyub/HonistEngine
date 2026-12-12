@@ -37,6 +37,11 @@ The tests need the throwaway Postgres of `just db-up` (HONIST_TEST_DATABASE_URL,
 justfile exports) and anvil (Foundry 1.10.1) on PATH. Each test makes a database and an anvil of
 its own, so test runs of two wrong versions overlap.
 
+Each test binary runs in a process group of its own. A binary that runs longer than
+RUN_TIMEOUT_SECONDS has its group ended, and its wrong version counts as timed out, never as
+caught. An interrupt (Ctrl-C) ends the group of every test binary that runs at that moment, starts
+no other, and stops the script at once.
+
 Usage: python3 -I crates/honist-chain/tests/mutate.py [WORD...]
 With words, it runs only the wrong versions whose name holds one of them.
 Logs and results.txt go to target/chain-mutants. Exit status 0 only when every wrong version is
@@ -49,8 +54,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -691,6 +698,19 @@ class Abort(Exception):
     pass
 
 
+class Interrupted(Exception):
+    """Raised in a runner thread whose test binary an interrupt ended, or would have started."""
+
+
+# The test binaries that run now, by process id. Each leads a process group of its own. An
+# interrupt reaches the main thread only, while most binaries run in runner threads, so the main
+# thread ends these groups itself (`end_running_tests`), and STOPPING keeps a runner thread from
+# starting another binary afterwards.
+RUNNING: dict[int, subprocess.Popen] = {}
+RUNNING_LOCK = threading.Lock()
+STOPPING = threading.Event()
+
+
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -758,12 +778,45 @@ def restore(w: Wrong, originals: dict[str, bytes]):
 
 
 def run_binary(binary: Path) -> tuple[int, str]:
-    try:
-        result = subprocess.run([str(binary)], cwd=REPO / CRATE, capture_output=True, text=True,
-                                timeout=RUN_TIMEOUT_SECONDS)
-        return result.returncode, result.stdout + result.stderr
-    except subprocess.TimeoutExpired as e:
-        return -1, f"timed out after {RUN_TIMEOUT_SECONDS} s\n{e.stdout or ''}{e.stderr or ''}"
+    """Runs one test binary in a process group of its own. When a time-out or an interrupt stops
+    it, this ends the whole group, because a killed test binary runs no `Drop`, so the anvils its
+    tests started would outlive it. In a runner thread, `end_running_tests` ends the group at an
+    interrupt, and this raises Interrupted."""
+    with RUNNING_LOCK:
+        if STOPPING.is_set():
+            raise Interrupted()
+        process = subprocess.Popen([str(binary)], cwd=REPO / CRATE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
+        RUNNING[process.pid] = process
+    with process:
+        try:
+            stdout, stderr = process.communicate(timeout=RUN_TIMEOUT_SECONDS)
+        except BaseException as e:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            if isinstance(e, subprocess.TimeoutExpired):
+                return -1, f"timed out after {RUN_TIMEOUT_SECONDS} s\n{e.stdout or ''}{e.stderr or ''}"
+            raise
+        finally:
+            with RUNNING_LOCK:
+                del RUNNING[process.pid]
+    if STOPPING.is_set():
+        raise Interrupted()
+    return process.returncode, stdout + stderr
+
+
+def end_running_tests():
+    """Ends the process group of every test binary that runs now and keeps the runner threads
+    from starting another. A binary that has ended and been waited for is skipped, because its
+    process id may already belong to another process."""
+    with RUNNING_LOCK:
+        STOPPING.set()
+        for pid, process in RUNNING.items():
+            if process.returncode is None:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 def run_tests(slug: str, binaries: list[Path]) -> tuple[int, str, float]:
@@ -828,20 +881,28 @@ def main():
         sys.exit(f"the unchanged copy does not pass ({FAILED_LINE.findall(output)}); see {LOG_DIR}/baseline.log")
     print(f"baseline: {passed} tests pass in {seconds:.0f} s")
 
+    runners = concurrent.futures.ThreadPoolExecutor(RUNNERS)
     try:
-        with concurrent.futures.ThreadPoolExecutor(RUNNERS) as runners:
-            pending = []
-            for index, w in enumerate(wrongs):
-                slug = f"wrong-{index:02d}"
-                apply(w, originals)
-                try:
-                    binaries = build(slug)
-                finally:
-                    restore(w, originals)
-                pending.append(runners.submit(judge, w, slug, binaries))
-            for future in pending:
-                future.result()
+        pending = []
+        for index, w in enumerate(wrongs):
+            slug = f"wrong-{index:02d}"
+            apply(w, originals)
+            try:
+                binaries = build(slug)
+            finally:
+                restore(w, originals)
+            pending.append(runners.submit(judge, w, slug, binaries))
+        for future in pending:
+            future.result()
+        runners.shutdown()
+    except KeyboardInterrupt:
+        # Waiting for the runner threads would wait for their test binaries, so their groups end
+        # first, and no queued run starts.
+        end_running_tests()
+        runners.shutdown(wait=False, cancel_futures=True)
+        raise
     except Abort as e:
+        runners.shutdown()
         sys.exit(f"stopped: {e}")
     finally:
         for file, data in originals.items():

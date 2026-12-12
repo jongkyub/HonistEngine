@@ -41,6 +41,7 @@ alloy-signer-local = "2"
 async-trait = "0.1"
 futures-util = "0.3"
 honist-keys = { path = "../honist-keys" }
+honist-test-db = { path = "../honist-test-db" }
 # The JSON-RPC proxy of the chain reader's tests, which the wallet proof tests put in front of
 # anvil.
 hyper = { version = "1", features = ["http1", "server"] }
