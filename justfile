@@ -1,4 +1,4 @@
-check: check-rust check-contracts check-vectors
+check: check-rust check-contracts check-vectors check-pages
 
 # Downloads the contracts' pinned dependencies and checks them against contracts/soldeer.lock.
 [working-directory: 'contracts']
@@ -31,12 +31,23 @@ check-chain-mutants: db-up
     python3 -I crates/honist-chain/tests/mutate.py
 
 # Applies one wrong version of the honist-api source at a time and fails when a wrong version passes
-# the API tests (crates/honist-api/tests/mutate.py). Not part of `just check`: it builds a copy of
-# the workspace under target/api-mutants and runs the API tests once per wrong version against the
-# throwaway Postgres of `db-up`.
-[doc('Applies each wrong version of the honist-api source in turn and fails when the API tests still pass; takes about five hours')]
+# its tests: first each wrong version of the link page's and the payout page's script against the
+# page script tests (crates/honist-api/tests/pages/mutate.js), then each wrong version of the Rust
+# source against the API tests (crates/honist-api/tests/mutate.py). Not part of `just check`: it
+# copies the pages under target/page-mutants and builds a copy of the workspace under
+# target/api-mutants, and runs the API tests once per wrong version against the throwaway Postgres
+# of `db-up`. Needs Node 20 or later on PATH.
+[doc('Applies each wrong version of the honist-api source in turn and fails when its tests still pass; takes about five hours')]
 check-api-mutants: db-up
+    node crates/honist-api/tests/pages/mutate.js
     python3 -I crates/honist-api/tests/mutate.py
+
+# Runs the inline scripts of the link page and the payout page in Node's vm module, with a stand-in
+# wallet and a stand-in engine, and checks what each posts, asks the wallet, and shows
+# (crates/honist-api/tests/pages). Needs Node 20 or later on PATH.
+[doc('Runs the link page and payout page scripts against a stand-in wallet and engine')]
+check-pages:
+    node --test crates/honist-api/tests/pages/*.test.js
 
 # Applies one wrong version of the honist-dispatch source or of the migration at a time and fails
 # when a wrong version passes the dispatch tests (crates/honist-dispatch/tests/mutate.py). Not part

@@ -79,7 +79,7 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 
 7. **지갑 연결.** 유저는 앱마다 지갑 하나를 자기 유저 ID에 연결할 수 있습니다.
    - 앱 서버가 엔진에 연결 페이지를 요청하고, 유저가 그 페이지를 엽니다.
-   - 연결 페이지는 앱 하나와 유저 ID 하나에만 쓸 수 있고, 한 번만 쓸 수 있으며, 시간이 지나면 만료됩니다. 유효 시간은 배포 설정이고 기본값은 15분입니다.
+   - 연결 페이지는 앱 하나와 유저 ID 하나에만 쓸 수 있고, 한 번만 쓸 수 있으며, 시간이 지나면 만료됩니다. 유효 시간은 배포 설정이고 기본값은 15분입니다. 정할 수 있는 범위는 1초부터 24시간까지.
    - 유저는 그 페이지에서 1회용 link challenge에 서명해서 그 지갑이 자기 것임을 증명합니다. 스마트 컨트랙트 지갑도 됩니다.
    - 새 지갑을 연결하면 기존 지갑을 대체합니다.
    - 지갑 연결이 바뀔 때마다 엔진은 앱 서버에 `wallet_linked` 메시지를 보냅니다. 메시지에는 이전 주소와 새 주소가 들어 있습니다.
@@ -89,6 +89,7 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
    - 송금 결제 페이지는 유저가 결제하기 전에 receiver 주소를 보여 줍니다.
    - 유저 B가 연결한 지갑이 없으면 요청을 거부합니다.
    - receiver 주소는 order에 서명할 때 정해집니다. 나중에 유저 B가 새 지갑을 연결해도 바뀌지 않습니다. 그때는 결제 페이지가 그 order의 결제를 거부합니다(6번 항목).
+   - order를 만드는 사이에 유저 B가 다른 지갑을 연결하면 엔진은 order를 저장하지 않고 503 `wallet_link_changed`로 응답. 앱 서버는 같은 요청 ID로 요청을 다시 보냄.
    - 자기 자신에게는 송금할 수 없습니다.
    - 유저끼리 물건과 USDC를 맞바꾸는 거래는 V1 범위 밖입니다.
 
@@ -143,7 +144,7 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 - **앱 격리.** 각 앱은 자기 데이터만 봅니다. 모든 HTTP 요청에서 엔진의 쿼리뿐 아니라 DB가 직접 이를 강제합니다.
 - **확장성.** 체인과 토큰을 모든 곳에 명시하므로, 체인이나 토큰을 추가하는 일은 설정 변경과 컨트랙트 배포로 끝납니다.
 - **분리.** 체인을 읽는 코드와 컨트랙트 코드는 앱별 로직에 의존하지 않습니다.
-- **테스트.** 컨트랙트는 Foundry로 테스트하고 fuzz 테스트를 포함합니다. 통합 테스트는 reorg를 일부러 일으킬 수 있는 로컬 체인에서 돌립니다. 한 앱이 다른 앱의 데이터를 절대 읽을 수 없다는 것을 증명하는 테스트도 둡니다.
+- **테스트.** 컨트랙트는 Foundry로 테스트하고 fuzz 테스트를 포함합니다. 통합 테스트는 reorg를 일부러 일으킬 수 있는 로컬 체인에서 돌립니다. 한 앱이 다른 앱의 데이터를 절대 읽을 수 없다는 것을 증명하는 테스트도 둡니다. 엔진이 호스팅하는 페이지의 스크립트 테스트도 포함.
 - **운영자 runbook.** USDC가 pause되거나, Circle이 주소를 blacklist에 올리거나, 두 노드 제공자의 답이 다르거나, 서명 키가 새거나, 엔진이 알림을 보낼 때 운영자가 보는 것과 할 일은 [runbook.ko.md](runbook.ko.md)에 있습니다.
 
 ## V1 범위 밖
@@ -195,6 +196,7 @@ V1은 Base Sepolia 테스트넷에서 USDC로 동작합니다. 모든 데이터�
 - 결제 페이지: EIP-5792 `wallet_getCapabilities`, `wallet_sendCalls`에 `atomicRequired: true`를 넣어 정확한 금액의 `approve`와 `pay`를 배치. `wallet_getCapabilities`가 `atomic` capability를 `supported`나 `ready`로 알려 줄 때만 이 경로를 씀. `unsupported`이거나 `wallet_sendCalls`가 5760 에러(atomicity not supported)로 실패하면 EIP-2612 permit + pay로 넘어감. 마지막 수단은 정확한 금액 approve 후 pay. Base Pay는 직접 쓰지 않음. `pay()`가 금액과 받는 주소만 받기 때문. receiver 확인: 결제 버튼을 누를 때 페이지가 엔진을 호출. 엔진은 order에 저장된 receiver를 현재 `wallet_links` 주소(송금) 또는 앱의 payout 지갑(구매)과 비교해 결제 가능 여부를 응답. 요청마다 계산하고 취소 flag는 따로 저장하지 않음. 결제 전 확인: 지갑에 요청하기 전에 JSON-RPC batch 하나로 컨트랙트의 `paidBy(orderId)`, USDC `paused()`, payer·receiver·결제 컨트랙트의 `isBlacklisted`, 컨트랙트의 `retired()`를 읽음.
 - 지갑 연결: 1회용 nonce를 쓰는 EIP-4361(Sign-In with Ethereum)을 엔진이 호스팅하는 페이지에서 진행. SIWE `domain`이 서명을 요청하는 origin과 같아야 하기 때문. EOA, EIP-1271, ERC-6492(Coinbase Smart Wallet 같은 아직 배포 안 된 스마트 지갑)를 모두 검증. alloy에 ERC-6492 helper가 없으면 deployless UniversalSigValidator를 `eth_call`로 호출. 연결 페이지 토큰은 1회용이고 (`app_id`, `user_id`) 하나에 묶임. 유효 시간은 `LINK_PAGE_TTL`, 기본 15분으로 `ORDER_TTL` 기본값과 같음.
 - payout 지갑: 앱을 등록할 때와 payout 지갑을 바꿀 때마다 지갑 연결과 같은 흐름(EIP-4361, 1회용 nonce, 엔진이 호스팅하는 페이지, EOA·EIP-1271·ERC-6492 검증)을 payout 지갑에 적용. 앱 API 키로 인증하는 endpoint는 payout 지갑을 쓰지 못함. payout 페이지는 운영자가 열고, 유효 시간은 1초부터 24시간까지. payout 페이지의 두 route는 API 키를 받지 않고, body는 서명할 1회용 메시지를 받는 요청에서 1 KiB, 증명에서 64 KiB까지만 읽음.
+- 페이지 스크립트: `just check-pages`가 연결 페이지와 payout 페이지 스크립트의 테스트를 Node.js 내장 test runner(`node --test`)로 실행. `just check`에 포함되므로 전체 check에는 Node.js가 필요. 쓰고 있는 버전은 20.
 - Finality: OP Stack 안전 단계 기준. `paid`는 `latest`(unsafe head). `finalized`는 `finalized` 태그(L1 finality) 기준이고, 기록의 블록 해시가 두 제공자가 그 높이에 돌려주는 해시와 같을 때만. `expired`는 `safe` 태그 기준(배치 데이터가 L1에 올라간 상태). Base Sepolia 측정값: 블록은 0.2초마다 하나(2026-11-26, 그리고 2026-12-03 450블록), `safe`는 `latest`보다 38초 뒤(2026-11-26 측정 1회), `finalized`는 `latest`보다 약 21분 뒤(2026-11-26 측정 2회). `safe`와 `finalized` 지연을 하루 종일 재는 측정은 아직 남아 있음. 이렇게 하면 앱이 만료 메시지를 받은 뒤에 unsafe 블록 reorg로 deadline 안의 결제가 되살아나는 일이 없음. 관측한 이벤트마다 블록 해시를 저장하고 폴링 때마다 재검증. 로드밸런싱된 RPC 제공자끼리 답이 다를 수 있기 때문. 제공자 두 곳: 엔진은 블록마다 지문과 `OrderPaid` 로그를 양쪽에서 받아 해시와 디코딩한 로그를 비교. 양쪽이 같을 때만 본 블록으로 인정. 2026-12-03 Base Sepolia 450블록 측정: 공개 Coinbase, PublicNode, Tenderly endpoint는 새 블록을 중앙값 0 ms, 최대 0.5초 차이로 보여 줬고, dRPC는 중앙값 1.3초, 최대 10.5초 뒤처졌으며 요청 95건 중 25건 실패. 두 번째 제공자는 가격보다 안정성으로 고를 것.
 - 웹훅: Standard Webhooks spec. 헤더는 `webhook-id`(이벤트 ID), `webhook-timestamp`, `webhook-signature: v1,<base64>`, HMAC-SHA256 대상은 `{id}.{timestamp}.{body}`. 시크릿은 `whsec_` + 24~64 random bytes, [data-model.ko.md](data-model.ko.md) 방식대로 암호화해서 저장. 2xx만 수신 성공, timeout 15초. redirect는 따라가지 않고 실패로 처리, 응답 본문은 읽지 않음, 전달 client는 환경의 proxy 설정을 쓰지 않음. dispatcher 하나가 동시에 하는 시도는 최대 64개, 앱 하나당 최대 8개라서, 응답 없이 멈춘 앱 서버 하나는 64개 중 8개까지만 차지. 즉시, 그 뒤 5s, 5m, 30m, 2h, 5h, 10h, 14h, 20h, 24h 후 재시도, 이후 jitter를 섞어 24시간마다, 포기하지 않음. 본문은 메시지 행을 쓸 때 한 번 만들어 그 행에 저장하므로 재시도마다 같은 본문. order payload는 order의 요청 ID, `status`, order별 `sequence`를 담은 order snapshot. `paid`와 `finalized`에는 payer 주소 추가. `expired`에는 `reason`(`deadline` 또는 `order_id_used`) 추가. `duplicate_payment`에는 두 결제 기록의 트랜잭션 ID와 payer 추가. `payment_held`에는 그 결제 기록의 트랜잭션 ID와 payer 추가. `wallet_linked` payload는 유저 ID, 이전 주소(첫 연결이면 null), 새 주소, `proven_at`.
 - 용어: [GLOSSARY.md](../GLOSSARY.md) 참고. "유저 ID"("user_ref" 금지).

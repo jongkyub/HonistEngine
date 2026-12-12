@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Link your wallet</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  pre { white-space: pre-wrap; word-break: break-all; background: #f3f3f3; padding: 1rem; }
+  button { font-size: 1rem; padding: 0.5rem 1rem; }
+</style>
+</head>
+<body>
+<h1>Link your wallet</h1>
+<p>Every send to your account in the app pays the wallet you link here, in place of any wallet
+you linked before. Connect the wallet that should receive the sends and sign the message this
+page shows. Signing sends no transaction and costs nothing.</p>
+<button id="sign" type="button">Connect the wallet and sign</button>
+<pre id="message" hidden></pre>
+<p id="status" role="status"></p>
+<script>
+"use strict";
+(function () {
+  // The app id rides in the address's query. The page token rides in its fragment, which the
+  // browser never sends to a server. The token is letters, digits, and "_", which a fragment
+  // holds unescaped, so the script reads the fragment as it is: a fragment someone changed goes to
+  // the engine, which refuses it, and the page shows that refusal.
+  var appId = new URLSearchParams(location.search).get("app_id") || "";
+  var token = location.hash.slice(1);
+  var button = document.getElementById("sign");
+  var shown = document.getElementById("message");
+  var status = document.getElementById("status");
+
+  function say(text) {
+    status.textContent = text;
+  }
+
+  async function post(path, body) {
+    var response = await fetch(path, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer"
+    });
+    var reply = await response.json();
+    if (!response.ok) {
+      throw new Error(reply.message || "the engine refused with status " + response.status);
+    }
+    return reply;
+  }
+
+  // personal_sign takes the message as the hex of its UTF-8 bytes.
+  function hexOf(text) {
+    var bytes = Array.from(new TextEncoder().encode(text));
+    return "0x" + bytes.map(function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+  }
+
+  if (!appId || !token) {
+    button.disabled = true;
+    say("This address has no app id or no page token. Open the whole address the app gave you.");
+    return;
+  }
+  if (!window.ethereum) {
+    button.disabled = true;
+    say("No wallet answers in this browser. Open this page in a browser with your wallet.");
+    return;
+  }
+
+  button.addEventListener("click", async function () {
+    button.disabled = true;
+    try {
+      say("Waiting for the wallet to share an account...");
+      var accounts = await window.ethereum.request({ method: "eth_requestAccounts" });
+      var address = accounts[0];
+      var built = await post("/v1/link-page/message", {
+        app_id: appId,
+        page: token,
+        address: address
+      });
+      shown.textContent = built.message;
+      shown.hidden = false;
+      say("Waiting for the wallet to sign the message above...");
+      var signature = await window.ethereum.request({
+        method: "personal_sign",
+        params: [hexOf(built.message), address]
+      });
+      say("Checking the signature...");
+      var linked = await post("/v1/link-page/proof", {
+        app_id: appId,
+        page: token,
+        address: address,
+        signature: signature
+      });
+      say("Done: " + linked.address + " is linked to your account. You can close this page.");
+    } catch (error) {
+      say("Not done: " + (error && error.message ? error.message : String(error)));
+      button.disabled = false;
+    }
+  });
+})();
+</script>
+</body>
+</html>

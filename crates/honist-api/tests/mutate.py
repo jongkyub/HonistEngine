@@ -10,10 +10,14 @@ as sent, a reply that takes a field from the request's own reads instead of the 
 check that lets a wrong key in, a body read before the key is checked in full, a key replaced while
 the body was held back and not checked again, a reply that is not JSON, a list that shows another
 user's orders, a wallet proof that checks a message other than the engine's own or takes one node
-provider's word, a payout page that works twice or after its expiry, a used mark outside the
-proof's transaction, a secret in a log line, and so on. MUTANTS below lists them, each with what
-it gets wrong.
-`just check-api-mutants` runs this script.
+provider's word, a payout page or a link page that works twice or after its expiry, a used mark
+outside the proof's transaction, a link without its `wallet_linked` message or a message without
+its link, a link route on the worker role, a send signed for a wallet other than the receiving
+user's current link, a send's transaction held open while the signer signs, a relink during a
+send answered with another code or with the signature, a body read past its limit, a secret in a
+log line, and so on. MUTANTS below lists them, each with what it gets wrong.
+`just check-api-mutants` runs this script, after tests/pages/mutate.js, which holds the wrong
+versions of the link page's and the payout page's scripts.
 
 Usage: python3 -I crates/honist-api/tests/mutate.py [WORD...]
 With words, it runs only the wrong versions whose name holds one of them.
@@ -80,6 +84,7 @@ MESSAGE = "src/wallet_proof/message.rs"
 PROVIDERS = "src/wallet_proof/providers.rs"
 PAGE = "src/payout_page/mod.rs"
 OPERATOR = "src/payout_page/operator.rs"
+LINK = "src/link_page/mod.rs"
 
 # The proof route's body and its wallet proof, from the end of `ProofBody` to the proof's check.
 PROOF_ROUTE_START = "    signature: String,\n}\n\n#[derive(Serialize)]\nstruct ProofReply {"
@@ -88,10 +93,10 @@ PROOF_CHECK = ("    prove(&api.providers, &message, &signature)\n"
                "        .map_err(proof_refusal)?;\n")
 
 
-def client_message() -> tuple[str, str]:
-    """The proof route with a `message` field the client may send: the engine checks the
-    signature over the client's text when the signature recovers to the address."""
-    text = (REPO / CRATE / PAGE).read_text()
+def client_message(file: str = PAGE) -> tuple[str, str]:
+    """The proof route of `file` with a `message` field the client may send: the engine checks
+    the signature over the client's text when the signature recovers to the address."""
+    text = (REPO / CRATE / file).read_text()
     start = text.index(PROOF_ROUTE_START)
     end = text.index(PROOF_CHECK, start) + len(PROOF_CHECK)
     old = text[start:end]
@@ -152,8 +157,78 @@ REFUSAL_OF_PROVIDERS = ("        ProofError::ProvidersDisagree | ProofError::Pro
 PAGE_LOOKUP = "    let (Db(app), registration, created_at, expires_at) = page.ok_or(Refusal::PageUnavailable)?;"
 MESSAGE_BODY = "        MAX_MESSAGE_BODY_BYTES,\n"
 PROOF_BODY = "        MAX_PROOF_BODY_BYTES,\n"
-LIFETIME_BOUNDS = ".filter(|&seconds| seconds > 0 && lifetime <= MAX_PAGE_LIFETIME)"
+LIFETIME_BOUNDS = "(MIN_PAGE_LIFETIME..=MAX_PAGE_LIFETIME).contains(&lifetime)"
 VALIDATOR_CODE = '"608060405234801561001057600080fd5b50604051610d65380380610d6583398101604081905261002f91610124565b"'
+
+# A link page's use in the proof's transaction, and its read in the message and proof routes.
+USE_LINK_PAGE = ("WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \\\n"
+                 "         RETURNING user_id")
+OPEN_LINK_PAGE = "WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now()\","
+# The link proof's transaction, which begins once the wallet proof has passed.
+LINK_WRITE = "    let mut tx = api.pool.begin(app).await?;\n    // The link commits"
+# The message route's read of its page.
+LINK_MESSAGE_READ = ("    let mut tx = api.pool.begin(app).await?;\n"
+                     "    let page = open_page(&mut tx, app, &body.page).await?;\n"
+                     "    tx.rollback().await?;\n"
+                     "    let message = sign_in_message(&api, app, &body.page, &page, address)?;\n"
+                     "    Ok(Json(MessageReply {")
+
+
+def server_clock_expiry() -> tuple[str, str]:
+    """The link proof checks the page's expiry it read before the chain read against the server's
+    clock, and its write no longer checks the expiry by the database's clock."""
+    text = (REPO / CRATE / LINK).read_text()
+    start = text.index(PROOF_CHECK)
+    end = text.index(USE_LINK_PAGE, start) + len(USE_LINK_PAGE)
+    old = text[start:end]
+    new = old.replace(PROOF_CHECK, PROOF_CHECK + (
+        "    let now = std::time::SystemTime::now()\n"
+        "        .duration_since(std::time::UNIX_EPOCH)\n"
+        "        .unwrap()\n"
+        "        .as_secs() as i64;\n"
+        "    if page.expires_at <= now {\n"
+        "        return Err(Refusal::LinkPageUnavailable);\n"
+        "    }\n"), 1).replace(" AND expires_at > now()", "")
+    return old, new
+
+
+LINK_UPSERT_START = "\"INSERT INTO wallet_links (app_id, user_id, address, proven_at) \\\n"
+LINK_UPSERT_END = "to_char(clock_timestamp() AT TIME ZONE 'UTC', $4)\","
+
+
+def message_without_link() -> tuple[str, str]:
+    """The link proof reads the user's current link and the clock in place of the upsert, so it
+    writes the message and leaves the link as it was."""
+    text = (REPO / CRATE / LINK).read_text()
+    start = text.index(LINK_UPSERT_START)
+    end = text.index(LINK_UPSERT_END, start) + len(LINK_UPSERT_END)
+    new = ("\"WITH input AS (SELECT $1::uuid AS app_id, $2::text AS user_id, $3::bytea AS address) \\\n"
+           "             SELECT (SELECT w.address FROM wallet_links w, input i \\\n"
+           "                     WHERE w.app_id = i.app_id AND w.user_id = i.user_id), \\\n"
+           "                 to_char(clock_timestamp() AT TIME ZONE 'UTC', $4), \\\n"
+           "                 to_char(clock_timestamp() AT TIME ZONE 'UTC', $4) FROM input\",")
+    return text[start:end], new
+
+
+def old_address_from_snapshot() -> tuple[str, str]:
+    """The relink reads the user's old address in a CTE, at the upsert's snapshot, before the
+    upsert waits for the link row's lock, so a link committed during that wait goes unseen."""
+    text = (REPO / CRATE / LINK).read_text()
+    start = text.index(LINK_UPSERT_START)
+    end = text.index(LINK_UPSERT_END, start) + len(LINK_UPSERT_END)
+    old = text[start:end]
+    new = old.replace(
+        "\"INSERT INTO wallet_links",
+        "\"WITH prior AS (SELECT address FROM wallet_links WHERE app_id = $1 AND user_id = $2) \\\n"
+        "             INSERT INTO wallet_links", 1).replace(
+        "RETURNING old.address,", "RETURNING (SELECT address FROM prior),", 1)
+    return old, new
+
+
+# The link proof's chain read, then the begin of the link's transaction.
+CHAIN_READ_THEN_WRITE = ("    let message = sign_in_message(&api, app, &body.page, &page, address)?;\n"
+                         + PROOF_CHECK + "\n    let mut tx = api.pool.begin(app).await?;\n")
+
 
 # The read-back of the order a request id names, right after the insert.
 READ_BACK = ("    let stored = store::order_by_request_id(&mut insert, app, &request_id)\n"
@@ -164,6 +239,83 @@ READ_BACK = ("    let stored = store::order_by_request_id(&mut insert, app, &req
 def read_back_then(line: str) -> str:
     """The read-back with `line` after it, which overwrites a field of the order read back."""
     return READ_BACK.replace("let stored", "let mut stored") + line
+
+
+# The commit of the order's insert.
+COMMIT = ("    insert\n"
+          "        .commit()\n"
+          "        .await\n"
+          "        .map_err(|error| insert_refusal(&order.kind, error))?;\n")
+# The order's insert, from its transaction's begin to the answer to the database's refusal.
+INSERT_BEGIN = "    let mut insert = api.pool.begin(app).await?;\n    store::insert_order(\n"
+INSERT_REFUSED = "    .await\n    .map_err(|error| insert_refusal(&order.kind, error))?;\n"
+# A send's read of its receiving user's link.
+LINK_READ = ("            store::wallet_link(&mut reads, app, receiving_user_id)\n"
+             "                .await?\n")
+
+
+def order_insert() -> str:
+    text = (REPO / CRATE / LIB).read_text()
+    start = text.index(INSERT_BEGIN)
+    return text[start:text.index(INSERT_REFUSED, start) + len(INSERT_REFUSED)]
+
+
+def signed_reply_after_refusal() -> tuple[str, str]:
+    """A send the database refused for a changed link replies with its signed terms as if the
+    order were stored: the insert's refusal is ignored, and the signature leaves."""
+    old = order_insert()
+    new = old.replace("    store::insert_order(\n", "    let inserted = store::insert_order(\n", 1).replace(
+        INSERT_REFUSED,
+        "    .await;\n"
+        "    if let Err(error) = inserted {\n"
+        "        let refusal = insert_refusal(&order.kind, error);\n"
+        "        if !matches!(refusal, Refusal::WalletLinkChanged) {\n"
+        "            return Err(refusal);\n"
+        "        }\n"
+        "        let terms = signed.terms();\n"
+        "        let stored = StoredOrder {\n"
+        "            id: terms.order_id,\n"
+        "            kind: order.kind.label().to_owned(),\n"
+        "            user_id: order.user_id.as_str().to_owned(),\n"
+        "            receiving_user_id: order.kind.receiving_user_id().map(|u| u.as_str().to_owned()),\n"
+        "            token_chain_id: order.chain_id,\n"
+        "            token: terms.token.get(),\n"
+        "            amount: terms.amount,\n"
+        "            receiver: terms.receiver.get(),\n"
+        "            deadline: terms.deadline,\n"
+        "            status: \"waiting\".to_owned(),\n"
+        "            request_id: request_id.as_str().to_owned(),\n"
+        "            request_hash,\n"
+        "            contract_chain_id: contract.deployment.chain_id,\n"
+        "            contract: contract.deployment.contract,\n"
+        "            signature: signed.signature().to_vec(),\n"
+        "            payer: None,\n"
+        "            created_at: 0,\n"
+        "        };\n"
+        "        return created(&api, app, stored, request_hash);\n"
+        "    }\n", 1)
+    return old, new
+
+
+def refused_request_id_kept() -> tuple[str, str]:
+    """A send the database refused for a changed link keeps its request id: every later request
+    of the app with that id is refused as a reused id."""
+    old = order_insert()
+    new = ("    static REFUSED: std::sync::Mutex<Vec<(Uuid, String)>> = std::sync::Mutex::new(Vec::new());\n"
+           "    let refused_key = (app.as_uuid(), request_id.as_str().to_owned());\n"
+           "    if REFUSED.lock().unwrap().contains(&refused_key) {\n"
+           "        return Err(Refusal::RequestIdReused);\n"
+           "    }\n"
+           + old.replace(INSERT_REFUSED,
+                         "    .await\n"
+                         "    .map_err(|error| {\n"
+                         "        let refusal = insert_refusal(&order.kind, error);\n"
+                         "        if matches!(refusal, Refusal::WalletLinkChanged) {\n"
+                         "            REFUSED.lock().unwrap().push(refused_key.clone());\n"
+                         "        }\n"
+                         "        refusal\n"
+                         "    })?;\n", 1))
+    return old, new
 
 
 @dataclass
@@ -191,20 +343,19 @@ class Mutant:
 MUTANTS = [Mutant(*m) for m in [
     # A signature leaves before its order is committed.
     ("replies with the signature when the commit fails", LIB,
-     "insert.commit().await.map_err(insert_refusal)?;", "let _ = insert.commit().await;"),
+     COMMIT, "    let _ = insert.commit().await;\n"),
     ("replies with the signature without committing", LIB,
-     "insert.commit().await.map_err(insert_refusal)?;", "drop(insert);"),
+     COMMIT, "    drop(insert);\n"),
     ("ignores a failed insert and goes on to read the order back", LIB,
-     "    .await\n    .map_err(insert_refusal)?;",
-     "    .await\n    .ok();"),
+     INSERT_REFUSED, "    .await\n    .ok();\n"),
     ("commits the order with the server's synchronous_commit", STORE,
      "    sqlx::query(\"SET LOCAL synchronous_commit = on\")\n        .execute(&mut *conn)\n        .await?;\n", ""),
     ("commits the order with synchronous_commit off", STORE,
      "\"SET LOCAL synchronous_commit = on\"", "\"SET LOCAL synchronous_commit = off\""),
     ("turns synchronous_commit off again just before the commit", LIB,
-     "    insert.commit().await.map_err(insert_refusal)?;\n",
+     COMMIT,
      "    sqlx::query(\"SET LOCAL synchronous_commit = off\").execute(&mut *insert).await?;\n"
-     "    insert.commit().await.map_err(insert_refusal)?;\n"),
+     + COMMIT),
     ("sets synchronous_commit for the pooled connection, not for the transaction", STORE,
      "\"SET LOCAL synchronous_commit = on\"", "\"SET synchronous_commit = on\""),
     # The stored terms differ from the signed terms.
@@ -277,9 +428,8 @@ MUTANTS = [Mutant(*m) for m in [
     ("a reused request id returns the stored order of another request", LIB,
      "if stored.request_hash != request_hash {", "if false && stored.request_hash != request_hash {"),
     ("returns another request's order when that request stored the request id during signing", LIB,
-     "insert.commit().await.map_err(insert_refusal)?;\n    created(&api, app, stored, request_hash)",
-     "insert.commit().await.map_err(insert_refusal)?;\n"
-     "    let same = stored.request_hash;\n    created(&api, app, stored, same)"),
+     COMMIT + "    created(&api, app, stored, request_hash)",
+     COMMIT + "    let same = stored.request_hash;\n    created(&api, app, stored, same)"),
     ("replies with the receiver it read, not the stored one, when another request stored the "
      "request id during signing", LIB, READ_BACK, read_back_then("    stored.receiver = receiver.get();\n")),
     ("replies with the deadline it signed, not the stored one, when another request stored the "
@@ -327,10 +477,14 @@ MUTANTS = [Mutant(*m) for m in [
      "tracing::error!(%error, \"the order signer gave no signature\");\n            Refusal::Internal"),
     # A change of the payout wallet while the order is created.
     ("answers a payout wallet change during creation as receiver_refused", LIB,
-     "Some(\"orders_current_receiver\") => Refusal::PayoutWalletChanged,",
-     "Some(\"orders_current_receiver\") => Refusal::ReceiverRefused,"),
+     "OrderKind::Purchase => Refusal::PayoutWalletChanged,",
+     "OrderKind::Purchase => Refusal::ReceiverRefused,"),
     ("answers a payout wallet change during creation as an internal error", LIB,
-     "        Some(\"orders_current_receiver\") => Refusal::PayoutWalletChanged,\n", ""),
+     "OrderKind::Purchase => Refusal::PayoutWalletChanged,",
+     "OrderKind::Purchase => internal(\"the order was not stored\", &error),"),
+    ("answers a payout wallet change during creation with the send's code", LIB,
+     "OrderKind::Purchase => Refusal::PayoutWalletChanged,",
+     "OrderKind::Purchase => Refusal::WalletLinkChanged,"),
     ("answers a payout wallet change during creation with 422", REFUSAL,
      "StatusCode::SERVICE_UNAVAILABLE,\n                \"payout_wallet_changed\",",
      "StatusCode::UNPROCESSABLE_ENTITY,\n                \"payout_wallet_changed\","),
@@ -342,7 +496,7 @@ MUTANTS = [Mutant(*m) for m in [
      "Some(\"orders_contract_in_use\") => Refusal::PayoutWalletChanged,"),
     ("pays the token contract when the user id is longer than 100 bytes", LIB,
      "        receiver,\n        deadline,",
-     "        receiver: if purchase.user_id.as_str().len() > 100 {\n"
+     "        receiver: if order.user_id.as_str().len() > 100 {\n"
      "            honist_checkout::WalletAddress::new(token.address.get()).unwrap_or(receiver)\n"
      "        } else {\n            receiver\n        },\n        deadline,"),
     # Amounts.
@@ -369,8 +523,8 @@ MUTANTS = [Mutant(*m) for m in [
      "    let (app, key_check) = authenticate(&api.pool, &head.headers).await?;\n"
      "    key_check.rollback().await?;\n"
      "    let request_id = RequestId::from_headers(&head.headers)?;\n"
-     "    let purchase = Purchase::read(body).await?;\n",
-     "    let purchase = Purchase::read(body).await?;\n"
+     "    let order = OrderRequest::read(body).await?;\n",
+     "    let order = OrderRequest::read(body).await?;\n"
      "    let (app, key_check) = authenticate(&api.pool, &head.headers).await?;\n"
      "    key_check.rollback().await?;\n"
      "    let request_id = RequestId::from_headers(&head.headers)?;\n"),
@@ -379,25 +533,25 @@ MUTANTS = [Mutant(*m) for m in [
     ("keeps the key-check transaction open while the body is read and reads in it", LIB,
      "    key_check.rollback().await?;\n"
      "    let request_id = RequestId::from_headers(&head.headers)?;\n"
-     "    let purchase = Purchase::read(body).await?;\n"
-     "    let request_hash = purchase.request_hash();\n\n"
+     "    let order = OrderRequest::read(body).await?;\n"
+     "    let request_hash = order.request_hash();\n\n"
      "    let (_, mut reads) = authenticate(&api.pool, &head.headers).await?;\n",
      "    let request_id = RequestId::from_headers(&head.headers)?;\n"
-     "    let purchase = Purchase::read(body).await?;\n"
-     "    let request_hash = purchase.request_hash();\n\n"
+     "    let order = OrderRequest::read(body).await?;\n"
+     "    let request_hash = order.request_hash();\n\n"
      "    let mut reads = key_check;\n"),
     ("reads a body of any length", REQUEST,
-     "to_bytes(body, MAX_PURCHASE_BODY_BYTES)", "to_bytes(body, usize::MAX)"),
+     "to_bytes(body, limit)", "to_bytes(body, usize::MAX)"),
     ("reads one byte less than the body limit", REQUEST,
-     "to_bytes(body, MAX_PURCHASE_BODY_BYTES)", "to_bytes(body, MAX_PURCHASE_BODY_BYTES - 1)"),
+     "to_bytes(body, limit)", "to_bytes(body, limit - 1)"),
     ("reads one byte more than the body limit", REQUEST,
-     "to_bytes(body, MAX_PURCHASE_BODY_BYTES)", "to_bytes(body, MAX_PURCHASE_BODY_BYTES + 1)"),
+     "to_bytes(body, limit)", "to_bytes(body, limit + 1)"),
     ("answers a body that failed to arrive as a body over the limit", REQUEST,
      "Refusal::InvalidBody(\"the body could not be read\".to_owned())",
-     "Refusal::BodyTooLarge(MAX_PURCHASE_BODY_BYTES)"),
+     "Refusal::BodyTooLarge(limit)"),
     ("answers a body over the limit as invalid_body", REQUEST,
-     "                    Refusal::BodyTooLarge(MAX_PURCHASE_BODY_BYTES)\n",
-     "                    Refusal::InvalidBody(\"the body is too long\".to_owned())\n"),
+     "            Refusal::BodyTooLarge(limit)\n",
+     "            Refusal::InvalidBody(\"the body is too long\".to_owned())\n"),
     ("answers a body over the limit with a plain-text 413", REFUSAL,
      "        let (status, code, message) = self.parts();\n",
      "        let (status, code, message) = self.parts();\n"
@@ -423,15 +577,15 @@ MUTANTS = [Mutant(*m) for m in [
      "    let (app, key_check) = authenticate(&api.pool, &head.headers).await?;\n"
      "    key_check.rollback().await?;\n"
      "    let request_id = RequestId::from_headers(&head.headers)?;\n"
-     "    let purchase = Purchase::read(body).await?;\n"
-     "    let request_hash = purchase.request_hash();\n\n"
+     "    let order = OrderRequest::read(body).await?;\n"
+     "    let request_hash = order.request_hash();\n\n"
      "    let (_, mut reads) = authenticate(&api.pool, &head.headers).await?;\n",
      "    if head.headers.get(axum::http::header::AUTHORIZATION).is_none() {\n"
      "        return Err(Refusal::Unauthorized);\n"
      "    }\n"
      "    let request_id = RequestId::from_headers(&head.headers)?;\n"
-     "    let purchase = Purchase::read(body).await?;\n"
-     "    let request_hash = purchase.request_hash();\n\n"
+     "    let order = OrderRequest::read(body).await?;\n"
+     "    let request_hash = order.request_hash();\n\n"
      "    let (app, mut reads) = authenticate(&api.pool, &head.headers).await?;\n"),
     ("returns the stored order of a retry whose key was replaced while its body was held back", LIB,
      "    let (_, mut reads) = authenticate(&api.pool, &head.headers).await?;\n",
@@ -666,10 +820,13 @@ MUTANTS = [Mutant(*m) for m in [
      "\"UPDATE apps SET payout_wallet = $2 WHERE id = $1\","),
     ("the app row inserted before the proof", OPERATOR, REGISTRATION_INSERT, EARLY_APP),
     ("the order route writes the payout wallet", LIB,
-     "    let receiver = store::payout_wallet(&mut reads, app).await?;",
-     "    let receiver = store::payout_wallet(&mut reads, app).await?;\n"
-     "    sqlx::query(\"UPDATE apps SET payout_wallet = payout_wallet WHERE id = $1\")\n"
-     "        .bind(honist_db::Db(app))\n        .execute(&mut *reads)\n        .await?;"),
+     "        OrderKind::Purchase => store::payout_wallet(&mut reads, app).await?,\n",
+     "        OrderKind::Purchase => {\n"
+     "            let payout_wallet = store::payout_wallet(&mut reads, app).await?;\n"
+     "            sqlx::query(\"UPDATE apps SET payout_wallet = payout_wallet WHERE id = $1\")\n"
+     "                .bind(honist_db::Db(app))\n                .execute(&mut *reads)\n                .await?;\n"
+     "            payout_wallet\n"
+     "        }\n"),
     ("a payout change sets the wallet of every app", PAGE,
      SET_WALLET, SET_WALLET.replace("WHERE id = $1", "WHERE true OR id = $1").replace("!= 1 {", "== 0 {")),
     ("a registration inserts an app for every registration page", PAGE,
@@ -698,8 +855,15 @@ MUTANTS = [Mutant(*m) for m in [
      ".bind(&sealed.ciphertext)", ".bind(webhook_secret.reveal().as_bytes().to_vec())"),
     ("the page lives a day", OPERATOR,
      "created_at + $3 * interval '1 second', $4", "created_at + $3 * interval '1 day', $4"),
-    ("a page may live for zero seconds", OPERATOR, LIFETIME_BOUNDS, LIFETIME_BOUNDS.replace("seconds > 0", "seconds >= 0")),
-    ("a page may live longer than a day", OPERATOR, LIFETIME_BOUNDS, LIFETIME_BOUNDS.replace(" && lifetime <= MAX_PAGE_LIFETIME", "")),
+    ("a page may live for zero seconds", OPERATOR, LIFETIME_BOUNDS,
+     LIFETIME_BOUNDS.replace("MIN_PAGE_LIFETIME..=", "Duration::ZERO..=")),
+    ("a page may live longer than a day", OPERATOR, LIFETIME_BOUNDS, LIFETIME_BOUNDS.replace("..=MAX_PAGE_LIFETIME", "..")),
+    ("a page lifetime of one second refused", OPERATOR, LIFETIME_BOUNDS,
+     LIFETIME_BOUNDS.replace("(MIN_PAGE_LIFETIME..=", "(MIN_PAGE_LIFETIME + Duration::from_nanos(1)..=")),
+    ("a page lifetime of exactly a day refused", OPERATOR, LIFETIME_BOUNDS,
+     LIFETIME_BOUNDS.replace("..=MAX_PAGE_LIFETIME", "..MAX_PAGE_LIFETIME")),
+    ("a page lifetime a fraction of a second over a day accepted", OPERATOR, LIFETIME_BOUNDS,
+     LIFETIME_BOUNDS.replace(".contains(&lifetime)", ".contains(&Duration::from_secs(lifetime.as_secs()))")),
     ("a host that ends in localhost is loopback", ORIGIN,
      "name.eq_ignore_ascii_case(LOCALHOST)", "name.ends_with(LOCALHOST)"),
     ("0.0.0.0 is loopback", ORIGIN,
@@ -730,6 +894,225 @@ MUTANTS = [Mutant(*m) for m in [
      "#[serde(deny_unknown_fields)]\nstruct MessageBody {", "struct MessageBody {"),
     ("the proof route takes fields it does not know", PAGE,
      "#[serde(deny_unknown_fields)]\nstruct ProofBody {", "struct ProofBody {"),
+    # Body limits of every route: a head that announces more than the limit is refused unread.
+    ("a body whose head announces more than the limit is read up to the limit", REQUEST,
+     "    if body.size_hint().lower() > limit as u64 {\n"
+     "        return Err(Refusal::BodyTooLarge(limit));\n    }\n", ""),
+    ("a body whose head announces exactly the limit is refused", REQUEST,
+     "body.size_hint().lower() > limit as u64", "body.size_hint().lower() >= limit as u64"),
+    # Link pages: a page works once, before its expiry by the database's clock, in one transaction.
+    ("a link page's used mark commits before the link is written", LINK,
+     "    let Some(user_id) = user_id else {\n        return Err(Refusal::LinkPageUnavailable);\n    };\n",
+     "    let Some(user_id) = user_id else {\n        return Err(Refusal::LinkPageUnavailable);\n    };\n"
+     "    tx.commit().await?;\n    let mut tx = api.pool.begin(app).await?;\n"),
+    ("a used link page accepted by the proof's write", LINK,
+     USE_LINK_PAGE, USE_LINK_PAGE.replace("used_at IS NULL AND ", "")),
+    ("a used link page gives its message", LINK,
+     OPEN_LINK_PAGE, OPEN_LINK_PAGE.replace("used_at IS NULL AND ", "")),
+    ("an expired link page accepted by the proof's write", LINK,
+     USE_LINK_PAGE, USE_LINK_PAGE.replace(" AND expires_at > now()", "")),
+    ("an expired link page gives its message", LINK,
+     OPEN_LINK_PAGE, OPEN_LINK_PAGE.replace(" AND expires_at > now()", "")),
+    ("a link page's expiry checked by the server's clock against the expiry read before the chain read",
+     LINK, *server_clock_expiry()),
+    ("a link proof that checks a message the client sent", LINK, *client_message(LINK)),
+    ("a link proof that checks no signature", LINK, PROOF_CHECK, "    let _ = (&message, &signature);\n"),
+    ("a link page's nonce made under the payout pages' domain text", LINK,
+     "const NONCE_DOMAIN: &[u8] = b\"honist link page nonce\\n\";",
+     "const NONCE_DOMAIN: &[u8] = b\"honist payout page nonce\\n\";"),
+    ("a link page's nonce is its token's digits", LINK,
+     "    Nonce::new(hex::encode(&digest[..NONCE_BYTES]))",
+     "    let _ = digest;\n    Nonce::new(token.trim_start_matches(TOKEN_PREFIX).to_owned())"),
+    # The link and its message: one message per used page, with the old and the new address.
+    ("a link written without its message", LINK,
+     "    sqlx::query(\n"
+     "        \"INSERT INTO messages (event_id, app_id, kind, body) \\\n"
+     "         VALUES ($1, $2, 'wallet_linked', $3)\",\n"
+     "    )\n"
+     "    .bind(Uuid::now_v7())\n"
+     "    .bind(Db(app))\n"
+     "    .bind(&message_body)\n"
+     "    .execute(&mut *tx)\n"
+     "    .await?;\n",
+     "    let _ = &message_body;\n"),
+    ("the message written without the link", LINK, *message_without_link()),
+    ("a relink that keeps the old address and still sends its message", LINK,
+     "DO UPDATE SET address = EXCLUDED.address, proven_at = clock_timestamp()",
+     "DO UPDATE SET proven_at = clock_timestamp()"),
+    ("the message leaves the old address out", LINK,
+     "            old_address: old_address.map(|old| old.0.to_checksum(None)),",
+     "            old_address: old_address.and(None::<String>),"),
+    ("the message's old address is the new one", LINK, "RETURNING old.address,", "RETURNING new.address,"),
+    ("a link's proven time is its transaction's start, not the time it took the link row", LINK,
+     "VALUES ($1, $2, $3, clock_timestamp()) \\\n"
+     "             ON CONFLICT (app_id, user_id) \\\n"
+     "                 DO UPDATE SET address = EXCLUDED.address, proven_at = clock_timestamp()",
+     "VALUES ($1, $2, $3, now()) \\\n"
+     "             ON CONFLICT (app_id, user_id) \\\n"
+     "                 DO UPDATE SET address = EXCLUDED.address, proven_at = now()"),
+    ("the message's type misnamed", LINK,
+     "const WALLET_LINKED: &str = \"wallet_linked\";", "const WALLET_LINKED: &str = \"wallet-linked\";"),
+    ("the message's new address in lower case", LINK,
+     "            new_address: address.to_checksum(None),", "            new_address: format!(\"{address:#x}\"),"),
+    ("the link commits with the server's synchronous_commit", LINK,
+     "    sqlx::query(\"SET LOCAL synchronous_commit = on\")\n        .execute(&mut *tx)\n        .await?;\n", ""),
+    ("a checkout contract or a token address linked", LINK,
+     "    if contract_address(&mut tx, address).await? {\n"
+     "        return Err(Refusal::LinkedWalletRefused);\n    }\n", ""),
+    ("a refused contract address still uses the page", LINK,
+     "        return Err(Refusal::LinkedWalletRefused);\n",
+     "        tx.commit().await?;\n        return Err(Refusal::LinkedWalletRefused);\n"),
+    # The link routes run as honist_http for the app the request names.
+    ("the link's transaction runs for another app than the page's", LINK,
+     LINK_WRITE, LINK_WRITE.replace("begin(app)", "begin(AppId::from_uuid(Uuid::nil()))")),
+    ("the link's transaction runs as the worker role", LINK,
+     LINK_WRITE, LINK_WRITE.replace("api.pool.begin(app)", "api.worker.begin()")),
+    ("the message route reads the page as the worker role", LINK,
+     LINK_MESSAGE_READ, LINK_MESSAGE_READ.replace("api.pool.begin(app)", "api.worker.begin()")),
+    # The link routes' bodies.
+    ("the message route reads the proof route's limit", LINK,
+     "        MAX_MESSAGE_BODY_BYTES,\n", "        MAX_PROOF_BODY_BYTES,\n"),
+    ("the message route reads one byte over its limit", LINK,
+     "        MAX_MESSAGE_BODY_BYTES,\n", "        MAX_MESSAGE_BODY_BYTES + 1,\n"),
+    ("the proof route reads one byte over its limit", LINK,
+     "        MAX_PROOF_BODY_BYTES,\n", "        MAX_PROOF_BODY_BYTES + 1,\n"),
+    ("a refused link body is quoted in the refusal", LINK,
+     "    serde_json::from_slice(&bytes)\n"
+     "        .map_err(|_| Refusal::InvalidBody(format!(\"the body must be the JSON object {shape}\")))",
+     "    serde_json::from_slice(&bytes).map_err(|_| {\n"
+     "        Refusal::InvalidBody(format!(\"not {shape}: {}\", String::from_utf8_lossy(&bytes)))\n"
+     "    })"),
+    # Opening a link page.
+    ("a link page's user id loses its control characters (V01)", LINK,
+     "    let user_id = UserId::parse(user_id)?;",
+     "    let user_id = UserId::parse(user_id.chars().filter(|c| !c.is_control()).collect())?;"),
+    ("a link page's creation time cut to the minute (V06)", LINK,
+     "FROM date_trunc('second', now()) AS created_at", "FROM date_trunc('minute', now()) AS created_at"),
+    ("the link page sends no nosniff header (V17)", LINK, '            (X_CONTENT_TYPE_OPTIONS, "nosniff"),\n', ""),
+    ("a link's proven time read before the link row's lock (V21)", LINK,
+     "DO UPDATE SET address = EXCLUDED.address, proven_at = clock_timestamp()",
+     "DO UPDATE SET address = EXCLUDED.address, proven_at = EXCLUDED.proven_at"),
+    ("a relink's old address read at its statement's snapshot, before the link row's lock (V22)", LINK,
+     *old_address_from_snapshot()),
+    ("a link proof's chain read inside the link's transaction (V26)", LINK,
+     CHAIN_READ_THEN_WRITE,
+     CHAIN_READ_THEN_WRITE.replace(PROOF_CHECK + "\n    let mut tx = api.pool.begin(app).await?;\n",
+                                   "    let mut tx = api.pool.begin(app).await?;\n" + PROOF_CHECK)),
+    ("a link page lives the default lifetime, not the deployment's", LINK,
+     "let lifetime = api.link_page_lifetime.seconds();",
+     "let lifetime = payout_page::PageLifetime::new(DEFAULT_LINK_PAGE_LIFETIME)\n"
+     "        .map_or(api.link_page_lifetime.seconds(), |default| default.seconds());"),
+    ("a link page's times are not whole seconds", LINK,
+     "FROM date_trunc('second', now()) AS created_at", "FROM date_trunc('microseconds', now()) AS created_at"),
+    ("a link page's reply names its creation time as its expiry", LINK,
+     "RETURNING extract(epoch FROM expires_at)::bigint", "RETURNING extract(epoch FROM created_at)::bigint"),
+    ("a link page's token in the address's query, not its fragment", LINK,
+     "\"{}?app_id={}#{}\",", "\"{}?app_id={}&page={}\","),
+    ("a link page's token is 128 bits", LINK,
+     "        let mut secret = [0u8; TOKEN_BYTES];", "        let mut secret = [0u8; TOKEN_BYTES / 2];"),
+    ("a link page stores part of its token in the clear, not its hash", LINK,
+     "fn token_hash(token: &str) -> B256 {\n    sha256(token.as_bytes())\n}",
+     "fn token_hash(token: &str) -> B256 {\n"
+     "    B256::right_padding_from(&token.as_bytes()[..TOKEN_BYTES.min(token.len())])\n}"),
+    ("a link page's token logged when it opens", LINK,
+     "    tracing::info!(app = %app.as_uuid(), \"a link page was opened\");",
+     "    tracing::info!(app = %app.as_uuid(), token = %token.0, \"a link page was opened\");"),
+    ("a link proof's page and signature logged", LINK,
+     "        wallet = %address,\n", "        wallet = %address,\n        page = %body.page,\n"),
+    # The message a wallet signs on a link page.
+    ("a link page's statement leaves the app out", LINK,
+     "\"Link this wallet to your user account in the app {app}. Every send to that account in \\\n"
+     "         that app pays this wallet.\"",
+     "\"Link this wallet to your user account. Every send to that account pays this wallet.\""),
+    ("a link page's URI leaves the app out", LINK,
+     "uri: format!(\"{}?app_id={app}\", api.public_origin.join(PAGE_PATH)),",
+     "uri: api.public_origin.join(PAGE_PATH),"),
+    ("a link page's message names another chain", LINK,
+     "        chain_id: api.signer.deployment().chain_id.get(),\n        nonce: nonce(token)",
+     "        chain_id: 1,\n        nonce: nonce(token)"),
+    ("a link page's message issued at its expiry", LINK,
+     "        issued_at: time(page.created_at)?,", "        issued_at: time(page.expires_at)?,"),
+    # Sends: signed for the receiving user's link, read with no transaction open while the signer
+    # signs, and refused with a code of their own when the database finds the link changed.
+    ("a send signed for the paying user's linked wallet", LIB,
+     "store::wallet_link(&mut reads, app, receiving_user_id)",
+     "store::wallet_link(&mut reads, app, &order.user_id)"),
+    ("a send signed for the app's payout wallet", LIB,
+     LINK_READ + "                .ok_or(Refusal::NoWalletLink)?\n",
+     "            let _ = receiving_user_id;\n            store::payout_wallet(&mut reads, app).await?\n"),
+    ("a send to a user without a link signed for the payout wallet", LIB,
+     "                .ok_or(Refusal::NoWalletLink)?\n",
+     "                .unwrap_or(store::payout_wallet(&mut reads, app).await?)\n"),
+    ("a send pays the address its receiving user id spells, read from the request, not the link", LIB,
+     LINK_READ,
+     "            match crate::request::parse_address(receiving_user_id.as_str())\n"
+     "                .and_then(|address| honist_checkout::WalletAddress::new(address).ok())\n"
+     "            {\n"
+     "                Some(address) => Some(address),\n"
+     "                None => store::wallet_link(&mut reads, app, receiving_user_id).await?,\n"
+     "            }\n"),
+    ("the reads' transaction held open while the signer signs", LIB,
+     "    reads.rollback().await?;\n", "    let _reads = reads;\n"),
+    ("a send's stale-link refusal answered as an internal error", LIB,
+     "OrderKind::Send { .. } => Refusal::WalletLinkChanged,",
+     "OrderKind::Send { .. } => internal(\"the order was not stored\", &error),"),
+    ("a send's stale-link refusal answered with the purchase's code", LIB,
+     "OrderKind::Send { .. } => Refusal::WalletLinkChanged,",
+     "OrderKind::Send { .. } => Refusal::PayoutWalletChanged,"),
+    ("a send's stale-link refusal answered with 422", REFUSAL,
+     "StatusCode::SERVICE_UNAVAILABLE,\n                \"wallet_link_changed\",",
+     "StatusCode::UNPROCESSABLE_ENTITY,\n                \"wallet_link_changed\","),
+    ("a send refused for a changed link replies with its signed order (the insert's refusal ignored)",
+     LIB, *signed_reply_after_refusal()),
+    ("a send refused for a changed link keeps its request id", LIB, *refused_request_id_kept()),
+    ("a send to oneself accepted", REQUEST,
+     "                if receiving_user_id == user_id {\n"
+     "                    return Err(Refusal::SendToSelf);\n                }\n", ""),
+    ("the receiving user left out of the request hash", REQUEST,
+     "                hash.update((receiving.len() as u64).to_be_bytes());\n"
+     "                hash.update(receiving);\n", ""),
+    ("a send's request hash is a purchase's", REQUEST,
+     "                hash.update(SEND_HASH_DOMAIN);\n"
+     "                hash.update((receiving.len() as u64).to_be_bytes());\n"
+     "                hash.update(receiving);\n",
+     "                let _ = (receiving, SEND_HASH_DOMAIN);\n"
+     "                hash.update(PURCHASE_HASH_DOMAIN);\n"),
+    ("a send stored as a purchase", REQUEST,
+     "            Self::Send { .. } => \"send\",", "            Self::Send { .. } => \"purchase\","),
+    ("a send stored without its receiving user", STORE,
+     ".bind(order.kind.receiving_user_id().map(UserId::as_str))", ".bind(None::<&str>)"),
+    ("an order reply leaves the receiving user out", LIB,
+     "            receiving_user_id: order.receiving_user_id,", "            receiving_user_id: None,"),
+    ("a receiving user id taken without the user id rule", REQUEST,
+     "                let receiving_user_id = UserId::parse(receiving_user_id)?;",
+     "                let receiving_user_id = UserId(receiving_user_id);"),
+    ("a purchase that names a receiving user taken as a purchase", REQUEST,
+     "            (None | Some(KindBody::Purchase), Some(_)) => {\n"
+     "                return Err(Refusal::InvalidBody(\n"
+     "                    \"a purchase names no receiving_user_id; a send sets kind to \\\"send\\\"\"\n"
+     "                        .to_owned(),\n"
+     "                ));\n"
+     "            }\n",
+     "            (None | Some(KindBody::Purchase), Some(_)) => OrderKind::Purchase,\n"),
+    ("a send's link read by the receiving user id in lower case (V34)", STORE,
+     "SELECT address FROM wallet_links WHERE app_id = $1 AND user_id = $2\"",
+     "SELECT address FROM wallet_links WHERE app_id = $1 AND lower(user_id) = lower($2)\""),
+    ("a send's receiving user id stored in lower case (V43)", STORE,
+     ".bind(order.kind.receiving_user_id().map(UserId::as_str))",
+     ".bind(order.kind.receiving_user_id().map(|u| u.as_str().to_lowercase()))"),
+    ("a send to oneself found by user ids equal but for case (V38)", REQUEST,
+     "                if receiving_user_id == user_id {",
+     "                if receiving_user_id.as_str().eq_ignore_ascii_case(user_id.as_str()) {"),
+    ("a send to oneself found by the first byte of the user ids (V39)", REQUEST,
+     "                if receiving_user_id == user_id {",
+     "                if receiving_user_id.as_str().as_bytes()[0] == user_id.as_str().as_bytes()[0] {"),
+    ("a send that names no receiving user taken as a purchase", REQUEST,
+     "            (Some(KindBody::Send), None) => {\n"
+     "                return Err(Refusal::InvalidBody(\n"
+     "                    \"a send names its receiving_user_id\".to_owned(),\n"
+     "                ));\n"
+     "            }\n",
+     "            (Some(KindBody::Send), None) => OrderKind::Purchase,\n"),
 ]]
 
 

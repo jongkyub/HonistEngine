@@ -1,6 +1,6 @@
 //! What the HTTP role can write and read: a new order and a wallet_linked message carry only
-//! their creation columns, a link page is used once, and an app's webhook secret, messages, and a
-//! block's hashes stay out of its reach.
+//! their creation columns, a link page is used once and only before its expiry, and an app's
+//! webhook secret, messages, and a block's hashes stay out of its reach.
 
 use alloy_primitives::Address;
 use honist_checkout::Deadline;
@@ -159,8 +159,8 @@ async fn a_link_page_is_inserted_unused_and_used_once() {
     let token = unique_hash();
     let mut tx = db.http.begin(app.id).await.unwrap();
     let inserted_used = sqlx::query(
-        "INSERT INTO link_pages (token_hash, app_id, user_id, expires_at, used_at) \
-         VALUES ($1, $2, 'user-1', now() + interval '15 minutes', NULL)",
+        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at, used_at) \
+         VALUES ($1, $2, 'user-1', now(), now() + interval '15 minutes', NULL)",
     )
     .bind(Db(unique_hash()))
     .bind(Db(app.id))
@@ -202,6 +202,63 @@ async fn a_link_page_is_inserted_unused_and_used_once() {
         .await
         .unwrap();
     tx.commit().await.unwrap();
+}
+
+/// Rule 4: a link page's used_at lies before its expiry. The database refuses a used_at at the
+/// expiry or after it, and takes one a microsecond, the finest step of a timestamptz, before it.
+#[tokio::test]
+async fn a_link_page_is_used_only_before_it_expires() {
+    let db = TestDb::new().await;
+    let app = seed_bare_app(&db).await;
+    for (used_at, refused) in [
+        ("expires_at", true),
+        ("expires_at + interval '1 second'", true),
+        ("expires_at - interval '1 microsecond'", false),
+    ] {
+        let token = unique_hash();
+        let mut tx = db.http.begin(app.id).await.unwrap();
+        insert_link_page(&mut *tx, app.id, USER, token)
+            .await
+            .unwrap();
+        let result = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE link_pages SET used_at = {used_at} WHERE token_hash = $1"
+        )))
+        .bind(Db(token))
+        .execute(&mut *tx)
+        .await;
+        if refused {
+            assert_eq!(
+                constraint(result),
+                "link_pages_used_before_expiry",
+                "{used_at}"
+            );
+        } else {
+            assert_eq!(result.unwrap().rows_affected(), 1, "{used_at}");
+            tx.commit().await.unwrap();
+        }
+    }
+    // An expired page is not used by the proof's statement.
+    let token = unique_hash();
+    let mut tx = db.http.begin(app.id).await.unwrap();
+    sqlx::query(
+        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, now() - interval '1 hour', now() - interval '1 second')",
+    )
+    .bind(Db(token))
+    .bind(Db(app.id))
+    .bind(USER)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let used = sqlx::query(
+        "UPDATE link_pages SET used_at = now() \
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()",
+    )
+    .bind(Db(token))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(used.rows_affected(), 0);
 }
 
 /// Rule 5: the HTTP role reads a block fingerprint's chain, number, and time, which order

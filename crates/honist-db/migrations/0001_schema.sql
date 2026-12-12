@@ -187,9 +187,12 @@ CREATE TABLE link_pages (
     token_hash bytes32 PRIMARY KEY,
     app_id uuid NOT NULL REFERENCES apps (id),
     user_id text NOT NULL,
+    -- The message a wallet signs on the page states both times.
+    created_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
-    -- Set once, when the page links a wallet.
-    used_at timestamptz
+    -- Set once, when the page links a wallet, and only before expires_at.
+    used_at timestamptz,
+    CONSTRAINT link_pages_used_before_expiry CHECK (expires_at > used_at)
 );
 
 -- A page that waits for a payout wallet proof (docs/requirements.md item 1, decision 12): the
@@ -822,7 +825,7 @@ GRANT SELECT (id, name, payout_wallet, payout_wallet_proven_at, webhook_url, api
     TO honist_http;
 GRANT SELECT (chain_id, number, block_time) ON block_fingerprints TO honist_http;
 GRANT INSERT ON wallet_links TO honist_http;
-GRANT INSERT (token_hash, app_id, user_id, expires_at) ON link_pages TO honist_http;
+GRANT INSERT (token_hash, app_id, user_id, created_at, expires_at) ON link_pages TO honist_http;
 GRANT INSERT (id, app_id, kind, user_id, receiving_user_id, receiver, token_id, amount, deadline,
     checkout_contract_id, terms_digest, signature, request_id, request_hash, created_block) ON orders
     TO honist_http;

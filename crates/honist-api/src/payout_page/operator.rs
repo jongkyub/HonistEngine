@@ -15,9 +15,35 @@ use crate::origin::{PublicOrigin, https_or_loopback};
 
 /// How long a page waits for its proof unless the operator names another time.
 pub const DEFAULT_PAGE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// The shortest a page may wait for its proof: a page's times are whole seconds.
+pub const MIN_PAGE_LIFETIME: Duration = Duration::from_secs(1);
 /// The longest a page may wait for its proof. Whoever holds the page's address can choose the
-/// app's payout wallet until the page is used or expires.
+/// app's payout wallet, or a user's linked wallet, until the page is used or expires.
 pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long a payout page or a link page waits for its proof: from `MIN_PAGE_LIFETIME` to
+/// `MAX_PAGE_LIFETIME`, both included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageLifetime {
+    seconds: i64,
+}
+
+impl PageLifetime {
+    /// `lifetime`, or `None` when it is shorter than `MIN_PAGE_LIFETIME` or longer than
+    /// `MAX_PAGE_LIFETIME`. A page lives the whole seconds of `lifetime`.
+    pub fn new(lifetime: Duration) -> Option<Self> {
+        if !(MIN_PAGE_LIFETIME..=MAX_PAGE_LIFETIME).contains(&lifetime) {
+            return None;
+        }
+        let seconds = i64::try_from(lifetime.as_secs()).ok()?;
+        Some(Self { seconds })
+    }
+
+    /// The whole seconds a page lives.
+    pub fn seconds(self) -> i64 {
+        self.seconds
+    }
+}
 
 /// What a registration gives the operator, once. Neither secret is stored in the clear: the
 /// database holds the API key's hash and the webhook secret sealed for the app id. `Debug` shows
@@ -120,10 +146,9 @@ pub async fn start_payout_change(
     Ok(PageAddress::new(origin, &token))
 }
 
-/// The page's lifetime in whole seconds, at least one and at most `MAX_PAGE_LIFETIME`.
+/// The page's lifetime in whole seconds, refused outside `PageLifetime`'s bounds.
 fn lifetime_seconds(lifetime: Duration) -> Result<i64, StartError> {
-    i64::try_from(lifetime.as_secs())
-        .ok()
-        .filter(|&seconds| seconds > 0 && lifetime <= MAX_PAGE_LIFETIME)
+    PageLifetime::new(lifetime)
+        .map(PageLifetime::seconds)
         .ok_or(StartError::Lifetime)
 }

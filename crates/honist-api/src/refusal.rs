@@ -23,7 +23,7 @@ pub enum Refusal {
     InvalidRequestId,
     /// The body is longer than the route reads, this many bytes.
     BodyTooLarge(usize),
-    /// The body is not the JSON of a purchase. Holds serde's account of where.
+    /// The body is not the JSON the route reads. Holds an account of where.
     InvalidBody(String),
     InvalidAmount,
     InvalidUserId,
@@ -52,6 +52,19 @@ pub enum Refusal {
     ProvidersUnavailable,
     /// The proven wallet is a checkout contract or a token contract.
     PayoutWalletRefused,
+    /// A send's receiving user has no wallet link in the app.
+    NoWalletLink,
+    /// The receiving user's wallet link changed after the send's terms were read, so the
+    /// database refused terms that pay the old wallet. The same request sent again pays the new
+    /// one.
+    WalletLinkChanged,
+    /// A send's receiving user is its paying user.
+    SendToSelf,
+    /// No link page of the named app has this token, or its page was used or expired. Every case
+    /// gets the same reply.
+    LinkPageUnavailable,
+    /// The wallet proven on a link page is a checkout contract or a token contract.
+    LinkedWalletRefused,
     /// A fault of the engine. The cause is in the log, not in the reply.
     Internal,
 }
@@ -136,7 +149,7 @@ impl Refusal {
             Self::ReceiverRefused => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "receiver_refused",
-                "the app's payout wallet cannot receive this order".into(),
+                "the order's receiver is a checkout contract or a token contract".into(),
             ),
             Self::PayoutWalletChanged => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -187,6 +200,33 @@ impl Refusal {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "payout_wallet_refused",
                 "a checkout contract or a token contract cannot be a payout wallet".into(),
+            ),
+            Self::NoWalletLink => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "no_wallet_link",
+                "the receiving user has linked no wallet in this app".into(),
+            ),
+            Self::WalletLinkChanged => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "wallet_link_changed",
+                "the receiving user's linked wallet changed while the order was created; send the \
+                 request again with the same request id"
+                    .into(),
+            ),
+            Self::SendToSelf => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "send_to_self",
+                "a user cannot send to themselves".into(),
+            ),
+            Self::LinkPageUnavailable => (
+                StatusCode::NOT_FOUND,
+                "page_unavailable",
+                "this page does not exist, was used, or expired; ask the app for a new one".into(),
+            ),
+            Self::LinkedWalletRefused => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "wallet_refused",
+                "a checkout contract or a token contract cannot be linked to a user".into(),
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,

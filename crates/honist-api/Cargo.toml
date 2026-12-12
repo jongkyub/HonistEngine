@@ -19,7 +19,7 @@ getrandom = "0.4"
 honist-checkout = { path = "../honist-checkout" }
 honist-db = { path = "../honist-db" }
 honist-dispatch = { path = "../honist-dispatch" }
-# `LengthLimitError` tells a body over `MAX_PURCHASE_BODY_BYTES` from a body that failed to arrive.
+# `LengthLimitError` tells a body over its route's limit from a body that failed to arrive.
 http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

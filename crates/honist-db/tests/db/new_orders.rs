@@ -435,3 +435,82 @@ async fn a_relink_at_the_same_moment_does_not_slip_past() {
     assert_eq!(constraint(insert.await.unwrap()), "orders_current_receiver");
     assert_eq!(stored_receiver(&db, &second).await, None);
 }
+
+/// Inserts `order` as `honist_http` and commits it, in a task of its own.
+fn insert_in_a_task(
+    db: &TestDb,
+    order: &NewOrder,
+) -> tokio::task::JoinHandle<Result<(), sqlx::Error>> {
+    let http = db.http.clone();
+    let order = order.clone();
+    tokio::spawn(async move {
+        let mut tx = http.begin(order.app).await?;
+        insert_order(&mut *tx, &order).await?;
+        tx.commit().await
+    })
+}
+
+/// Inserts `first` and holds its transaction open while `second` is inserted and committed, and
+/// fails when `second` waits for a lock `first` holds. Both are then stored.
+async fn insert_while_another_is_open(db: &TestDb, first: &NewOrder, second: &NewOrder) {
+    let mut open = db.http.begin(first.app).await.unwrap();
+    insert_order(&mut *open, first).await.unwrap();
+    let insert = insert_in_a_task(db, second);
+    wait_until_blocked(db, &insert).await;
+    assert!(
+        insert.is_finished(),
+        "the second order waited for the uncommitted first"
+    );
+    insert.await.unwrap().unwrap();
+    open.commit().await.unwrap();
+    assert_eq!(stored_receiver(db, first).await, Some(first.receiver));
+    assert_eq!(stored_receiver(db, second).await, Some(second.receiver));
+}
+
+/// Rule 8 locks the receiving user's wallet link row in share mode, so a send inserted while
+/// another send to the same user is uncommitted does not wait for it.
+#[tokio::test]
+async fn sends_to_one_user_do_not_wait_for_each_other() {
+    let db = TestDb::new().await;
+    let engine = seed_engine(&db).await;
+    let app = seed_bare_app(&db).await;
+    let linked = unique_address();
+    link_wallet(&db, app.id, linked).await;
+    insert_while_another_is_open(
+        &db,
+        &NewOrder::send(app, engine, linked),
+        &NewOrder::send(app, engine, linked),
+    )
+    .await;
+}
+
+/// Rule 8 locks the app row in share mode, so a purchase inserted while another purchase of the
+/// same app is uncommitted does not wait for it.
+#[tokio::test]
+async fn purchases_of_one_app_do_not_wait_for_each_other() {
+    let db = TestDb::new().await;
+    let engine = seed_engine(&db).await;
+    let app = seed_bare_app(&db).await;
+    insert_while_another_is_open(
+        &db,
+        &NewOrder::purchase(app, engine),
+        &NewOrder::purchase(app, engine),
+    )
+    .await;
+}
+
+/// Rule 7 locks the checkout contract row in share mode, so an order inserted while another app's
+/// order through the same contract is uncommitted does not wait for it.
+#[tokio::test]
+async fn orders_through_one_checkout_contract_do_not_wait_for_each_other() {
+    let db = TestDb::new().await;
+    let engine = seed_engine(&db).await;
+    let app = seed_bare_app(&db).await;
+    let other = seed_bare_app(&db).await;
+    insert_while_another_is_open(
+        &db,
+        &NewOrder::purchase(app, engine),
+        &NewOrder::purchase(other, engine),
+    )
+    .await;
+}

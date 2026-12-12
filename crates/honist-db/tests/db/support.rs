@@ -386,8 +386,8 @@ pub async fn insert_link_page<'e>(
     token_hash: B256,
 ) -> Result<PgQueryResult, sqlx::Error> {
     sqlx::query(
-        "INSERT INTO link_pages (token_hash, app_id, user_id, expires_at) \
-         VALUES ($1, $2, $3, now() + interval '15 minutes')",
+        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at) \
+         VALUES ($1, $2, $3, now(), now() + interval '15 minutes')",
     )
     .bind(Db(token_hash))
     .bind(Db(app))

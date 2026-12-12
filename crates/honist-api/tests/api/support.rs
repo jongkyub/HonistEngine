@@ -14,6 +14,7 @@ use alloy_primitives::{Address, B256, Signature, U256, address, hex};
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
+use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers;
 use honist_api::{ApiState, PublicOrigin, new_api_key, router};
 use honist_checkout::{
@@ -42,7 +43,7 @@ const WORKER_CONNECTIONS: u32 = 10;
 /// The id an identity column gives a table's first row.
 const FIRST_ROW_ID: i64 = 1;
 /// Longer than any request takes, so a request that hangs fails its test.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Node provider endpoints where nothing listens (port 9, discard), for an engine whose tests read
 /// no chain: a wallet proof that reads the chain through them gets no answer.
 const NO_PRIMARY_PROVIDER: &str = "http://127.0.0.1:9/primary";
@@ -68,6 +69,9 @@ pub const DEPLOYMENT: CheckoutDeployment = CheckoutDeployment {
 };
 /// The default order lifetime of `docs/requirements.md`, 15 minutes.
 pub const ORDER_LIFETIME_SECONDS: u64 = 15 * 60;
+/// The link page lifetime of every test engine: not the default, so a page that lives the default
+/// in place of the engine's setting shows.
+pub const LINK_PAGE_LIFETIME_SECONDS: u64 = 10 * 60;
 /// The first stored block: its number, and a time in 2001, far from the server's clock, so a
 /// deadline counted from the clock would show.
 pub const FIRST_BLOCK: i64 = 7_000;
@@ -273,12 +277,41 @@ pub fn no_providers() -> Providers {
     .expect("two endpoints")
 }
 
-/// The router over `db` with `signer` and `providers`, served on a port of its own, whose
-/// address is the engine's public origin: that origin, and the task that serves it.
+/// The payout pages' connections, as the API takes them: the test database's worker pool, or a
+/// pool that is closed, so a route that takes a connection from it fails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Worker {
+    Open,
+    Closed,
+}
+
+/// `db`'s worker pool, or a closed pool of the same role.
+async fn worker_pool(db: &TestDb, worker: Worker) -> WorkerPool {
+    match worker {
+        Worker::Open => db.worker_pool.clone(),
+        Worker::Closed => {
+            let raw = pool(&db.admin, &db.name, honist_db::WORKER_ROLE, 1).await;
+            let closed = WorkerPool::new(raw.clone()).await.expect("WorkerPool");
+            raw.close().await;
+            closed
+        }
+    }
+}
+
+/// The link page lifetime of every test engine but those `with_link_page_lifetime` starts.
+fn test_link_page_lifetime() -> PageLifetime {
+    PageLifetime::new(Duration::from_secs(LINK_PAGE_LIFETIME_SECONDS)).expect("a page lifetime")
+}
+
+/// The router over `db` with `signer`, `providers`, `worker`, and `link_page_lifetime`, served on
+/// a port of its own, whose address is the engine's public origin: that origin, and the task that
+/// serves it.
 async fn start_server(
     db: &TestDb,
     signer: OrderSigner,
     providers: Providers,
+    worker: Worker,
+    link_page_lifetime: PageLifetime,
 ) -> (PublicOrigin, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -290,9 +323,10 @@ async fn start_server(
         signer,
         order_lifetime: Duration::from_secs(ORDER_LIFETIME_SECONDS),
         checkout_page_base: CHECKOUT_PAGE.to_owned(),
-        worker: db.worker_pool.clone(),
+        worker: worker_pool(db, worker).await,
         public_origin: origin.clone(),
         providers,
+        link_page_lifetime,
     });
     let server = tokio::spawn(async move {
         axum::serve(listener, routes).await.expect("serve");
@@ -395,6 +429,17 @@ impl TestApi {
         Self::serve(plain_signer(SIGNER_KEY, DEPLOYMENT).await, providers).await
     }
 
+    /// The engine with the signer of the checkout contract in use, reading the chain through
+    /// `providers`, whose payout page connections are closed: a route that takes one fails.
+    pub async fn without_worker(providers: Providers) -> Self {
+        Self::serve_with(
+            plain_signer(SIGNER_KEY, DEPLOYMENT).await,
+            providers,
+            Worker::Closed,
+        )
+        .await
+    }
+
     /// The engine with a signer that `key` opens for `deployment`.
     pub async fn with_signer(key: &str, deployment: CheckoutDeployment) -> Self {
         Self::serve(plain_signer(key, deployment).await, no_providers()).await
@@ -404,10 +449,29 @@ impl TestApi {
     /// `deployment`: another server of the engine running at the same time, such as the one that
     /// takes over during a checkout contract rotation.
     pub async fn another_engine(&self, key: &str, deployment: CheckoutDeployment) -> Self {
+        self.engine_on_this_database(key, deployment, test_link_page_lifetime())
+            .await
+    }
+
+    /// A second engine on this engine's database, with the signer of the checkout contract in use
+    /// and `lifetime` as its link page lifetime.
+    pub async fn with_link_page_lifetime(&self, lifetime: PageLifetime) -> Self {
+        self.engine_on_this_database(SIGNER_KEY, DEPLOYMENT, lifetime)
+            .await
+    }
+
+    async fn engine_on_this_database(
+        &self,
+        key: &str,
+        deployment: CheckoutDeployment,
+        link_page_lifetime: PageLifetime,
+    ) -> Self {
         let (origin, server) = start_server(
             &self.db,
             plain_signer(key, deployment).await,
             no_providers(),
+            Worker::Open,
+            link_page_lifetime,
         )
         .await;
         Self {
@@ -432,6 +496,10 @@ impl TestApi {
     }
 
     async fn serve(signer: OrderSigner, providers: Providers) -> Self {
+        Self::serve_with(signer, providers, Worker::Open).await
+    }
+
+    async fn serve_with(signer: OrderSigner, providers: Providers, worker: Worker) -> Self {
         capture_logs();
         let db = TestDb::new().await;
         // Rows before the token and the checkout contract in use, so neither is row 1 and their
@@ -445,7 +513,8 @@ impl TestApi {
         set_contract_time(&db, contract_id, "verified_at").await;
         assert!(token_id != FIRST_ROW_ID && contract_id != FIRST_ROW_ID && token_id != contract_id);
 
-        let (origin, server) = start_server(&db, signer, providers).await;
+        let (origin, server) =
+            start_server(&db, signer, providers, worker, test_link_page_lifetime()).await;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -564,10 +633,36 @@ impl TestApi {
         RawRequest { stream }
     }
 
+    /// Sends `head`, which must name `Transfer-Encoding: chunked`, and then `body` as one chunk, so
+    /// the head announces no length, and reads the reply.
+    pub async fn send_chunked(&self, head: &str, body: &[u8]) -> Reply {
+        let mut request = self.send_head(head).await;
+        request
+            .send(format!("{:x}\r\n", body.len()).as_bytes())
+            .await;
+        request.send(body).await;
+        request.send(b"\r\n0\r\n\r\n").await;
+        request.reply().await
+    }
+
+    /// The address the server listens at, as `host:port`.
+    pub fn listen_address(&self) -> &str {
+        self.base.trim_start_matches("http://")
+    }
+
     /// Sends `head` and none of the body it announces. A server that waits for that body never
-    /// replies, and the test fails once `REQUEST_TIMEOUT` passes.
+    /// replies, and the test fails once `REQUEST_TIMEOUT` passes, naming that wait.
     pub async fn send_head_only(&self, head: &str) -> Reply {
-        self.send_head(head).await.reply().await
+        self.send_head(head)
+            .await
+            .try_reply()
+            .await
+            .unwrap_or_else(|| {
+                panic!(
+                    "the engine waited {REQUEST_TIMEOUT:?} for a body its head announced instead \
+                     of replying"
+                )
+            })
     }
 
     /// The head of `POST /v1/orders` with `key`, `request_id`, and a JSON body of `body_len`
@@ -759,11 +854,17 @@ impl RawRequest {
     }
 
     /// The reply, read until the server closes the connection.
-    pub async fn reply(mut self) -> Reply {
+    pub async fn reply(self) -> Reply {
+        self.try_reply().await.expect("no reply")
+    }
+
+    /// The reply, read until the server closes the connection, or `None` when the server keeps
+    /// the connection open for `REQUEST_TIMEOUT`.
+    pub async fn try_reply(mut self) -> Option<Reply> {
         let mut sent_back = Vec::new();
         tokio::time::timeout(REQUEST_TIMEOUT, self.stream.read_to_end(&mut sent_back))
             .await
-            .expect("no reply")
+            .ok()?
             .expect("read the reply");
         let text = String::from_utf8(sent_back).expect("a text reply");
         let (head, body) = text.split_once("\r\n\r\n").expect("a reply head");
@@ -772,10 +873,10 @@ impl RawRequest {
             .nth(1)
             .and_then(|status| status.parse().ok())
             .expect("a status line");
-        Reply {
+        Some(Reply {
             status,
             body: body.as_bytes().to_vec(),
-        }
+        })
     }
 }
 

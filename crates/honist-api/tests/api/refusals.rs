@@ -331,6 +331,47 @@ async fn a_deadline_above_the_uint64_maximum_is_refused() {
     );
 }
 
+/// The body limit counts bytes also when the body comes in chunks, with no length announced: a
+/// purchase padded with spaces to exactly the limit is created, and one byte more gets the JSON
+/// refusal and stores nothing. A head that announces more than the limit is refused before any of
+/// its body is sent.
+#[tokio::test]
+async fn a_chunked_body_over_the_limit_is_refused() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let padded = |len: usize| {
+        let mut body = serde_json::to_vec(&api.purchase(USER, ONE_USDC)).unwrap();
+        body.resize(len, b' ');
+        body
+    };
+    let head = |request_id: &str| {
+        format!(
+            "POST /v1/orders HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+             Authorization: Bearer {}\r\nIdempotency-Key: {request_id}\r\n\
+             Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            app.key
+        )
+    };
+    let over = api
+        .send_chunked(&head("over"), &padded(BODY_LIMIT + 1))
+        .await;
+    assert_eq!(over.code(413), "body_too_large");
+    let announced = format!(
+        "POST /v1/orders HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\
+         Authorization: Bearer {}\r\nIdempotency-Key: announced\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        app.key,
+        BODY_LIMIT + 1
+    );
+    assert_eq!(
+        api.send_head_only(&announced).await.code(413),
+        "body_too_large"
+    );
+    assert_eq!(api.order_count().await, 0);
+    let at_the_limit = api.send_chunked(&head("at"), &padded(BODY_LIMIT)).await;
+    verified_digest(&at_the_limit.order());
+}
+
 /// The body limit counts bytes: a purchase padded with spaces to exactly the limit is created,
 /// and one byte more gets the JSON refusal and stores nothing.
 #[tokio::test]

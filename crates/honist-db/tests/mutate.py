@@ -110,6 +110,8 @@ HAND_SCHEMA_MUTANTS = [
     ("new-order contract read without FOR SHARE", "WHERE id = contract_id FOR SHARE;", "WHERE id = contract_id;"),
     ("new-order contract read FOR KEY SHARE", "WHERE id = contract_id FOR SHARE;",
      "WHERE id = contract_id FOR KEY SHARE;"),
+    ("new-order contract read FOR UPDATE", "WHERE id = contract_id FOR SHARE;",
+     "WHERE id = contract_id FOR UPDATE;"),
     ("new-order contract read as the caller", "RETURNS checkout_contracts\nLANGUAGE sql SECURITY DEFINER",
      "RETURNS checkout_contracts\nLANGUAGE sql SECURITY INVOKER"),
     ("orders.deadline as integer", "    deadline uint64 NOT NULL,\n    checkout_contract_id",
@@ -165,8 +167,11 @@ HAND_SCHEMA_MUTANTS = [
      "user_id = NEW.receiving_user_id"),
     ("send receiver link read FOR KEY SHARE", "user_id = NEW.receiving_user_id\n            FOR SHARE",
      "user_id = NEW.receiving_user_id\n            FOR KEY SHARE"),
+    ("send receiver link read FOR UPDATE", "user_id = NEW.receiving_user_id\n            FOR SHARE",
+     "user_id = NEW.receiving_user_id\n            FOR UPDATE"),
     ("payout wallet read without FOR SHARE", "WHERE id = app FOR SHARE;", "WHERE id = app;"),
     ("payout wallet read FOR KEY SHARE", "WHERE id = app FOR SHARE;", "WHERE id = app FOR KEY SHARE;"),
+    ("payout wallet read FOR UPDATE", "WHERE id = app FOR SHARE;", "WHERE id = app FOR UPDATE;"),
     ("payout wallet read as the caller", "RETURNS nonzero_address\nLANGUAGE sql SECURITY DEFINER",
      "RETURNS nonzero_address\nLANGUAGE sql SECURITY INVOKER"),
     # The chain lock of the fingerprint checks.
@@ -243,8 +248,8 @@ HAND_SCHEMA_MUTANTS = [
      "    app_id uuid NOT NULL,\n    -- The message a wallet signs on the page states both times.",
      "    app_id uuid NOT NULL REFERENCES apps (id),\n    -- The message a wallet signs on the page states both times."),
     ("payout page created_at may be null",
-     "    created_at timestamptz NOT NULL,\n    expires_at timestamptz NOT NULL,\n    -- Set once,",
-     "    created_at timestamptz,\n    expires_at timestamptz NOT NULL,\n    -- Set once,"),
+     "    created_at timestamptz NOT NULL,\n    expires_at timestamptz NOT NULL,\n    -- Set once, when a wallet",
+     "    created_at timestamptz,\n    expires_at timestamptz NOT NULL,\n    -- Set once, when a wallet"),
     ("payout page expires_at may be null",
      "    expires_at timestamptz NOT NULL,\n    -- Set once, when a wallet proves itself on the page, and only before expires_at.",
      "    expires_at timestamptz,\n    -- Set once, when a wallet proves itself on the page, and only before expires_at."),
@@ -270,6 +275,11 @@ HAND_SCHEMA_MUTANTS = [
     ("payout_pages not read by the worker",
      "    order_history, messages, payout_pages\n    TO honist_worker;",
      "    order_history, messages\n    TO honist_worker;"),
+    # A link page is used only before its expiry.
+    ("link_pages_used_before_expiry dropped",
+     ",\n    CONSTRAINT link_pages_used_before_expiry CHECK (expires_at > used_at)\n", "\n"),
+    ("link_pages_used_before_expiry takes a page used at its expiry time",
+     "CHECK (expires_at > used_at)", "CHECK (expires_at >= used_at)"),
 ]
 
 # (name, [(text, replacement), ...]) for a mutant that changes two places of

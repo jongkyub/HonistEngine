@@ -11,7 +11,7 @@ use honist_db::{AppId, Db};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 
-use crate::request::{RequestId, UserId};
+use crate::request::{OrderKind, RequestId, UserId};
 
 /// An order as stored, with its token's and checkout contract's chain and address.
 #[derive(Debug)]
@@ -19,6 +19,8 @@ pub struct StoredOrder {
     pub id: OrderId,
     pub kind: String,
     pub user_id: String,
+    /// A send's receiving user. A purchase has none.
+    pub receiving_user_id: Option<String>,
     pub token_chain_id: ChainId,
     pub token: Address,
     pub amount: Amount,
@@ -39,7 +41,8 @@ pub struct StoredOrder {
 macro_rules! select_orders {
     ($condition:literal) => {
         concat!(
-            "SELECT o.id, o.kind::text AS kind, o.user_id, t.chain_id AS token_chain_id, \
+            "SELECT o.id, o.kind::text AS kind, o.user_id, o.receiving_user_id, \
+                 t.chain_id AS token_chain_id, \
                  t.address AS token, o.amount, o.receiver, o.deadline, o.status::text AS status, \
                  o.request_id, o.request_hash, c.chain_id AS contract_chain_id, \
                  c.address AS contract, o.signature, o.payer, \
@@ -58,6 +61,7 @@ fn stored_order(row: &PgRow) -> Result<StoredOrder, sqlx::Error> {
         id: row.try_get::<Db<OrderId>, _>("id")?.0,
         kind: row.try_get("kind")?,
         user_id: row.try_get("user_id")?,
+        receiving_user_id: row.try_get("receiving_user_id")?,
         token_chain_id: row.try_get::<Db<ChainId>, _>("token_chain_id")?.0,
         token: row.try_get::<Db<Address>, _>("token")?.0,
         amount: row.try_get::<Db<Amount>, _>("amount")?.0,
@@ -199,6 +203,22 @@ pub async fn payout_wallet(
     Ok(payout.0)
 }
 
+/// The wallet `user_id` linked in `app`, read with no lock. The database checks a send's receiver
+/// against the link again when the order is inserted.
+pub async fn wallet_link(
+    conn: &mut PgConnection,
+    app: AppId,
+    user_id: &UserId,
+) -> Result<Option<WalletAddress>, sqlx::Error> {
+    let link: Option<Db<WalletAddress>> =
+        sqlx::query_scalar("SELECT address FROM wallet_links WHERE app_id = $1 AND user_id = $2")
+            .bind(Db(app))
+            .bind(user_id.as_str())
+            .fetch_optional(conn)
+            .await?;
+    Ok(link.map(|address| address.0))
+}
+
 /// The newest stored block of a chain: the engine's reading position.
 pub struct Block {
     pub number: i64,
@@ -223,8 +243,9 @@ pub async fn newest_block(
     }))
 }
 
-pub struct NewPurchase<'a> {
+pub struct NewOrder<'a> {
     pub app: AppId,
+    pub kind: &'a OrderKind,
     pub user_id: &'a UserId,
     pub token_id: i64,
     pub contract_id: i64,
@@ -239,23 +260,25 @@ pub struct NewPurchase<'a> {
 ///
 /// The reply that carries the signature goes out once the commit returns, so the transaction makes
 /// its commit wait for the disk, whatever `synchronous_commit` the server or the role sets.
-pub async fn insert_purchase(
+pub async fn insert_order(
     conn: &mut PgConnection,
-    order: &NewPurchase<'_>,
+    order: &NewOrder<'_>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query("SET LOCAL synchronous_commit = on")
         .execute(&mut *conn)
         .await?;
     let terms = order.signed.terms();
     sqlx::query(
-        "INSERT INTO orders (id, app_id, kind, user_id, receiver, token_id, amount, deadline, \
-             checkout_contract_id, terms_digest, signature, request_id, request_hash, \
-             created_block) \
-         VALUES ($1, $2, 'purchase', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+        "INSERT INTO orders (id, app_id, kind, receiving_user_id, user_id, receiver, token_id, \
+             amount, deadline, checkout_contract_id, terms_digest, signature, request_id, \
+             request_hash, created_block) \
+         VALUES ($1, $2, $3::order_kind, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
          ON CONFLICT (app_id, request_id) DO NOTHING",
     )
     .bind(Db(terms.order_id))
     .bind(Db(order.app))
+    .bind(order.kind.label())
+    .bind(order.kind.receiving_user_id().map(UserId::as_str))
     .bind(order.user_id.as_str())
     .bind(Db(terms.receiver))
     .bind(order.token_id)

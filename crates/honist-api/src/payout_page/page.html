@@ -23,7 +23,10 @@ Signing sends no transaction and costs nothing.</p>
 "use strict";
 (function () {
   // The page token rides in the address's fragment, which the browser never sends to a server.
-  var token = decodeURIComponent(location.hash.slice(1));
+  // The token is letters, digits, and "_", which a fragment holds unescaped, so the script reads
+  // the fragment as it is: a fragment someone changed goes to the engine, which refuses it, and
+  // the page shows that refusal.
+  var token = location.hash.slice(1);
   var button = document.getElementById("sign");
   var shown = document.getElementById("message");
   var status = document.getElementById("status");

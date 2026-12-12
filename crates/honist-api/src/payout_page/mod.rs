@@ -30,8 +30,8 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, Postgres, Transaction};
 
 pub use operator::{
-    DEFAULT_PAGE_LIFETIME, MAX_PAGE_LIFETIME, Registration, StartError, start_payout_change,
-    start_registration,
+    DEFAULT_PAGE_LIFETIME, MAX_PAGE_LIFETIME, MIN_PAGE_LIFETIME, PageLifetime, Registration,
+    StartError, start_payout_change, start_registration,
 };
 
 use crate::Api;
@@ -56,15 +56,15 @@ pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024;
 
 const TOKEN_PREFIX: &str = "hp_";
 /// 256 bits from the operating system's random source.
-const TOKEN_BYTES: usize = 32;
+pub(crate) const TOKEN_BYTES: usize = 32;
 /// What the nonce's hash covers before the token, so the nonce is no part of the token's hash.
 const NONCE_DOMAIN: &[u8] = b"honist payout page nonce\n";
 /// The nonce is this many bytes of its hash, as hex.
-const NONCE_BYTES: usize = 16;
+pub(crate) const NONCE_BYTES: usize = 16;
 
 const PAGE_HTML: &str = include_str!("page.html");
 /// The page runs its own inline script and style, talks to the engine only, and cannot be framed.
-const PAGE_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
+pub(crate) const PAGE_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
                            style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; \
                            form-action 'none'; frame-ancestors 'none'";
 
@@ -84,7 +84,7 @@ impl PageToken {
 }
 
 /// The SHA-256 of a page token, the page's key in `payout_pages`.
-fn sha256(bytes: &[u8]) -> B256 {
+pub(crate) fn sha256(bytes: &[u8]) -> B256 {
     B256::from(<[u8; B256::len_bytes()]>::from(Sha256::digest(bytes)))
 }
 
@@ -251,7 +251,7 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
     }))
 }
 
-fn proof_refusal(error: ProofError) -> Refusal {
+pub(crate) fn proof_refusal(error: ProofError) -> Refusal {
     match error {
         ProofError::NotProven => Refusal::WalletNotProven,
         ProofError::ProvidersDisagree | ProofError::ProviderUnavailable(_) => {
@@ -278,7 +278,7 @@ async fn read_body<T: DeserializeOwned>(
         .map_err(|_| Refusal::InvalidBody(format!("the body must be the JSON object {shape}")))
 }
 
-fn wallet_address(text: &str) -> Result<Address, Refusal> {
+pub(crate) fn wallet_address(text: &str) -> Result<Address, Refusal> {
     parse_address(text).ok_or_else(|| {
         Refusal::InvalidBody("address must be 0x followed by 40 hex digits".to_owned())
     })
@@ -353,7 +353,7 @@ fn sign_in_message(
 
 /// Whether `address` is a checkout contract's or a token's, on any chain: neither can be a
 /// payout wallet.
-async fn contract_address(
+pub(crate) async fn contract_address(
     tx: &mut Transaction<'static, Postgres>,
     address: Address,
 ) -> Result<bool, sqlx::Error> {

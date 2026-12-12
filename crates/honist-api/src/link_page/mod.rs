@@ -1,0 +1,429 @@
+//! Link pages (`docs/requirements.md` items 7 and 8, decision 13): a page the engine hosts, on
+//! which a user's wallet proves itself by signing a message, once, and so becomes the wallet
+//! linked to that user in one app. Every send to that user in that app pays the linked wallet.
+//!
+//! The app server opens a page with its API key. The page's own three routes take no API key: the
+//! app id and the page token in each request's body are the page's key. They run as `honist_http`
+//! in transactions begun for that app id, as an API key request does, so a page token of one app
+//! shows nothing under another app's id.
+//!
+//! The token rides in the page address's fragment, which a browser never sends to a server, so it
+//! reaches no request line, log, or `Referer`; the page's script sends it in the body of its two
+//! requests.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use alloy_primitives::{Address, B256, hex};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, Request, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use honist_db::{AppId, Db};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::Api;
+use crate::key::authenticate;
+use crate::payout_page::{
+    self, NONCE_BYTES, PAGE_POLICY, TOKEN_BYTES, contract_address, proof_refusal, sha256,
+    wallet_address,
+};
+use crate::refusal::{Refusal, internal};
+use crate::request::{UserId, read_body};
+use crate::wallet_proof::{Nonce, SignInMessage, SignInTime, Statement, prove};
+
+/// `POST` with the API key: opens a link page for the user of the path.
+pub const OPEN_PATH: &str = "/v1/users/{user_id}/link-page";
+/// The page. Its address carries `?app_id=` and the app id, then `#` and the page token.
+pub const PAGE_PATH: &str = "/v1/link-page";
+/// `POST {"app_id", "page", "address"}`: the message the wallet at `address` signs on the page.
+pub const MESSAGE_PATH: &str = "/v1/link-page/message";
+/// `POST {"app_id", "page", "address", "signature"}`: the proof.
+pub const PROOF_PATH: &str = "/v1/link-page/proof";
+/// How long a link page waits for its proof unless the deployment sets `LINK_PAGE_TTL`.
+pub const DEFAULT_LINK_PAGE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// The largest body the message route reads. Its three strings, an app id, a page token, and an
+/// address, are under 150 characters, and under 1 KiB of JSON even with every character written
+/// as a `\u` escape.
+pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;
+/// The largest body the proof route reads: the payout pages' bound, for the same signatures.
+pub const MAX_PROOF_BODY_BYTES: usize = payout_page::MAX_PROOF_BODY_BYTES;
+
+const TOKEN_PREFIX: &str = "hl_";
+/// What the nonce's hash covers before the token. It differs from the payout pages' text, so a
+/// link page and a payout page never share a nonce.
+const NONCE_DOMAIN: &[u8] = b"honist link page nonce\n";
+/// RFC 3339 in UTC with microseconds, as `to_char` writes it.
+const RFC3339_MICROS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
+/// The `type` of the message an app gets for every used link page.
+const WALLET_LINKED: &str = "wallet_linked";
+
+const PAGE_HTML: &str = include_str!("page.html");
+
+/// A page's key, shown once in the page address. `Debug` shows none of it.
+struct PageToken(String);
+
+impl PageToken {
+    fn new() -> Result<Self, Refusal> {
+        let mut secret = [0u8; TOKEN_BYTES];
+        crate::key::fill_random(&mut secret)
+            .map_err(|error| internal("the random source gave no page token", &error))?;
+        Ok(Self(format!("{TOKEN_PREFIX}{}", hex::encode(secret))))
+    }
+}
+
+impl fmt::Debug for PageToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PageToken(..)")
+    }
+}
+
+/// The SHA-256 of a page token, the page's key in `link_pages`.
+fn token_hash(token: &str) -> B256 {
+    sha256(token.as_bytes())
+}
+
+/// The message's nonce, made from the page token by a one-way function: it needs no column,
+/// cannot be guessed without the token, and is good only while the page is.
+fn nonce(token: &str) -> Option<Nonce> {
+    let digest = Sha256::new()
+        .chain_update(NONCE_DOMAIN)
+        .chain_update(token.as_bytes())
+        .finalize();
+    Nonce::new(hex::encode(&digest[..NONCE_BYTES]))
+}
+
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    Router::new()
+        .route(OPEN_PATH, post(open))
+        .route(PAGE_PATH, get(page))
+        .route(MESSAGE_PATH, post(message))
+        .route(PROOF_PATH, post(proof))
+}
+
+#[derive(Serialize)]
+struct OpenReply {
+    /// The page's address, for the app to send its user to.
+    url: String,
+    /// Unix seconds.
+    expires_at: i64,
+}
+
+/// `POST /v1/users/{user_id}/link-page`: opens a page on which a wallet links itself to the user
+/// in the calling app. The page lives the deployment's link page lifetime, from the database's
+/// clock, in whole seconds.
+async fn open(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    user_id: Result<Path<String>, PathRejection>,
+) -> Result<(StatusCode, Json<OpenReply>), Refusal> {
+    let (app, mut tx) = authenticate(&api.pool, &headers).await?;
+    let Ok(Path(user_id)) = user_id else {
+        return Err(Refusal::InvalidUserId);
+    };
+    let user_id = UserId::parse(user_id)?;
+    let lifetime = api.link_page_lifetime.seconds();
+    let token = PageToken::new()?;
+    let expires_at: i64 = sqlx::query_scalar(
+        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at) \
+         SELECT $1, $2, $3, created_at, created_at + $4 * interval '1 second' \
+         FROM date_trunc('second', now()) AS created_at \
+         RETURNING extract(epoch FROM expires_at)::bigint",
+    )
+    .bind(Db(token_hash(&token.0)))
+    .bind(Db(app))
+    .bind(user_id.as_str())
+    .bind(lifetime)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(app = %app.as_uuid(), "a link page was opened");
+    Ok((
+        StatusCode::CREATED,
+        Json(OpenReply {
+            url: format!(
+                "{}?app_id={}#{}",
+                api.public_origin.join(PAGE_PATH),
+                app.as_uuid(),
+                token.0
+            ),
+            expires_at,
+        }),
+    ))
+}
+
+/// `GET /v1/link-page`: one HTML file with its script inline. The script reads the app id from the
+/// address's query and the token from its fragment, asks the wallet for an account, fetches the
+/// message for it, asks the wallet to sign that message, and posts the signature.
+async fn page() -> impl IntoResponse {
+    (
+        [
+            (CONTENT_TYPE, "text/html; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+            (REFERRER_POLICY, "no-referrer"),
+            (CONTENT_SECURITY_POLICY, PAGE_POLICY),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (X_FRAME_OPTIONS, "DENY"),
+        ],
+        PAGE_HTML,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageBody {
+    app_id: String,
+    page: String,
+    address: String,
+}
+
+#[derive(Serialize)]
+struct MessageReply {
+    message: String,
+}
+
+/// `POST /v1/link-page/message`: the exact text the wallet at `address` signs on this page.
+async fn message(
+    State(api): State<Arc<Api>>,
+    request: Request,
+) -> Result<Json<MessageReply>, Refusal> {
+    let body: MessageBody = read_json(
+        request.into_body(),
+        MAX_MESSAGE_BODY_BYTES,
+        "{\"app_id\", \"page\", \"address\"}",
+    )
+    .await?;
+    let address = wallet_address(&body.address)?;
+    let app = page_app(&body.app_id)?;
+    let mut tx = api.pool.begin(app).await?;
+    let page = open_page(&mut tx, app, &body.page).await?;
+    tx.rollback().await?;
+    let message = sign_in_message(&api, app, &body.page, &page, address)?;
+    Ok(Json(MessageReply {
+        message: message.text(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProofBody {
+    app_id: String,
+    page: String,
+    address: String,
+    signature: String,
+}
+
+#[derive(Serialize)]
+struct ProofReply {
+    /// The wallet now linked, in EIP-55 mixed case.
+    address: String,
+}
+
+/// The `wallet_linked` message's body, in the envelope every engine message has.
+#[derive(Serialize)]
+struct WalletLinkedBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// When the message was made, by the database's clock: RFC 3339 in UTC.
+    timestamp: &'a str,
+    data: WalletLinked<'a>,
+}
+
+#[derive(Serialize)]
+struct WalletLinked<'a> {
+    user_id: &'a str,
+    /// The wallet linked before, or null on the user's first link.
+    old_address: Option<String>,
+    new_address: String,
+    /// The link row's proven time: RFC 3339 in UTC. Of two messages for one user, the later
+    /// proven time is the later link.
+    proven_at: &'a str,
+}
+
+/// `POST /v1/link-page/proof`: checks that the wallet at `address` signed this page's message,
+/// with no transaction open while the chain is read. Then one transaction marks the page used,
+/// only while it is unused and unexpired by the database's clock, writes the user's wallet link,
+/// and inserts the `wallet_linked` message. A page that was used or expired in between changes
+/// nothing, so of any number of proofs of one page, one changes the rows.
+async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<ProofReply>, Refusal> {
+    let body: ProofBody = read_json(
+        request.into_body(),
+        MAX_PROOF_BODY_BYTES,
+        "{\"app_id\", \"page\", \"address\", \"signature\"}",
+    )
+    .await?;
+    let address = wallet_address(&body.address)?;
+    let signature = body
+        .signature
+        .strip_prefix("0x")
+        .and_then(|digits| hex::decode(digits).ok())
+        .ok_or_else(|| {
+            Refusal::InvalidBody("signature must be 0x followed by pairs of hex digits".to_owned())
+        })?;
+    let app = page_app(&body.app_id)?;
+    let mut tx = api.pool.begin(app).await?;
+    let page = open_page(&mut tx, app, &body.page).await?;
+    tx.rollback().await?;
+    let message = sign_in_message(&api, app, &body.page, &page, address)?;
+    prove(&api.providers, &message, &signature)
+        .await
+        .map_err(proof_refusal)?;
+
+    let mut tx = api.pool.begin(app).await?;
+    // The link commits before the page's reply says so, whatever `synchronous_commit` the server
+    // or the role sets.
+    sqlx::query("SET LOCAL synchronous_commit = on")
+        .execute(&mut *tx)
+        .await?;
+    let user_id: Option<String> = sqlx::query_scalar(
+        "UPDATE link_pages SET used_at = now() \
+         WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \
+         RETURNING user_id",
+    )
+    .bind(Db(token_hash(&body.page)))
+    .bind(Db(app))
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(user_id) = user_id else {
+        return Err(Refusal::LinkPageUnavailable);
+    };
+    if contract_address(&mut tx, address).await? {
+        return Err(Refusal::LinkedWalletRefused);
+    }
+    // The upsert takes the link row's lock, and only then reads the clock for the proven time, so
+    // of two links of one user the one that commits later has the later proven time.
+    let (old_address, proven_at, timestamp): (Option<Db<Address>>, String, String) =
+        sqlx::query_as(
+            "INSERT INTO wallet_links (app_id, user_id, address, proven_at) \
+             VALUES ($1, $2, $3, clock_timestamp()) \
+             ON CONFLICT (app_id, user_id) \
+                 DO UPDATE SET address = EXCLUDED.address, proven_at = clock_timestamp() \
+             RETURNING old.address, to_char(new.proven_at AT TIME ZONE 'UTC', $4), \
+                 to_char(clock_timestamp() AT TIME ZONE 'UTC', $4)",
+        )
+        .bind(Db(app))
+        .bind(&user_id)
+        .bind(Db(address))
+        .bind(RFC3339_MICROS)
+        .fetch_one(&mut *tx)
+        .await?;
+    let message_body = serde_json::to_string(&WalletLinkedBody {
+        kind: WALLET_LINKED,
+        timestamp: &timestamp,
+        data: WalletLinked {
+            user_id: &user_id,
+            old_address: old_address.map(|old| old.0.to_checksum(None)),
+            new_address: address.to_checksum(None),
+            proven_at: &proven_at,
+        },
+    })
+    .map_err(|error| internal("the wallet_linked body was not written", &error))?;
+    sqlx::query(
+        "INSERT INTO messages (event_id, app_id, kind, body) \
+         VALUES ($1, $2, 'wallet_linked', $3)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Db(app))
+    .bind(&message_body)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    tracing::info!(
+        app = %app.as_uuid(),
+        wallet = %address,
+        "a wallet was linked on a link page"
+    );
+    Ok(Json(ProofReply {
+        address: address.to_checksum(None),
+    }))
+}
+
+/// Reads at most `limit` bytes of `body` and parses the JSON of `shape`. A refusal never quotes
+/// the body, which holds the page token.
+async fn read_json<T: DeserializeOwned>(
+    body: axum::body::Body,
+    limit: usize,
+    shape: &str,
+) -> Result<T, Refusal> {
+    let bytes = read_body(body, limit).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Refusal::InvalidBody(format!("the body must be the JSON object {shape}")))
+}
+
+/// The app a request names. An app id that is not a UUID names no page, and gets the reply a page
+/// that does not exist gets.
+fn page_app(text: &str) -> Result<AppId, Refusal> {
+    Uuid::try_parse(text)
+        .map(AppId::from_uuid)
+        .map_err(|_| Refusal::LinkPageUnavailable)
+}
+
+/// An unused, unexpired page, as the database's clock tells.
+struct OpenPage {
+    /// Unix seconds.
+    created_at: i64,
+    /// Unix seconds.
+    expires_at: i64,
+}
+
+/// The page of `app` that `token` names, while it is unused and unexpired. A page that does not
+/// exist, is another app's, was used, or expired gets one refusal.
+async fn open_page(tx: &mut PgConnection, app: AppId, token: &str) -> Result<OpenPage, Refusal> {
+    let page: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT extract(epoch FROM created_at)::bigint, extract(epoch FROM expires_at)::bigint \
+         FROM link_pages \
+         WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now()",
+    )
+    .bind(Db(token_hash(token)))
+    .bind(Db(app))
+    .fetch_optional(tx)
+    .await?;
+    let (created_at, expires_at) = page.ok_or(Refusal::LinkPageUnavailable)?;
+    Ok(OpenPage {
+        created_at,
+        expires_at,
+    })
+}
+
+/// The message the wallet at `address` signs on `app`'s page of `token`. It names the app but not
+/// the user: an app's user id may hold characters EIP-4361 does not allow in a statement, and the
+/// nonce ties the signature to the one page, which is the one user's.
+fn sign_in_message(
+    api: &Api,
+    app: AppId,
+    token: &str,
+    page: &OpenPage,
+    address: Address,
+) -> Result<SignInMessage, Refusal> {
+    let app = app.as_uuid();
+    let statement = format!(
+        "Link this wallet to your user account in the app {app}. Every send to that account in \
+         that app pays this wallet."
+    );
+    let time = |seconds: i64| {
+        SignInTime::from_unix_seconds(seconds)
+            .ok_or_else(|| internal("a page time RFC 3339 cannot write", &seconds))
+    };
+    Ok(SignInMessage {
+        origin: api.public_origin.clone(),
+        address,
+        statement: Statement::new(statement)
+            .ok_or_else(|| internal("a statement EIP-4361 does not allow", &app))?,
+        uri: format!("{}?app_id={app}", api.public_origin.join(PAGE_PATH)),
+        chain_id: api.signer.deployment().chain_id.get(),
+        nonce: nonce(token).ok_or_else(|| internal("a nonce EIP-4361 does not allow", &app))?,
+        issued_at: time(page.created_at)?,
+        expires_at: time(page.expires_at)?,
+    })
+}
