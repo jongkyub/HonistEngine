@@ -100,6 +100,22 @@ CREATE TRIGGER test_crash_on_message BEFORE INSERT ON messages
 const NO_CRASH_ON_MESSAGE_SQL: &str =
     "DROP TRIGGER test_crash_on_message ON messages; DROP FUNCTION test_crash_on_message();";
 
+/// Ends the session that marks a checkout contract row retired, as a crash of the reader right
+/// after that update, before the commit, would.
+const CRASH_ON_RETIRE_SQL: &str = "
+CREATE FUNCTION test_crash_on_retire() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_terminate_backend(pg_backend_pid());
+    RAISE EXCEPTION 'the reader crashed';
+END
+$$;
+CREATE TRIGGER test_crash_on_retire AFTER UPDATE OF retired_at ON checkout_contracts
+    FOR EACH ROW WHEN (OLD.retired_at IS NULL AND NEW.retired_at IS NOT NULL)
+    EXECUTE FUNCTION test_crash_on_retire();
+";
+const NO_CRASH_ON_RETIRE_SQL: &str = "DROP TRIGGER test_crash_on_retire ON checkout_contracts; \
+     DROP FUNCTION test_crash_on_retire();";
+
 /// Makes the insert of the fingerprint of block `{number}` sleep `{seconds}` seconds before it
 /// goes on, as a statement that is slow for a reason other than a lock.
 const SLOW_SQL: &str = "
@@ -295,6 +311,21 @@ impl TestDb {
 
     pub async fn stop_crashing_on_message(&self) {
         sqlx::raw_sql(NO_CRASH_ON_MESSAGE_SQL)
+            .execute(&self.superuser)
+            .await
+            .expect("drop the crash trigger");
+    }
+
+    /// Makes the reader's session end when it marks a checkout contract row retired.
+    pub async fn crash_on_retire(&self) {
+        sqlx::raw_sql(CRASH_ON_RETIRE_SQL)
+            .execute(&self.superuser)
+            .await
+            .expect("crash trigger");
+    }
+
+    pub async fn stop_crashing_on_retire(&self) {
+        sqlx::raw_sql(NO_CRASH_ON_RETIRE_SQL)
             .execute(&self.superuser)
             .await
             .expect("drop the crash trigger");

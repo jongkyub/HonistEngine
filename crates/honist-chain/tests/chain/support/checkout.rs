@@ -38,7 +38,8 @@ pub mod abi {
             enum Kind {
                 OrderPaid,
                 Transfer,
-                RawLog
+                RawLog,
+                SetPayer
             }
 
             struct Step {
@@ -247,6 +248,24 @@ impl Checkout {
         }
     }
 
+    /// Retires the checkout contract through `retire` with the signer's signature, sent from the
+    /// deployer, which mines one block. Returns that block.
+    pub async fn retire(&self, anvil: &Anvil) -> u64 {
+        let signature = self.signer.sign_retire().await.expect("sign the retire");
+        let retire = abi::ICheckout::retireCall {
+            signature: signature.to_vec().into(),
+        };
+        let accounts = anvil.accounts().await;
+        let receipt = call(
+            anvil,
+            accounts[DEPLOYER],
+            self.address,
+            &retire.abi_encode(),
+        )
+        .await;
+        quantity(&receipt["blockNumber"])
+    }
+
     /// Deploys another token and mints both payers a balance of it.
     pub async fn other_token(&self, anvil: &Anvil) -> Address {
         let token = deploy_token(anvil).await;
@@ -384,6 +403,21 @@ pub fn paying_transfer(terms: &OrderTerms, payer: Address) -> abi::FakeCheckout:
     )
 }
 
+/// Sets the fake's `paidBy` of `order` to `payer` with no log: a payer without a payment event.
+pub fn set_payer(order: OrderId, payer: Address) -> abi::FakeCheckout::Step {
+    abi::FakeCheckout::Step {
+        kind: abi::FakeCheckout::Kind::SetPayer,
+        orderId: order.to_bytes16(),
+        payer,
+        receiver: Address::ZERO,
+        token: Address::ZERO,
+        amount: U256::ZERO,
+        deadline: 0,
+        topic: B256::ZERO,
+        data: Default::default(),
+    }
+}
+
 /// A log of the fake with the one topic `topic` and the data `data`.
 pub fn raw_log(topic: B256, data: Vec<u8>) -> abi::FakeCheckout::Step {
     abi::FakeCheckout::Step {
@@ -397,6 +431,42 @@ pub fn raw_log(topic: B256, data: Vec<u8>) -> abi::FakeCheckout::Step {
         topic,
         data: data.into(),
     }
+}
+
+/// Whether a call is an `eth_call` of `paidBy`.
+pub fn is_paid_by(method: &str, params: &Value) -> bool {
+    calls_function(method, params, abi::ICheckout::paidByCall::SELECTOR)
+}
+
+/// Whether a call is an `eth_call` of `retired()`.
+pub fn is_retired_read(method: &str, params: &Value) -> bool {
+    calls_function(method, params, abi::ICheckout::retiredCall::SELECTOR)
+}
+
+/// The params of each `eth_call` of `retired()` of `contract` in `calls`, the params of every
+/// `eth_call` a proxy received.
+pub fn retired_reads(calls: Vec<Value>, contract: Address) -> Vec<Value> {
+    calls
+        .into_iter()
+        .filter(|params| is_retired_read("eth_call", params) && params[0]["to"] == json!(contract))
+        .collect()
+}
+
+/// The params of each `eth_call` of `paidBy` in `calls`, the params of every `eth_call` a proxy
+/// received.
+pub fn paid_by_reads(calls: Vec<Value>) -> Vec<Value> {
+    calls
+        .into_iter()
+        .filter(|params| is_paid_by("eth_call", params))
+        .collect()
+}
+
+fn calls_function(method: &str, params: &Value, selector: [u8; 4]) -> bool {
+    let prefix = format!("0x{}", alloy_primitives::hex::encode(selector));
+    method == "eth_call"
+        && params[0]["data"]
+            .as_str()
+            .is_some_and(|data| data.starts_with(&prefix))
 }
 
 async fn deploy_token(anvil: &Anvil) -> Address {

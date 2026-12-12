@@ -8,10 +8,10 @@ use sqlx::{Postgres, Transaction};
 use crate::alert::{Alert, PaymentAlert};
 use crate::facts::BlockFacts;
 use crate::payments::{
-    Decision, Meaning, PaymentFact, block_records, carries_terms, decide, is_late, meaning,
+    BlockLogs, Decision, Meaning, PaymentFact, block_logs, carries_terms, decide, is_late, meaning,
 };
-use crate::store::{self, CheckoutRow, RecordRow, Stored};
-use crate::write::{Change, FactAlert, HistoryEvent, Pointer, event_of, plan, write};
+use crate::store::{self, CheckoutRow, OrderRow, RecordRow, Stored};
+use crate::write::{Cause, Change, Fact, FactAlert, HistoryEvent, Pointer, plan, write};
 
 /// A live payment record that is not applied, whether it was stored for the first time in this
 /// transaction, and the time of its block: from the block in hand when the record is stored, and
@@ -33,11 +33,12 @@ pub(crate) struct FinalizedDrop {
 
 /// What one fact did through the one write path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Applied {
+pub(crate) enum Applied {
     /// The change is written, or the grid says no change.
     Done,
-    /// The order's history already holds the fact's event for the record, written with its alerts
-    /// when the record was first applied, so nothing is written and nothing is raised.
+    /// The order's history already holds the fact's event for the record and the order's status,
+    /// written with its alerts when the record was first applied in that status, so nothing is
+    /// written and nothing is raised.
     Recorded,
     /// The order no longer has the status and sequence it was read with, so nothing is written.
     NotWritten,
@@ -48,7 +49,7 @@ enum Applied {
 /// Stores the payment records of `block` and returns the ones to apply, in log order: each new
 /// record, and each dropped record that is live again. A record that is live again counts as not
 /// applied, and the order whose terms it carries gets a history row for the restore. A checkout
-/// contract log that gives no record adds its alert to `alerts`.
+/// contract log that gives no record and is no `Retired` log adds its alert to `alerts`.
 pub(crate) async fn store_records(
     tx: &mut Transaction<'_, Postgres>,
     chain: ChainId,
@@ -56,7 +57,10 @@ pub(crate) async fn store_records(
     checkouts: &[CheckoutRow],
     alerts: &mut Vec<Alert>,
 ) -> Result<Vec<Pending>, sqlx::Error> {
-    let (records, unreadable) = block_records(chain, block, checkouts);
+    let BlockLogs {
+        records,
+        unreadable,
+    } = block_logs(chain, block, checkouts);
     alerts.extend(unreadable);
     let mut pending = Vec::with_capacity(records.len());
     for record in &records {
@@ -90,7 +94,8 @@ pub(crate) async fn store_records(
 
 /// Applies each record of `pending`, in order, by what it means for its order, and marks it
 /// applied, except a record whose order id no order holds, which raises its alert when it is new,
-/// and a record with the order id used with other terms, which unit U8 applies. A paying record
+/// and a record with the order id used with other terms, which the step of fact d applies once its
+/// block is at or below the usable safe block. A paying record
 /// past the order's deadline raises its late alert with the event it writes, so a record whose
 /// event the order's history already holds raises it no more. A record without its block time
 /// gets no late test.
@@ -128,7 +133,7 @@ pub(crate) async fn apply_records(
             }
             Meaning::Fact(order, fact) => {
                 let matching = matches!(fact, PaymentFact::Matching | PaymentFact::Second { .. });
-                let applied = apply_fact(tx, chain, order, &fact, record, alerts).await?;
+                let applied = apply(tx, chain, order, Fact::Payment(&fact, record), alerts).await?;
                 match applied {
                     Applied::NotWritten => continue,
                     Applied::Done | Applied::Recorded | Applied::Stops => {}
@@ -194,11 +199,11 @@ pub(crate) async fn settle_drops(
                         },
                         message: None,
                     };
-                    write(tx, &order, &change, own.id).await?;
+                    write(tx, &order, &change, Cause::Record(own.id)).await?;
                 }
                 Decision::Dropped => {
-                    let fact = PaymentFact::Dropped;
-                    if apply_fact(tx, chain, &order, &fact, own, alerts).await? == Applied::Stops {
+                    let fact = Fact::Payment(&PaymentFact::Dropped, own);
+                    if apply(tx, chain, &order, fact, alerts).await? == Applied::Stops {
                         stops.push(FinalizedDrop {
                             order: order.id,
                             record: own.id,
@@ -218,7 +223,7 @@ pub(crate) async fn settle_drops(
 }
 
 /// Records the grid's finalized/b cell for `drop` in `tx`, a transaction of its own: the illegal
-/// event in the order history, and its alert.
+/// event in the order history and its alert, once per dropped record.
 pub(crate) async fn record_finalized_drop(
     tx: &mut Transaction<'_, Postgres>,
     chain: ChainId,
@@ -227,48 +232,81 @@ pub(crate) async fn record_finalized_drop(
 ) -> Result<(), sqlx::Error> {
     let record = store::record(tx, drop.record).await?;
     if let Some(order) = store::order(tx, drop.order).await? {
-        apply_fact(tx, chain, &order, &PaymentFact::Dropped, &record, alerts).await?;
+        let fact = Fact::Payment(&PaymentFact::Dropped, &record);
+        apply(tx, chain, &order, fact, alerts).await?;
     }
     Ok(())
 }
 
-/// Applies `fact` of `record` to `order` through the one write path, and adds the alert the
-/// grid names to `alerts` once the change is written. A held payment or a second payment whose
-/// event the order's history already holds for `record` writes nothing and raises nothing.
-async fn apply_fact(
+/// Applies `fact` to `order` through the one write path, and adds the alert the grid names to
+/// `alerts` once the change is written. An event that changes no status, a held payment, a second
+/// payment, the order id used with other terms, or an illegal event, is written once per payment
+/// record and cell: when the order's history already holds it for the fact's record in the
+/// order's status, nothing is written and nothing is raised, and the grid's finalized/b cell
+/// still stops the reader.
+pub(crate) async fn apply(
     tx: &mut Transaction<'_, Postgres>,
     chain: ChainId,
-    order: &store::OrderRow,
-    fact: &PaymentFact,
-    record: &RecordRow,
+    order: &OrderRow,
+    fact: Fact<'_>,
     alerts: &mut Vec<Alert>,
 ) -> Result<Applied, sqlx::Error> {
-    let recorded = store::recorded(tx, order, record.id, event_of(fact)).await?;
-    let Some(plan) = plan(order.status, fact, record, recorded) else {
-        return Ok(if recorded {
-            Applied::Recorded
-        } else {
-            Applied::Done
-        });
+    let Some(plan) = plan(order.status, fact) else {
+        return Ok(Applied::Done);
     };
-    if !write(tx, order, &plan.change, record.id).await? {
+    if let Cause::Record(record) = fact.cause()
+        && plan.change.event != HistoryEvent::StatusChange
+        && store::recorded(tx, order, record, plan.change.event).await?
+    {
+        return Ok(if plan.stops {
+            Applied::Stops
+        } else {
+            Applied::Recorded
+        });
+    }
+    if !write(tx, order, &plan.change, fact.cause()).await? {
         return Ok(Applied::NotWritten);
     }
-    let payment = PaymentAlert::of(chain, record);
-    alerts.extend(plan.alert.map(|alert| match alert {
-        FactAlert::DuplicatePayment => Alert::DuplicatePayment(payment),
-        FactAlert::TokenTransferMissing => Alert::TokenTransferMissing(payment),
-        FactAlert::IllegalStatusEvent => Alert::IllegalStatusEvent {
-            payment,
-            status: order.status,
-            fact: fact.chain_fact(),
-        },
-    }));
+    alerts.extend(
+        plan.alert
+            .map(|alert| fact_alert(chain, order, fact, alert)),
+    );
     Ok(if plan.stops {
         Applied::Stops
     } else {
         Applied::Done
     })
+}
+
+/// The operator alert `alert` of `fact` on `order`. The deadline fact names no alert of its own,
+/// so an alert of it is an illegal event.
+fn fact_alert(chain: ChainId, order: &OrderRow, fact: Fact<'_>, alert: FactAlert) -> Alert {
+    let record = match fact {
+        Fact::Payment(_, record) => record,
+        Fact::DeadlinePassed { block } => {
+            return Alert::IllegalStatusEventAtBlock {
+                chain,
+                order: order.id,
+                block,
+                status: order.status,
+                fact: fact.chain_fact(),
+            };
+        }
+    };
+    let payment = PaymentAlert::of(chain, record);
+    match alert {
+        FactAlert::DuplicatePayment => Alert::DuplicatePayment(payment),
+        FactAlert::TokenTransferMissing => Alert::TokenTransferMissing(payment),
+        FactAlert::OrderIdUsed => Alert::OrderIdUsedWithOtherTerms {
+            payment,
+            status: order.status,
+        },
+        FactAlert::IllegalStatusEvent => Alert::IllegalStatusEvent {
+            payment,
+            status: order.status,
+            fact: fact.chain_fact(),
+        },
+    }
 }
 
 /// Adds a history row with `event` and no message to the order whose terms `record` carries, when
@@ -286,7 +324,7 @@ async fn record_event(
             tx,
             &order,
             &Change::record_only(event, order.status),
-            record.id,
+            Cause::Record(record.id),
         )
         .await?;
     }

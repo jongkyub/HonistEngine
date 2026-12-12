@@ -16,8 +16,21 @@ change that commits apart from its block, a message without its status change, a
 without an alert, a database step without its time bound, a block stored after a contract or
 token row was added during its poll, a held or second payment sent again when its block comes
 back, a check of every poll that never reaches a record, a payment record that cannot be read once
-its block's fingerprint is pruned, a start that waits on a stalled connection, and more.
-WRONG_VERSIONS below lists them. `just check-chain-mutants` runs this script.
+its block's fingerprint is pruned, a start that waits on a stalled connection, an expiry by another
+time than the usable safe block's or past a payer no record explains, a payer or a second fetch
+taken from one provider, the order id used with other terms applied above the safe block, a
+finality by block number or at the safe level, a prune at or above the finalized block or past a
+block a record needs, a block whose log answer may lack a payment held back, asked again without
+end, or paid from one provider's answer or a replaced hash, a retired state taken from one
+provider or the newest block, a retired state asked of a row below its deployed block, one row's
+retired answer that stops the other rows or steps or raises the wrong alert, a paidBy or
+retired() answer read with bytes after its value, a failed or
+unreadable paidBy, header, search, or log answer of one order or block read as no payer, taken
+from the other provider, or stopping the others, a level that stands still without its alert,
+and more.
+WRONG_VERSIONS below lists them. EQUIVALENT_VERSIONS lists wrong versions that no test can tell
+from the reader, each with the reason; the script checks that their edits still apply and does
+not run them. `just check-chain-mutants` runs this script.
 
 Work folder. The script copies the workspace's Cargo files, crates/, test-vectors/, contracts/src,
 contracts/test/utils, and contracts/foundry.toml into target/chain-mutants/workspace, with fresh
@@ -28,8 +41,10 @@ One wrong version. The script checks that every file the wrong version edits has
 the repository's file, applies the wrong version's text edits (each old text must occur exactly
 once), builds the crate's unit test binary and the chain test binary, writes the original bytes
 back, and checks the sha256 again. A wrong version that does not build stops the script: it must
-be a reader that runs. Then both test binaries run, and the wrong version is caught when at least
-one named test fails.
+be a reader that runs. Then both test binaries run. A test binary stops at its first failed test,
+so its log names that test and the tests that ended before it. That test then runs again alone,
+and the wrong version is caught only when it fails again: a test that failed once because the
+machine was busy catches nothing.
 
 Before the first wrong version, the unchanged copy must build and pass every test.
 
@@ -76,8 +91,11 @@ DATABASE_URL_VAR = "HONIST_TEST_DATABASE_URL"
 # Test runs that overlap. Each run makes about two dozen databases of a few connections each, and
 # the throwaway Postgres takes 400 connections.
 RUNNERS = 2
-# The slowest test waits for DATABASE_STEP_TIMEOUT, and a whole run takes about 30 seconds.
-RUN_TIMEOUT_SECONDS = 300
+# The slowest test waits for DATABASE_STEP_TIMEOUT, and a whole run takes about 70 seconds. A wrong
+# version that holds a block back for ever makes each test that waits for the block give up after a
+# minute, and a run that catches a wrong version often takes four minutes. The bound lets every one
+# of the about 150 chain tests give up after its minute on 10 test threads: 150 / 10 * 60 s = 900 s.
+RUN_TIMEOUT_SECONDS = 900
 # The test binaries: the crate's unit tests and the chain tests, as cargo names their targets.
 TEST_TARGETS = ("honist_chain", "chain")
 INFRA_RETRIES = 2
@@ -102,6 +120,20 @@ def wrong(name: str, file: str, *edits: tuple[str, str]) -> Wrong:
     return Wrong(name, f"{CRATE}/src/{file}", list(edits))
 
 
+@dataclass
+class Equivalent:
+    """A wrong version no test can tell from the reader, with the reason. The script checks that
+    its edits still apply to the source, and does not build or run it."""
+    name: str
+    file: str
+    edits: list[tuple[str, str]]
+    reason: str
+
+
+def equivalent(name: str, file: str, reason: str, *edits: tuple[str, str]) -> Equivalent:
+    return Equivalent(name, f"{CRATE}/src/{file}", list(edits), reason)
+
+
 TO_LINE = ("        let to = head.min(from.saturating_add(MAX_BLOCKS_PER_POLL - 1));\n"
            "        let Some(views) = self.both(|p| p.blocks(from, to, contracts)).await else {\n")
 CHAIN_LOG_TAIL = "        transaction_hash,\n        log_index,\n    })"
@@ -111,7 +143,7 @@ LOG_ERROR = "                    blocks.truncate(position);\n                   
 STALL_CHECK = "        if progress.stored == 0 && (far_behind || below_tip) {"
 BELOW_TIP = "        let below_tip = tip.is_some_and(|tip| ahead < tip.number);"
 BLOOM_READS = ".filter(|&position| contracts.may_hold_checkout_log(&blocks[position].logs_bloom))"
-FINALIZED_READ = ("        let Some(finalized) = self.both(Provider::finalized).await else {\n"
+FINALIZED_READ = ("        let Some(Levels { finalized, .. }) = self.levels().await else {\n"
                   "            return Ok(Progress::NONE);\n        };")
 TIP_CONFLICT = ("        let Some(first_hash) = agreed.first().map(|block| block.hash) else {\n"
                 "            return Ok(Progress::NONE);\n        };")
@@ -122,8 +154,9 @@ CONTRACT_STEP = ("        let Some(contracts) = self\n            .step(Waited::
 POLL_CONTRACTS = (f"{CONTRACT_STEP}            .await?\n        else {{\n            return Ok(Polled::Idle);\n"
                   "        };")
 STORE_EACH = ("        for block in &blocks {\n"
-              "            self.write(None, std::slice::from_ref(block), contracts, block.number)\n"
-              "                .await?;\n        }")
+              "            let stored = std::slice::from_ref(block);\n"
+              "            self.write(None, stored, contracts, block.number).await?;\n"
+              "            self.remember(stored, contracts);\n        }")
 SPLIT_HASHES = ("            let stored = self\n                .step(Waited::StoredBlocks, async |conn| {\n"
                 "                    store::hashes(conn, chain, low, high).await\n                })\n"
                 "                .await?;")
@@ -140,7 +173,7 @@ TRANSFER_MATCH = ("                    moved.from == payment.payer\n            
 WRITE_UPDATE = ("    let Some(sequence) = store::update_order(tx, order, change).await? else {\n"
                 "        return Ok(false);\n    };\n")
 WRITE_HISTORY = "    store::insert_history(tx, order, sequence, change, cause).await?;\n"
-UNAPPLIED = "r.dropped_at IS NULL AND r.applied_at IS NULL"
+UNAPPLIED = "r.dropped_at IS NULL AND r.applied_at IS NULL \\\n             AND (r.block_number, r.log_index)"
 EARLIEST = ("WHERE r.checkout_contract_id = $1 AND r.terms_digest = $2 AND r.dropped_at IS NULL \\\n"
             "             AND r.transfer_log_index IS NOT NULL")
 MOVE_CHANGE = ("                        pointer: Pointer::Set {\n                            record: other.id,\n"
@@ -156,7 +189,65 @@ ROW_CHECK = ("                let rows = store::contracts(&mut tx, chain).await?
              "                }\n")
 BLOCKS_READ = "        let Some(views) = self.both(|p| p.blocks(from, to, contracts)).await else {\n"
 SAME_ROWS = "        self.checkouts == other.checkouts && self.tokens == other.tokens\n"
-RECORDED_EVENT = "AND event = $3::order_history_event)"
+RECORDED_EVENT = "AND event = $3::order_history_event \\\n"
+SAFE_LEVEL = "        safe: read.primary.safe.min(read.secondary.safe),\n"
+FINALIZED_LEVEL = "        finalized: read.primary.finalized.min(read.secondary.finalized),\n"
+DUE = "                store::waiting_orders(conn, chain, safe.time, after, limit).await\n"
+D_STEP = ("        let used = self\n            .step(Waited::Step(Step::OrderIdUsed), async |conn| {\n"
+          "                store::other_terms_records(conn, chain, safe.number, limit).await\n"
+          "            })\n            .await?;\n"
+          "        if !used.is_empty() && matches!(held, Held::Both(_)) {\n"
+          "            let alerts = self\n                .step(Waited::Step(Step::OrderIdUsed), async |conn| {\n"
+          "                    let mut tx = store::begin_write(conn).await?;\n"
+          "                    let mut alerts = Vec::new();\n"
+          "                    settle::order_id_used(&mut tx, chain, &used, &mut alerts).await?;\n"
+          "                    tx.commit().await?;\n                    Ok(alerts)\n                })\n"
+          "                .await?;\n            alerts.iter().for_each(raise);\n        }\n")
+C_STEP = ("        let after = self.expiry_from;\n        let due = self\n"
+          "            .step(Waited::Step(Step::Expiry), async |conn| {\n" + DUE + "            })\n"
+          "            .await?;\n        if due.is_empty() {\n            self.expiry_from = EXPIRY_START;\n"
+          "        } else if matches!(held, Held::Both(_)) {\n"
+          "            self.expire(safe, &due, contracts).await?;\n        }\n")
+PAYER_TEST = "            let recorded = primary == Address::ZERO\n"
+SECOND_FETCH = "        let fetched = self.second_fetch(&turn, contracts).await?;\n"
+CUT_POSITION = ("            Some(left_out) => left_out\n                .checked_sub(1)\n"
+                "                .map_or(self.expiry_from, |handled| due[handled].position()),\n")
+REFETCH_TO = "            let to = past.map_or(safe.number, |past| past.saturating_sub(1).min(safe.number));\n"
+WAITING_BOUND = "                 WHERE o.status = 'waiting' AND c.chain_id = $1))\",\n"
+UNKNOWN_KEPT = "                     AND EXISTS (SELECT FROM orders o WHERE o.id = r.order_id)), \\\n"
+SAFE_BELOW = "        if levels.safe < levels.finalized {\n"
+REPLACED_STOP = "        if let Some(replaced) = paid.iter().find(|paid| {\n"
+FINAL_FILTER = "            .filter(|paid| returned.get(&paid.number) == Some(&paid.hash))\n"
+PRUNE_BELOW = ("    let below = store::prune_bound(tx, chain)\n        .await?\n"
+               "        .map_or(finalized, |bound| bound.min(finalized));\n")
+SETTLE_CALL = ("        let highest = progress.last.or(tip.map(|tip| tip.number));\n"
+               "        self.settle(&contracts, highest).await?;\n        Ok(progress.polled)")
+ADVANCE_CALL = "        let progress = self.advance(&contracts, tip, heads).await?;\n"
+RECHECK_DUE = "                .is_some_and(|delay| elapsed >= *delay)\n"
+RECHECK_FORGET = "        self.0\n            .retain(|block| block.asked < LOG_RECHECK_DELAYS.len());\n"
+RECHECK_ASKED = "            .filter(|block| due.contains(&(block.number, block.hash)))\n"
+RETIRED_ROWS = "        let rows = contracts.rows_asked_at(safe.number);\n"
+ASKED_ROWS = ".filter(|row| self.unretired.contains(&row.id) && row.deployed_block <= safe)"
+RETIRED_PAIR = ("            let secondary = self.read_retired(safe, row, ProviderName::Secondary, secondary);\n"
+                "            let (Some(primary), Some(secondary)) = (primary, secondary) else {\n"
+                "                continue;\n            };\n")
+HELD_AT_SAFE = "            (Some(primary), Some(_)) if primary == safe.hash => Held::Both(Pair {"
+UNREADABLE_ARM = ("            CallAnswer::Unreadable(answer) => {\n"
+                  "                raise(&Alert::CheckoutContractUnreadable {\n"
+                  "                    chain: self.chain,\n                    contract_id: row.id,\n"
+                  "                    contract: row.deployment.contract,\n                    number: safe.number,\n"
+                  "                    provider,\n                    answer,\n                });\n"
+                  "                None\n            }\n")
+RETIRE_MARK = "                    if store::retire(&mut tx, row.id).await? {\n"
+CALL_DECODE = "AbiDecoderConfig::new().strict(true)"
+SAFE_BOUND = "                Level::Safe,\n                MAX_SAFE_LAG_BLOCKS,\n"
+FINALIZED_BOUND = "                Level::Finalized,\n                MAX_FINALIZED_LAG_BLOCKS,\n"
+BEHIND_TEST = "            if tip.saturating_sub(primary.min(secondary)) > bound {\n"
+WAITING_LIVE = "             WHERE r.terms_digest = o.terms_digest AND r.dropped_at IS NULL) \\\n"
+TERMS_LIVE = "             WHERE terms_digest = $1 AND dropped_at IS NULL)\",\n"
+OTHER_TERMS_READ = ("         WHERE r.chain_id = $1 AND r.dropped_at IS NULL AND r.applied_at IS NULL \\\n"
+                    "             AND r.block_number <= $2 AND o.checkout_contract_id = r.checkout_contract_id \\\n")
+PENDING_READ = '"SELECT dropped_at IS NULL AND applied_at IS NULL FROM payment_records WHERE id = $1",'
 
 
 def unbounded(signature: str) -> tuple[str, str]:
@@ -172,6 +263,35 @@ def lock_wait_stops(indent: str) -> str:
             f"{indent}    Stop::Waited(_) => Stop::Error(ReaderError::Closed {{ chain: chain.get() }}),\n"
             f"{indent}    Stop::RowsChanged => Stop::RowsChanged,\n"
             f"{indent}    Stop::Error(error) => Stop::Error(error),\n{indent}}})?")
+
+# The read_payer arm that raises stored_payer_unreadable, and the expiry step's pair of payers.
+PAYER_UNREADABLE = ("                    contract: waiting.contract,\n                    number: safe.number,\n"
+                    "                    provider,\n                    answer,\n                });\n"
+                    "                None\n            }\n")
+PAYER_FAILED = (PAYER_UNREADABLE + "            CallAnswer::Failed(error) => {\n"
+                "                self.unreachable(provider, &error);\n                None\n            }\n")
+PAYER_PAIR = ("            let (Some(primary), Some(secondary)) = (primary, secondary) else {\n"
+              "                continue;\n            };\n            if primary != secondary {\n"
+              "                raise(&Alert::ProvidersDisagreeOnPayer {\n")
+SEARCH_PAIR = ("            let secondary = self.answered(ProviderName::Secondary, secondary);\n"
+               "            if let (Some(primary), Some(secondary)) = (primary, secondary)\n"
+               "                && !primary.is_empty()\n")
+FETCHED_LOGS_PAIR = ("            let (Some(primary), Some(secondary)) = (primary, secondary) else {\n"
+                     "                continue;\n            };\n            if primary == secondary {\n"
+                     "                blocks.push(primary);\n")
+FINALITY_PAIR = ("            let secondary = self.answered(ProviderName::Secondary, secondary);\n"
+                 "            match (primary, secondary) {\n")
+RECHECK_PAIR = ("            let secondary = self.answered(ProviderName::Secondary, secondary);\n"
+                "            if let (Some(primary), Some(secondary)) = (primary, secondary)\n")
+EITHER = "(primary.clone().or(secondary.clone()), secondary.or(primary))"
+
+
+def payer_unreadable_arm():
+    """The read_payer arm that raises stored_payer_unreadable, whole."""
+    return ("            CallAnswer::Unreadable(answer) => {\n                raise(&Alert::StoredPayerUnreadable {\n"
+            "                    chain: self.chain,\n                    order: waiting.order,\n"
+            "                    contract_id: waiting.contract_id,\n" + PAYER_UNREADABLE)
+
 
 WRONG_VERSIONS = [
     # Two providers agree on a block exactly when their block facts are equal.
@@ -227,14 +347,14 @@ WRONG_VERSIONS = [
           ("        self.checkout_addresses()\n            .any(",
            "        self.checkout_addresses()\n            .chain(self.tokens.iter().copied())\n            .any(")),
     wrong("a log request by number in place of the hash", "provider.rs",
-          (".at_block_hash(blocks[position].hash)",
-           ".from_block(blocks[position].number)\n                    .to_block(blocks[position].number)")),
+          (".at_block_hash(block.hash)",
+           ".from_block(block.number)\n                    .to_block(block.number)")),
     wrong("an error on the log request taken as an empty list", "provider.rs",
           (LOG_ERROR, "                    Vec::new()\n")),
     wrong("an error on the log request fails the provider", "provider.rs",
           ("Err(error) if error.is_error_resp() => {", "Err(error) if false && error.is_error_resp() => {")),
     wrong("logs left in the provider's order", "provider.rs",
-          ("            chain_logs.sort_by_key(|log| log.log_index);\n", "")),
+          ("    chain_logs.sort_by_key(|log| log.log_index);\n", "")),
     wrong("a log of another block hash is accepted", "provider.rs",
           (LOG_CHECK, LOG_CHECK.replace("block_hash != block.hash\n        || ", ""))),
     wrong("a log of another block number is accepted", "provider.rs",
@@ -248,12 +368,12 @@ WRONG_VERSIONS = [
     wrong("provider calls without a time bound", "provider.rs",
           ("tokio::time::timeout(PROVIDER_CALL_TIMEOUT, call)",
            "tokio::time::timeout(PROVIDER_CALL_TIMEOUT * 100, call)")),
-    wrong("the finalized call without a time bound", "provider.rs",
-          unbounded("    pub async fn finalized(&self) -> Result<u64, ProviderError> {")),
-    wrong("the walk-back's hash read without a time bound", "provider.rs",
-          unbounded("    pub async fn hashes(&self, from: u64, to: u64) -> Result<Vec<Option<B256>>, ProviderError> {")),
+    wrong("the read of the two levels without a time bound", "provider.rs",
+          unbounded("    pub async fn levels(&self) -> Result<Levels, ProviderError> {")),
+    wrong("the hash read without a time bound", "provider.rs",
+          unbounded("        numbers: &[u64],\n    ) -> Result<Vec<Result<Option<B256>, ProviderError>>, ProviderError> {")),
     wrong("the block read without a time bound", "provider.rs",
-          unbounded("    ) -> Result<Vec<BlockFacts>, ProviderError> {")),
+          unbounded("        to: u64,\n        contracts: &Contracts,\n    ) -> Result<Vec<BlockFacts>, ProviderError> {")),
     # Every answer is checked against the request.
     wrong("a header's number is not checked against the number asked for", "provider.rs",
           ("    if header.number.0 != number {", "    if false && header.number.0 != number {")),
@@ -302,11 +422,13 @@ WRONG_VERSIONS = [
           (LINK_CHECK, LINK_CHECK.replace("parent = Some(block.hash);", "parent = None;"))),
     wrong("two blocks in one transaction", "reader.rs",
           (STORE_EACH, "        for pair in blocks.chunks(2) {\n"
-                       "            self.write(None, pair, contracts, pair[0].number).await?;\n        }")),
+                       "            self.write(None, pair, contracts, pair[0].number).await?;\n"
+                       "            self.remember(pair, contracts);\n        }")),
     wrong("the contract rows are read once and kept", "reader.rs",
-          ("    checked: CheckPosition,\n}", "    checked: CheckPosition,\n    contracts: Option<Contracts>,\n}"),
-          ("            checked: CHECK_START,\n        })",
-           "            checked: CHECK_START,\n            contracts: None,\n        })"),
+          ("    rechecks: recheck::Rechecks,\n}",
+           "    rechecks: recheck::Rechecks,\n    contracts: Option<Contracts>,\n}"),
+          ("            rechecks: recheck::Rechecks::default(),\n        })",
+           "            rechecks: recheck::Rechecks::default(),\n            contracts: None,\n        })"),
           (POLL_CONTRACTS,
            "        if self.contracts.is_none() {\n"
            "            self.contracts = self\n                .step(Waited::ContractRows, async |conn| {\n"
@@ -319,8 +441,8 @@ WRONG_VERSIONS = [
     wrong("a disagreement alert for every read of the block", "reader.rs",
           ("        if self.disagreed.contains(&number) {", "        if false && self.disagreed.contains(&number) {")),
     wrong("a disagreement alert once per reader, not per poll", "reader.rs",
-          ("        self.disagreed.clear();\n        match self.poll_once().await {",
-           "        match self.poll_once().await {")),
+          ("        self.disagreed.clear();\n        self.levels = LevelRead::NotRead;",
+           "        self.levels = LevelRead::NotRead;")),
     # A reader that stops advancing says so.
     wrong("the stall alert is never raised", "reader.rs",
           (STALL_CHECK, STALL_CHECK.replace("if progress.stored == 0", "if false && progress.stored == 0"))),
@@ -336,20 +458,19 @@ WRONG_VERSIONS = [
           (BELOW_TIP, BELOW_TIP.replace("ahead < tip.number", "ahead <= tip.number"))),
     # Walking back.
     wrong("finalized is taken from the provider further ahead", "reader.rs",
-          ("finalized.primary.min(finalized.secondary)", "finalized.primary.max(finalized.secondary)")),
+          (FINALIZED_LEVEL, FINALIZED_LEVEL.replace(".min(", ".max("))),
     wrong("finalized is taken from the primary alone", "reader.rs",
-          ("finalized.primary.min(finalized.secondary)", "finalized.primary")),
+          (FINALIZED_LEVEL, "        finalized: read.primary.finalized,\n")),
     wrong("the walk-back goes below the finalized block", "reader.rs",
-          ("let floor = lowest.max(finalized.saturating_add(1));", "let floor = lowest;")),
-    wrong("the walk-back takes the finalized block as a split point", "reader.rs",
-          ("let floor = lowest.max(finalized.saturating_add(1));", "let floor = lowest.max(finalized);")),
+          ("let floor = lowest.max(finalized);", "let floor = lowest;")),
+    wrong("the walk-back never takes the finalized block as a split point", "reader.rs",
+          ("let floor = lowest.max(finalized);", "let floor = lowest.max(finalized.saturating_add(1));")),
     wrong("no split point replaces the whole stored chain even at the finalized block", "reader.rs",
           ("Walk::NotFound if lowest > finalized => (lowest, None),", "Walk::NotFound => (lowest, None),")),
     wrong("the walk-back trusts the primary alone", "reader.rs",
           ("if primary != secondary {", "if false && primary != secondary {")),
     wrong("a failed finalized call counts as finalized block 0", "reader.rs",
-          (FINALIZED_READ, "        let finalized = self\n            .both(Provider::finalized)\n"
-                           "            .await\n            .unwrap_or(Pair { primary: 0, secondary: 0 });")),
+          (FINALIZED_READ, "        let finalized = self.levels().await.map_or(0, |levels| levels.finalized);")),
     wrong("no parent check between the split point and the recovery", "reader.rs",
           ("Walk::Split(split) => (split.number + 1, Some(split.hash)),", "Walk::Split(split) => (split.number + 1, None),")),
     wrong("the recovery stores the primary's blocks", "reader.rs",
@@ -400,10 +521,11 @@ WRONG_VERSIONS = [
           ("Walk::NotFound if lowest > finalized => (lowest, None),",
            "Walk::NotFound if lowest >= finalized => (lowest, None),")),
     wrong("X27 a finalized call answered with null counts as finalized block 0", "provider.rs",
-          ("            let header =\n"
-           "                header.ok_or_else(|| ProviderError::BadAnswer(\"no finalized block\".to_owned()))?;\n"
-           "            Ok(header.number.0)",
-           "            Ok(header.map(|h| h.number.0).unwrap_or(0))")),
+          ("            let finalized = finalized\n"
+           "                .ok_or_else(|| ProviderError::BadAnswer(\"no finalized block\".to_owned()))?;\n"
+           "            Ok(Levels {\n                safe: safe.number.0,\n                finalized: finalized.number.0,\n",
+           "            Ok(Levels {\n                safe: safe.number.0,\n"
+           "                finalized: finalized.map_or(0, |h| h.number.0),\n")),
     wrong("X36 a poll that stored part of its range reports Behind", "reader.rs",
           ("if full && to < head {", "if to < head {")),
     wrong("X43 a lock wait on the walk-back's read of the stored hashes ends the reader", "reader.rs",
@@ -417,15 +539,15 @@ WRONG_VERSIONS = [
           ("pub const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(2);",
            "pub const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(20);")),
     wrong("X63 the walk-back accepts a header of another number", "provider.rs",
-          ("                    header\n                        .map(|h| checked(number, h))\n"
-           "                        .transpose()?\n                        .map(|h| h.hash),",
-           "                    header.map(|h| h.hash),")),
+          ("                    Ok(header\n                        .map(|h| checked(number, h))\n"
+           "                        .transpose()?\n                        .map(|h| h.hash))",
+           "                    Ok(header.map(|h| h.hash))")),
     wrong("X66 a log without its index is skipped", "provider.rs",
-          ("            let mut chain_logs = logs\n                .into_iter()\n",
-           "            let mut chain_logs = logs\n                .into_iter()\n"
-           "                .filter(|log| log.log_index.is_some())\n")),
+          ("    let mut chain_logs = logs\n        .into_iter()\n",
+           "    let mut chain_logs = logs\n        .into_iter()\n"
+           "        .filter(|log| log.log_index.is_some())\n")),
     # A payment record comes from an OrderPaid log, with the token transfer that pays it.
-    wrong("a Retired log raises the unreadable log alert", "payments.rs",
+    wrong("a Retired log raises unreadable_checkout_log", "payments.rs",
           ("        if log.topics.first() == Some(&RETIRED_TOPIC0) {\n            continue;\n        }\n", "")),
     wrong("an OrderPaid log of amount 0 makes a record", "payments.rs",
           ("                if payment.amount == U256::ZERO {", "                if false && payment.amount == U256::ZERO {")),
@@ -483,16 +605,16 @@ WRONG_VERSIONS = [
     # The check and the earliest match read a record joined with the fingerprint of the block whose
     # hash it names, and a recovery drops a record in the transaction that deletes that block, so
     # leaving `r.dropped_at IS NULL` out of either read changes nothing a test can see.
-    wrong("the check applies payments already applied", "store.rs", (UNAPPLIED, "r.dropped_at IS NULL")),
+    wrong("the check applies payments already applied", "store.rs",
+          (UNAPPLIED, UNAPPLIED.replace(" AND r.applied_at IS NULL", ""))),
     wrong("the every-poll check left out", "reader.rs", ("        self.check().await?;\n", "")),
     wrong("a lock wait on the payment records ends the reader", "reader.rs",
           (CHECK_STEP, lock_wait_stops("            ") + ";\n        self.checked = next;")),
     # The grid's alerts and stops.
     wrong("a held payment raises no alert", "write.rs",
-          ("        PaymentFact::Held => Some(FactAlert::TokenTransferMissing),", "        PaymentFact::Held => None,")),
+          ("            Some(FactAlert::TokenTransferMissing),\n", "            None,\n")),
     wrong("a duplicate payment raises no alert", "write.rs",
-          ("        PaymentFact::Second { .. } => Some(FactAlert::DuplicatePayment),",
-           "        PaymentFact::Second { .. } => None,")),
+          ("            Some(FactAlert::DuplicatePayment),\n", "            None,\n")),
     wrong("an illegal pair raises no alert", "write.rs",
           ("                alert: Some(FactAlert::IllegalStatusEvent),\n                stops:",
            "                alert: None,\n                stops:")),
@@ -585,14 +707,17 @@ WRONG_VERSIONS = [
           ("Err(Stop::RowsChanged) => Ok(Polled::Behind),", "Err(Stop::RowsChanged) => Ok(Polled::Idle),")),
     # A held payment or a second payment is recorded and sent once per payment record.
     wrong("the once-per-record read left out", "orders.rs",
-          ("    let recorded = store::recorded(tx, order, record.id, event_of(fact)).await?;\n",
-           "    let recorded = false;\n")),
+          ("        && store::recorded(tx, order, record, plan.change.event).await?\n",
+           "        && record < 0\n")),
     wrong("the once-per-record read ignores the event kind", "store.rs",
-          (RECORDED_EVENT, "AND (event = $3::order_history_event OR true))")),
+          (RECORDED_EVENT, "AND (event = $3::order_history_event OR true) \\\n")),
     wrong("the once-per-record read ignores the record id", "store.rs",
           ("AND payment_record_id = $2 AND", "AND (payment_record_id = $2 OR true) AND")),
-    wrong("a status change suppressed by the once-per-record read", "write.rs",
-          ("    if recorded && event != HistoryEvent::StatusChange {", "    if recorded {")),
+    wrong("a status change suppressed by the once-per-record read", "orders.rs",
+          ("        && plan.change.event != HistoryEvent::StatusChange\n", "")),
+    wrong("the once-per-record read ignores the status of an illegal row", "store.rs",
+          ("AND (event <> 'illegal' OR old_status = $4::order_status))",
+           "AND (event <> 'illegal' OR old_status = $4::order_status OR true))")),
     wrong("a late second payment that comes back alerts again", "orders.rs",
           ("                    && applied != Applied::Recorded\n", "")),
     # Writes that change no row, the check of every poll, drops, and what a record stores.
@@ -601,8 +726,8 @@ WRONG_VERSIONS = [
            "                    Applied::Done | Applied::Recorded | Applied::Stops => {}",
            "                    Applied::NotWritten | Applied::Done | Applied::Recorded | Applied::Stops => {}")),
     wrong("the alerts of a write that changed no row are raised", "orders.rs",
-          ("    if !write(tx, order, &plan.change, record.id).await? {\n        return Ok(Applied::NotWritten);\n    }",
-           "    let _ = write(tx, order, &plan.change, record.id).await?;")),
+          ("    if !write(tx, order, &plan.change, fact.cause()).await? {\n        return Ok(Applied::NotWritten);\n    }",
+           "    let _ = write(tx, order, &plan.change, fact.cause()).await?;")),
     wrong("the check reads the newest records first", "store.rs",
           ('ORDER BY r.block_number, r.log_index LIMIT $4"', 'ORDER BY r.block_number DESC, r.log_index DESC LIMIT $4"')),
     wrong("the check never goes on after a full batch", "reader.rs",
@@ -624,8 +749,8 @@ WRONG_VERSIONS = [
     wrong("a recovery decides an order once per dropped record", "orders.rs",
           ("        if decided.contains(&first.order_id) {\n            continue;\n        }\n", "")),
     wrong("a finalized order's dropped payment is recorded as a held one", "orders.rs",
-          ("        apply_fact(tx, chain, &order, &PaymentFact::Dropped, &record, alerts).await?;",
-           "        apply_fact(tx, chain, &order, &PaymentFact::Held, &record, alerts).await?;")),
+          ("        let fact = Fact::Payment(&PaymentFact::Dropped, &record);\n        apply(tx, chain, &order, fact, alerts)",
+           "        let fact = Fact::Payment(&PaymentFact::Held, &record);\n        apply(tx, chain, &order, fact, alerts)")),
     wrong("a record stores an amount one more than the contract emitted", "store.rs",
           (".bind(Db(payment.amount))", ".bind(Db(payment.amount.saturating_add(U256::from(1u8))))")),
     wrong("a record stores another deadline", "store.rs",
@@ -691,6 +816,357 @@ WRONG_VERSIONS = [
           ("                raise(&Alert::DatabaseStepTimeout { chain, waited });\n", "")),
     wrong("the reader's session has no client_connection_check_interval", "store.rs",
           (SESSION_CHECK_INTERVAL, '.bind("0".to_owned())')),
+    # The two levels: the lower of the two providers' numbers, read once per poll, after the blocks.
+    wrong("safe is taken from the provider further ahead", "reader.rs",
+          (SAFE_LEVEL, SAFE_LEVEL.replace(".min(", ".max("))),
+    wrong("safe is taken from the primary alone", "reader.rs",
+          (SAFE_LEVEL, "        safe: read.primary.safe,\n")),
+    wrong("the levels are read once per reader, not per poll", "reader.rs",
+          ("        self.levels = LevelRead::NotRead;\n        match self.poll_once().await {",
+           "        match self.poll_once().await {")),
+    wrong("the steps at the safe and the finalized level run before the poll's blocks", "reader.rs",
+          (SETTLE_CALL, "        Ok(progress.polled)"),
+          (ADVANCE_CALL, "        self.settle(&contracts, tip.map(|tip| tip.number)).await?;\n" + ADVANCE_CALL)),
+    # Fact c, the expiry for the deadline: the time of the usable safe block, held by both providers,
+    # and no payer that no payment record explains.
+    wrong("the usable safe block is the stored tip", "reader/levels.rs",
+          ("                store::highest_at_or_below(conn, chain, levels.safe).await\n",
+           "                store::highest_at_or_below(conn, chain, i64::MAX as u64).await\n")),
+    wrong("the expiry by the engine's clock", "reader/levels.rs",
+          (DUE, DUE.replace("safe.time", "u64::try_from(jiff::Timestamp::now().as_second()).unwrap_or(0)"))),
+    wrong("a payer without a payment record expires the order", "reader/levels.rs",
+          (PAYER_TEST, "            let recorded = true\n")),
+    wrong("the payer taken from the primary alone", "reader/levels.rs",
+          ("            if primary != secondary {\n                raise(&Alert::ProvidersDisagreeOnPayer {",
+           "            if false && primary != secondary {\n                raise(&Alert::ProvidersDisagreeOnPayer {")),
+    wrong("the payer read at the newest block", "provider.rs",
+          ('            let at = json!({ "blockHash": block });', '            let at = json!("latest");')),
+    wrong("a hidden payment the second fetch does not find lets the order expire", "reader/levels.rs",
+          (SECOND_FETCH, SECOND_FETCH + "        expiring.extend(\n            hidden\n                .iter()\n"
+                                        "                .take(turn.len())\n"
+                                        "                .map(|(waiting, _)| waiting.order),\n        );\n")),
+    wrong("the second fetch trusts the primary's search alone", "reader/levels.rs",
+          ("                && !primary.is_empty()\n                && primary == secondary\n",
+           "                && !primary.is_empty()\n")),
+    wrong("the block the second fetch reads again is the primary's", "reader/levels.rs",
+          ("            if primary == secondary {\n                blocks.push(primary);\n",
+           "            if true {\n                blocks.push(primary);\n")),
+    wrong("the second fetch's windows leave a block out between them", "provider.rs",
+          ("to.min(start.saturating_add(REFETCH_WINDOW_BLOCKS - 1)),",
+           "to.min(start.saturating_add(REFETCH_WINDOW_BLOCKS - 2)),")),
+    wrong("the second fetch searches up to the safe block", "reader/levels.rs",
+          (REFETCH_TO, "            let to = past.map_or(safe.number, |_| safe.number);\n")),
+    wrong("the second fetch takes every hidden order in one poll", "reader/levels.rs",
+          ("            if !takes(turn.len(), windows, needs) {\n",
+           "            if false && !takes(turn.len(), windows, needs) {\n")),
+    wrong("the second fetch ignores the cap on windows", "reader/levels.rs",
+          ("            && windows.saturating_add(needs) <= MAX_REFETCH_WINDOWS_PER_POLL)",
+           "            && windows.saturating_add(needs) <= u64::MAX)")),
+    wrong("the second fetch takes one order more than its cap", "reader/levels.rs",
+          ("        || (orders < MAX_REFETCH_ORDERS_PER_POLL\n", "        || (orders <= MAX_REFETCH_ORDERS_PER_POLL\n")),
+    wrong("the window count is one short", "provider.rs",
+          ("        .map_or(0, |span| span / REFETCH_WINDOW_BLOCKS + 1)",
+           "        .map_or(0, |span| span / REFETCH_WINDOW_BLOCKS)")),
+    wrong("the second fetch takes the same orders in every poll", "reader/levels.rs",
+          (CUT_POSITION, "            Some(_) => self.expiry_from,\n")),
+    wrong("the expiry step's position does not move", "reader/levels.rs",
+          ("                Some(last) if due.len() == MAX_ORDERS_PER_STEP as usize => last.position(),\n",
+           "                Some(_) if due.len() == MAX_ORDERS_PER_STEP as usize => self.expiry_from,\n")),
+    wrong("the expiry step never starts over after a read that is not full", "reader/levels.rs",
+          ("                Some(_) | None => EXPIRY_START,\n", "                Some(_) | None => self.expiry_from,\n")),
+    wrong("the expiry step never starts over after an empty read", "reader/levels.rs",
+          ("        if due.is_empty() {\n            self.expiry_from = EXPIRY_START;\n        } else if",
+           "        if due.is_empty() {\n        } else if")),
+    wrong("the expiry while a held payment is live", "store.rs",
+          (WAITING_LIVE, WAITING_LIVE.replace("r.dropped_at IS NULL)",
+                                              "r.dropped_at IS NULL AND r.transfer_log_index IS NOT NULL)")),
+          (TERMS_LIVE, TERMS_LIVE.replace("dropped_at IS NULL)", "dropped_at IS NULL AND transfer_log_index IS NOT NULL)"))),
+    wrong("the expiry while a provider returns another hash at the safe block", "reader/levels.rs",
+          ("        } else if matches!(held, Held::Both(_)) {\n"
+           "            self.expire(safe, &due, contracts).await?;\n",
+           "        } else {\n            self.expire(safe, &due, contracts).await?;\n")),
+    wrong("the hash read at the safe block takes two equal hashes other than the stored one", "reader/levels.rs",
+          ("            (Some(primary), Some(_)) if primary == safe.hash => Held::Both(Pair {",
+           "            (Some(_), Some(_)) => Held::Both(Pair {")),
+    wrong("the hash read at the safe block trusts the primary alone", "reader/levels.rs",
+          ("(Some(primary), Some(secondary)) if primary != secondary => {",
+           "(Some(primary), Some(secondary)) if false && primary != secondary => {")),
+    wrong("the step of fact c runs before the step of fact d", "reader/levels.rs",
+          (D_STEP + C_STEP, C_STEP + D_STEP)),
+    # Fact d, the order id used with other terms, once its record's block is at the usable safe block.
+    wrong("the order id used with other terms applied above the safe block", "store.rs",
+          (OTHER_TERMS_READ, OTHER_TERMS_READ.replace("AND r.block_number <= $2 AND",
+                                                      "AND (r.block_number <= $2 OR true) AND"))),
+    wrong("the order id used with other terms applied while a provider returns another hash", "reader/levels.rs",
+          ("        if !used.is_empty() && matches!(held, Held::Both(_)) {\n",
+           "        if !used.is_empty() {\n")),
+    wrong("a dropped record of the order id with other terms applied", "store.rs",
+          (OTHER_TERMS_READ, OTHER_TERMS_READ.replace("r.dropped_at IS NULL AND ", "")),
+          (PENDING_READ, PENDING_READ.replace("dropped_at IS NULL AND ", ""))),
+    wrong("the order id step marks its record applied without the order change", "settle.rs",
+          ("            let fact = Fact::Payment(&PaymentFact::OrderIdUsed, record);\n"
+           "            orders::apply(tx, chain, &order, fact, alerts).await?;\n",
+           "            let _ = (&order, &PaymentFact::OrderIdUsed);\n")),
+    wrong("the order id step leaves its record not applied", "settle.rs",
+          ("            orders::apply(tx, chain, &order, fact, alerts).await?;\n        }\n"
+           "        store::mark_applied(tx, record.id).await?;\n",
+           "            orders::apply(tx, chain, &order, fact, alerts).await?;\n        }\n")),
+    wrong("the order id used with other terms raises no alert", "write.rs",
+          ("            Some(FactAlert::OrderIdUsed),\n        ),\n", "            None,\n        ),\n")),
+    # Fact e, finality: both providers return the record's block hash at a number at or below the
+    # lower finalized number.
+    wrong("a replaced payment block at the finalized level does not stop the reader", "reader/levels.rs",
+          (REPLACED_STOP, "        if let Some(replaced) = paid.iter().filter(|_| false).find(|paid| {\n")),
+    wrong("finality by the block number alone", "reader/levels.rs",
+          (REPLACED_STOP, "        if let Some(replaced) = paid.iter().filter(|_| false).find(|paid| {\n"),
+          (FINAL_FILTER, "            .filter(|paid| returned.contains_key(&paid.number))\n")),
+    wrong("finality at the safe level", "reader/levels.rs",
+          ("        self.at_finalized(levels.finalized).await", "        self.at_finalized(levels.safe).await")),
+    wrong("finality from the primary's hash alone", "reader/levels.rs",
+          ("                (Some(Some(primary)), Some(Some(secondary))) if primary == secondary => {",
+           "                (Some(Some(primary)), Some(Some(_))) => {")),
+    wrong("the finalized message carries no payer", "message.rs",
+          ("            Self::Paid { payer } | Self::Finalized { payer } => {\n"
+           "                json!({\"order\": order, \"payer\": payer.to_checksum(None)})\n            }\n",
+           "            Self::Paid { payer } => {\n"
+           "                json!({\"order\": order, \"payer\": payer.to_checksum(None)})\n            }\n"
+           "            Self::Finalized { .. } => json!({\"order\": order}),\n")),
+    wrong("the expired message names the order id reason for a deadline", "message.rs",
+          ('ExpiryReason::Deadline => "deadline",', 'ExpiryReason::Deadline => "order_id_used",')),
+    # The prune: after finality, below the lower finalized number, in a poll whose providers both
+    # return the stored hash there, at most MAX_PRUNED_PER_POLL rows, never past a block a record needs.
+    wrong("the prune deletes the row at the finalized number", "settle.rs",
+          (PRUNE_BELOW, PRUNE_BELOW.replace("finalized, |bound| bound.min(finalized)",
+                                            "finalized + 1, |bound| bound.min(finalized + 1)"))),
+    wrong("the prune goes above the finalized number", "settle.rs",
+          (PRUNE_BELOW, PRUNE_BELOW.replace("finalized, |bound| bound.min(finalized)",
+                                            "finalized + 10, |bound| bound.min(finalized + 10)"))),
+    wrong("the prune's transaction ignores the bound", "settle.rs",
+          (PRUNE_BELOW, "    let below = finalized;\n")),
+    wrong("the prune goes past a paid order's block", "store.rs",
+          ("                 WHERE o.status = 'paid' AND r.chain_id = $1), \\\n",
+           "                 WHERE o.status = 'paid' AND r.chain_id = $1 AND false), \\\n")),
+    wrong("the prune goes past a record that is not applied", "store.rs",
+          (UNKNOWN_KEPT, UNKNOWN_KEPT.replace(")), \\", ") AND false), \\"))),
+    wrong("the prune waits for a record no order holds", "store.rs",
+          (UNKNOWN_KEPT, "                     ), \\\n")),
+    wrong("the prune takes no notice of waiting orders", "store.rs",
+          (WAITING_BOUND, WAITING_BOUND.replace("c.chain_id = $1))", "c.chain_id = $1 AND false))"))),
+    wrong("the prune keeps from a waiting order's deadline block in place of its created_block", "store.rs",
+          ("             (SELECT min(o.created_block) FROM orders o \\\n",
+           "             (SELECT min((SELECT max(f.number) FROM block_fingerprints f \\\n"
+           "                 WHERE f.chain_id = c.chain_id AND f.block_time <= o.deadline)) FROM orders o \\\n")),
+    wrong("the prune keeps for the waiting orders of every chain", "store.rs",
+          (WAITING_BOUND, WAITING_BOUND.replace(" AND c.chain_id = $1))", "))"))),
+    wrong("the finality step marks a record no order holds applied", "store.rs",
+          ("    let deleted = sqlx::query(\n        \"DELETE FROM block_fingerprints WHERE chain_id = $1 AND number < $2 \\\n",
+           "    sqlx::query(\n"
+           "        \"UPDATE payment_records r SET applied_at = now() WHERE r.chain_id = $1 \\\n"
+           "             AND r.dropped_at IS NULL AND r.applied_at IS NULL AND r.block_number < $2 \\\n"
+           "             AND NOT EXISTS (SELECT FROM orders o WHERE o.id = r.order_id)\",\n"
+           "    )\n    .bind(Db(chain))\n    .bind(to_db(below)?)\n    .execute(&mut **tx)\n    .await?;\n"
+           "    let deleted = sqlx::query(\n        \"DELETE FROM block_fingerprints WHERE chain_id = $1 AND number < $2 \\\n")),
+    wrong("the finality step reads only paid orders whose record's block fingerprint is stored", "store.rs",
+          ("         FROM orders o JOIN payment_records r ON r.id = o.payment_record_id \\\n"
+           "         WHERE o.status = 'paid' AND r.chain_id = $1 AND r.block_number <= $2 \\\n",
+           "         FROM orders o JOIN payment_records r ON r.id = o.payment_record_id \\\n"
+           "             JOIN block_fingerprints f ON f.chain_id = r.chain_id AND f.number = r.block_number \\\n"
+           "                 AND f.hash = r.block_hash \\\n"
+           "         WHERE o.status = 'paid' AND r.chain_id = $1 AND r.block_number <= $2 \\\n")),
+    wrong("the finality step's position does not move", "reader/levels.rs",
+          ("            Some(last) if paid.len() == MAX_ORDERS_PER_STEP as usize => last.position,\n",
+           "            Some(_) if paid.len() == MAX_ORDERS_PER_STEP as usize => after,\n")),
+    wrong("the finality step never starts over", "reader/levels.rs",
+          ("            Some(_) | None => CHECK_START,\n", "            Some(_) | None => after,\n")),
+    wrong("the prune in a poll whose providers do not return the stored hash at the finalized number",
+          "reader/levels.rs", ("        if held && prunable {", "        if prunable {")),
+    wrong("the prune without its limit per poll", "reader/levels.rs",
+          ("settle::prune(&mut tx, chain, finalized, MAX_PRUNED_PER_POLL)",
+           "settle::prune(&mut tx, chain, finalized, MAX_PRUNED_PER_POLL * 1000)")),
+    # A block whose log answer may lack a payment: stored at once, asked again by its hash at each
+    # delay, its missing payment stored when both providers return it for the stored hash.
+    wrong("a block whose log answer may lack a payment holds back the next block", "reader.rs",
+          ("        let blocks = linked(blocks, parent);\n",
+           "        let blocks: Vec<BlockFacts> = linked(blocks, parent)\n"
+           "            .into_iter()\n"
+           "            .take_while(|block| !contracts.lacks_payment_log(block))\n"
+           "            .collect();\n")),
+    wrong("the recheck never asks", "reader.rs", ("        self.recheck(&contracts).await?;\n", "")),
+    wrong("the recheck asks for ever", "reader/recheck.rs",
+          (RECHECK_FORGET, ""),
+          ("                .get(block.asked)\n",
+           "                .get(block.asked.min(LOG_RECHECK_DELAYS.len() - 1))\n")),
+    wrong("the recheck asks in every poll", "reader/recheck.rs", (RECHECK_DUE, "                .is_some()\n")),
+    wrong("one provider's answer on a recheck stores a record", "reader/recheck.rs",
+          ("                && primary == secondary\n                && contracts.holds_payment_log(&primary)\n",
+           "                && contracts.holds_payment_log(&primary)\n")),
+    wrong("a recheck stores a record for a hash no longer stored", "reader/recheck.rs",
+          (RECHECK_ASKED,
+           "            .filter_map(|block| {\n"
+           "                due.iter()\n"
+           "                    .find(|(number, _)| *number == block.number)\n"
+           "                    .map(|(_, hash)| BlockFacts { hash: *hash, ..block })\n"
+           "            })\n")),
+    wrong("the recheck list has no cap", "reader/recheck.rs",
+          ("        if self.0.len() >= MAX_RECHECKED_BLOCKS {\n",
+           "        if self.0.len() >= MAX_RECHECKED_BLOCKS * 1000 {\n")),
+    wrong("a bloom with a checkout address and no OrderPaid topic is rechecked", "store.rs",
+          ("            && block\n                .logs_bloom\n"
+           "                .contains_input(BloomInput::Raw(ORDER_PAID_TOPIC0.as_slice()))\n", "")),
+    # A checkout contract's retired state, read from the contract at the usable safe block.
+    wrong("retired() read at the newest block", "provider.rs",
+          ('            let by_hash = json!({ "blockHash": block });\n',
+           '            let by_hash = json!("latest");\n')),
+    wrong("one provider's retired() answer marks the row", "reader/levels.rs",
+          ("            } else if primary {\n                retired.push(*row);\n            }\n",
+           "            }\n            if primary {\n                retired.push(*row);\n            }\n")),
+    wrong("the retired mark without its alert", "reader/levels.rs",
+          (RETIRE_MARK, RETIRE_MARK.replace("? {", "? && false {"))),
+    wrong("the retired alert in every poll", "reader/levels.rs",
+          (RETIRED_ROWS, "        let rows = contracts.checkouts.clone();\n"),
+          (RETIRE_MARK, RETIRE_MARK.replace("? {", "? || true {"))),
+    wrong("a row marked retired is asked again", "reader/levels.rs",
+          (RETIRED_ROWS, "        let rows = contracts.checkouts.clone();\n")),
+    wrong("the retired alert for a row another session marked", "reader/levels.rs",
+          (RETIRE_MARK, RETIRE_MARK.replace("? {", "? || true {"))),
+    # Each row's retired() answer stands alone: a row is asked from the safe block of its
+    # deployed_block on, and a row's answer that is not a bool leaves only that row as it is, with
+    # checkout_contract_unreadable for an answer that does not decode.
+    wrong("a row deployed above the safe block is asked", "store.rs",
+          (ASKED_ROWS, ASKED_ROWS.replace("row.deployed_block <= safe", "(row.deployed_block <= safe || true)"))),
+    wrong("a row deployed at the safe block is not asked", "store.rs",
+          (ASKED_ROWS, ASKED_ROWS.replace("row.deployed_block <= safe", "row.deployed_block < safe"))),
+    wrong("a row deployed one block above the safe block is asked", "store.rs",
+          (ASKED_ROWS, ASKED_ROWS.replace("row.deployed_block <= safe", "row.deployed_block <= safe.saturating_add(1)"))),
+    wrong("one row's answer that is not a bool stops every step at the safe level", "reader/levels.rs",
+          (HELD_AT_SAFE, HELD_AT_SAFE.replace(
+              "if primary == safe.hash =>",
+              "if primary == safe.hash\n                && read.primary.retired.iter().chain(&read.secondary.retired)"
+              "\n                    .all(|answer| matches!(answer, CallAnswer::Read(_))) =>"))),
+    wrong("one row's answer that is not a bool stops the mark of every row", "reader/levels.rs",
+          (RETIRED_PAIR, RETIRED_PAIR.replace("continue;", "return Ok(());"))),
+    wrong("one provider's true marks a row whose call failed on the other", "reader/levels.rs",
+          (RETIRED_PAIR, RETIRED_PAIR.replace("= (primary, secondary) else", "= (primary.or(secondary), secondary.or(primary)) else"))),
+    wrong("an answer that does not decode raises no alert", "reader/levels.rs",
+          (UNREADABLE_ARM, "            CallAnswer::Unreadable(_) => None,\n")),
+    wrong("an answer that does not decode raises provider_unreachable in place of its alert", "reader/levels.rs",
+          (UNREADABLE_ARM, "            CallAnswer::Unreadable(answer) => {\n"
+                           "                raise(&Alert::ProviderUnreachable {\n"
+                           "                    chain: self.chain,\n                    provider,\n"
+                           "                    error: format!(\"retired answered {answer}\"),\n                });\n"
+                           "                None\n            }\n")),
+    # A paidBy or retired() answer reads only when it is exactly the ABI encoding of one value.
+    wrong("a call answer decoded with validate and without strict", "provider.rs",
+          (CALL_DECODE, "AbiDecoderConfig::new().validate(true)")),
+    wrong("a call answer decoded strict with trailing bytes allowed", "provider.rs",
+          (CALL_DECODE, CALL_DECODE + ".validate_allow_trailing_bytes(true)")),
+    # A level whose number stands still: level_behind past its bound, with each provider's number.
+    wrong("the safe level is held to the finalized bound", "reader/levels.rs",
+          (SAFE_BOUND, SAFE_BOUND.replace("MAX_SAFE_LAG_BLOCKS", "MAX_FINALIZED_LAG_BLOCKS"))),
+    wrong("the finalized level alerts one block late", "reader/levels.rs",
+          (FINALIZED_BOUND, FINALIZED_BOUND.replace("BLOCKS,", "BLOCKS + 1,"))),
+    wrong("a lag equal to the bound alerts", "reader/levels.rs",
+          (BEHIND_TEST, BEHIND_TEST.replace(" > ", " >= "))),
+    wrong("the lag is measured from the higher number", "reader/levels.rs",
+          (BEHIND_TEST, BEHIND_TEST.replace(".min(", ".max("))),
+    wrong("level_behind names each provider's number in the other's field", "reader/levels.rs",
+          ("                    primary_number: primary,\n                    secondary_number: secondary,\n",
+           "                    primary_number: secondary,\n                    secondary_number: primary,\n")),
+    # The safe level below the finalized level.
+    wrong("a safe number below the finalized number raises no alert", "reader/levels.rs",
+          (SAFE_BELOW, "        if false && levels.safe < levels.finalized {\n")),
+    wrong("a safe number equal to the finalized number alerts", "reader/levels.rs",
+          (SAFE_BELOW, "        if levels.safe <= levels.finalized {\n")),
+    # A finalized order's dropped payment alerts on every start, and a live record is applied once.
+    wrong("a dropped finalized payment alerts only on the start that records it", "reader.rs",
+          ("        for drop in &drops {\n            raise(&Alert::FinalizedPaymentReplaced {",
+           "        for drop in drops.iter().filter(|_| !alerts.is_empty()) {\n"
+           "            raise(&Alert::FinalizedPaymentReplaced {")),
+    wrong("a live record met again is applied again", "store.rs",
+          ("             WHERE payment_records.dropped_at IS NOT NULL \\\n", "")),
+    # Each order's paidBy answers stand alone, and a failed or unreadable one is never "no payer".
+    wrong("a failed paidBy answer read as the zero address", "reader/levels.rs",
+          (PAYER_FAILED, PAYER_FAILED.replace("                self.unreachable(provider, &error);\n"
+                                              "                None\n",
+                                              "                self.unreachable(provider, &error);\n"
+                                              "                Some(Address::ZERO)\n"))),
+    wrong("an unreadable paidBy answer read as the zero address", "reader/levels.rs",
+          (PAYER_UNREADABLE, PAYER_UNREADABLE.replace("                None\n", "                Some(Address::ZERO)\n"))),
+    wrong("one provider's readable paidBy answer taken alone", "reader/levels.rs",
+          (PAYER_PAIR, PAYER_PAIR.replace("= (primary, secondary) else",
+                                          "= (primary.or(secondary), secondary.or(primary)) else"))),
+    wrong("one unread paidBy answer stops the expiry step", "reader/levels.rs",
+          (PAYER_PAIR, PAYER_PAIR.replace("                continue;\n", "                return Ok(());\n"))),
+    wrong("the expiry position stays on an unread paidBy answer", "reader/levels.rs",
+          ("        let mut expiring = Vec::new();\n        let mut hidden: Vec<(Waiting, Address)> = Vec::new();\n",
+           "        let from = self.expiry_from;\n        let mut stuck = false;\n"
+           "        let mut expiring = Vec::new();\n        let mut hidden: Vec<(Waiting, Address)> = Vec::new();\n"),
+          (PAYER_PAIR, PAYER_PAIR.replace("                continue;\n",
+                                          "                stuck = true;\n                continue;\n")),
+          ("                Some(_) | None => EXPIRY_START,\n            },\n        };\n        Ok(())\n",
+           "                Some(_) | None => EXPIRY_START,\n            },\n        };\n"
+           "        if stuck {\n            self.expiry_from = from;\n        }\n        Ok(())\n")),
+    wrong("an unreadable paidBy answer raises no stored_payer_unreadable", "reader/levels.rs",
+          (payer_unreadable_arm(), "            CallAnswer::Unreadable(_) => None,\n")),
+    # The second fetch names a payment found only when it stored the order's record.
+    wrong("the second fetch names a payment found when it read a block and stored nothing", "reader/levels.rs",
+          ("            let found = stored.iter().any(|record| {\n",
+           "            let found = !fetched.is_empty() || stored.iter().any(|record| {\n")),
+    # Each block's header answers of the finality step stand alone.
+    wrong("a failed finality header takes the other provider's hash", "reader/levels.rs",
+          (FINALITY_PAIR, FINALITY_PAIR.replace(
+              "            match (primary, secondary) {\n",
+              "            let (primary, secondary) = (primary.or(secondary), secondary.or(primary));\n"
+              "            match (primary, secondary) {\n"))),
+    wrong("a paid order without both hashes counts as a replaced block", "reader/levels.rs",
+          ("                .is_some_and(|hash| *hash != paid.hash)\n",
+           "                .is_none_or(|hash| *hash != paid.hash)\n")),
+    wrong("one failed finality header stops the finality step", "reader/levels.rs",
+          ("                    self.disagree(*number, primary, secondary);\n                }\n"
+           "                _ => {}\n",
+           "                    self.disagree(*number, primary, secondary);\n                }\n"
+           "                _ => return Ok(()),\n")),
+    wrong("one failed header fails every hash of the batch", "provider.rs",
+          ("                hashes.push(hash.map_err(|error| error.redacted(&self.url)));\n",
+           "                hashes.push(Ok(hash.map_err(|error| error.redacted(&self.url))?));\n")),
+    # Each order's search and each block's log request of the second fetch stand alone.
+    wrong("a failed second-fetch search takes the other provider's", "reader/levels.rs",
+          (SEARCH_PAIR, SEARCH_PAIR.replace("= (primary, secondary)", "= " + EITHER))),
+    wrong("one failed second-fetch search stops every read", "reader/levels.rs",
+          (SEARCH_PAIR, SEARCH_PAIR.replace(
+              "            if let",
+              "            if primary.is_none() || secondary.is_none() {\n"
+              "                return Ok(Vec::new());\n            }\n            if let"))),
+    wrong("one failed search window fails every read", "provider.rs",
+          ("                    (answer @ Ok(_), Err(error)) => *answer = Err(error.redacted(&self.url)),\n",
+           "                    (Ok(_), Err(error)) => return Err(error.redacted(&self.url)),\n")),
+    wrong("a failed second-fetch log request takes the other provider's", "reader/levels.rs",
+          (FETCHED_LOGS_PAIR, FETCHED_LOGS_PAIR.replace("= (primary, secondary) else", "= " + EITHER + " else"))),
+    wrong("one failed second-fetch log request stops every block", "reader/levels.rs",
+          (FETCHED_LOGS_PAIR, FETCHED_LOGS_PAIR.replace("                continue;\n", "                break;\n"))),
+    wrong("one block's failed log request fails every block of logs_of", "provider.rs",
+          ("                    Ok(block)\n                })\n                .collect())\n",
+           "                    Ok(block)\n                })\n"
+           "                .collect::<Result<Vec<_>, ProviderError>>()?\n"
+           "                .into_iter()\n                .map(Ok)\n                .collect())\n")),
+    # Each block's log answers of a recheck stand alone.
+    wrong("a failed recheck log request takes the other provider's", "reader/recheck.rs",
+          (RECHECK_PAIR, RECHECK_PAIR.replace("= (primary, secondary)", "= " + EITHER))),
+    wrong("one failed recheck log request stops every block", "reader/recheck.rs",
+          (RECHECK_PAIR, RECHECK_PAIR.replace(
+              "            if let",
+              "            if primary.is_none() || secondary.is_none() {\n"
+              "                break;\n            }\n            if let"))),
+]
+
+EQUIVALENT_VERSIONS = [
+    equivalent("the earliest match ignores the checkout contract row", "store.rs",
+               "A terms digest is the EIP-712 hash of the terms under the domain of the chain id and the "
+               "checkout contract's address (honist_checkout's PaymentRecord::terms_digest), and "
+               "checkout_contracts holds one row per chain and address (UNIQUE (chain_id, address)). So "
+               "every record that carries an order's terms digest comes from the order's own row, with or "
+               "without the condition on checkout_contract_id.",
+               (EARLIEST, EARLIEST.replace("r.checkout_contract_id = $1", "$1 = $1"))),
 ]
 
 
@@ -777,32 +1253,79 @@ def restore(w: Wrong, originals: dict[str, bytes]):
         raise Abort(f"restoring {w.file} after {w.name!r} left it changed")
 
 
-def run_binary(binary: Path) -> tuple[int, str]:
-    """Runs one test binary in a process group of its own. When a time-out or an interrupt stops
-    it, this ends the whole group, because a killed test binary runs no `Drop`, so the anvils its
-    tests started would outlive it. In a runner thread, `end_running_tests` ends the group at an
-    interrupt, and this raises Interrupted."""
+def stop_group(group: int):
+    """Stops every process of process group `group`. macOS refuses `killpg` (EPERM) when the group
+    holds only processes that have ended and wait to be reaped; the other members, if any, are
+    then stopped one by one. The unreaped leader keeps its process id, which is the group id, so no
+    other group can have it."""
+    try:
+        os.killpg(group, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        pass
+    listing = subprocess.run(["ps", "-A", "-o", "pid=,pgid="], capture_output=True, text=True,
+                             check=True).stdout
+    for line in listing.splitlines():
+        pid, pgid = (int(number) for number in line.split())
+        if pgid == group and pid != group:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+def run_binary(binary: Path, *args: str) -> tuple[int, str]:
+    """Runs one test binary in a process group of its own until it ends, a test fails, or the bound
+    passes. A run stopped at a failed test, at the bound, or by an interrupt stops the whole group,
+    because a killed test binary runs no `Drop`, so the anvil processes of the tests still running
+    would outlive it. The tests print their panic messages as they panic (`--nocapture`), so the
+    output holds the failed test's message, which INFRA_ERROR reads, before the line that names
+    the test as failed. In a runner thread, `end_running_tests` ends the group at an interrupt,
+    and this raises Interrupted."""
     with RUNNING_LOCK:
         if STOPPING.is_set():
             raise Interrupted()
-        process = subprocess.Popen([str(binary)], cwd=REPO / CRATE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
-        RUNNING[process.pid] = process
-    with process:
+        test = subprocess.Popen([str(binary), "--nocapture", *args], cwd=REPO / CRATE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                start_new_session=True)
+        RUNNING[test.pid] = test
+    with test:
+        lines: list[str] = []
+        failed = threading.Event()
+        ended = threading.Event()
+
+        def read():
+            for line in test.stdout:
+                lines.append(line)
+                if FAILED_LINE.match(line):
+                    failed.set()
+                    ended.set()
+            ended.set()
+
+        reader = threading.Thread(target=read)
+        reader.start()
         try:
-            stdout, stderr = process.communicate(timeout=RUN_TIMEOUT_SECONDS)
-        except BaseException as e:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-            if isinstance(e, subprocess.TimeoutExpired):
-                return -1, f"timed out after {RUN_TIMEOUT_SECONDS} s\n{e.stdout or ''}{e.stderr or ''}"
+            in_time = ended.wait(RUN_TIMEOUT_SECONDS)
+            if failed.is_set() or not in_time:
+                stop_group(test.pid)
+            reader.join()
+            code = test.wait()
+        except BaseException:
+            stop_group(test.pid)
+            reader.join()
+            test.wait()
             raise
         finally:
             with RUNNING_LOCK:
-                del RUNNING[process.pid]
+                del RUNNING[test.pid]
     if STOPPING.is_set():
         raise Interrupted()
-    return process.returncode, stdout + stderr
+    output = "".join(lines)
+    if not in_time:
+        return -1, f"timed out after {RUN_TIMEOUT_SECONDS} s\n{output}"
+    return code, output
 
 
 def end_running_tests():
@@ -837,13 +1360,28 @@ def run_tests(slug: str, binaries: list[Path]) -> tuple[int, str, float]:
     return code, output, seconds
 
 
+def fails_again(name: str, slug: str, binaries: list[Path]) -> bool:
+    """Runs the failed test `name` again alone, in each binary, and appends that run to the log.
+    A test that failed only once, because the machine was busy, catches nothing."""
+    log = LOG_DIR / f"{slug}.log"
+    for binary in binaries:
+        code, output = run_binary(binary, name, "--exact")
+        with log.open("a") as file:
+            file.write(f"== {binary.name} {name} alone\n{output}")
+        if code != 0 and name in FAILED_LINE.findall(output):
+            return True
+    return False
+
+
 def judge(w: Wrong, slug: str, binaries: list[Path]):
     code, output, w.seconds = run_tests(slug, binaries)
     w.caught_by = FAILED_LINE.findall(output)
     if code == -1:
         w.status = "TIMED OUT"
-    elif w.caught_by:
+    elif w.caught_by and fails_again(w.caught_by[0], slug, binaries):
         w.status = "caught"
+    elif w.caught_by:
+        w.status = "FAILED ONCE"
     elif code == 0:
         w.status = "NOT CAUGHT"
     else:
@@ -860,9 +1398,14 @@ def main():
     wrongs = WRONG_VERSIONS
     if sys.argv[1:]:
         wrongs = [w for w in wrongs if any(word in w.name for word in sys.argv[1:])]
-    names = [w.name for w in WRONG_VERSIONS]
+    names = [w.name for w in WRONG_VERSIONS + EQUIVALENT_VERSIONS]
     if len(set(names)) != len(names):
         sys.exit("wrong version names repeat")
+    for e in EQUIVALENT_VERSIONS:
+        text = (REPO / e.file).read_text()
+        for old, _ in e.edits:
+            if text.count(old) != 1:
+                sys.exit(f"equivalent {e.name!r}: {e.file} holds {text.count(old)} copies of:\n{old}")
 
     shutil.rmtree(LOG_DIR, ignore_errors=True)
     shutil.rmtree(BIN_DIR, ignore_errors=True)
@@ -914,6 +1457,7 @@ def main():
     lines.append("")
     lines.append(f"wrong versions: {len(wrongs)}; caught: {len(wrongs) - len(bad)}")
     lines.append(f"not caught: {bad or 'none'}")
+    lines += [f"equivalent, not run: {e.name}: {e.reason}" for e in EQUIVALENT_VERSIONS]
     lines.append(f"took {time.monotonic() - started:.0f} s")
     text = "\n".join(lines)
     (WORK / "results.txt").write_text(text + "\n")

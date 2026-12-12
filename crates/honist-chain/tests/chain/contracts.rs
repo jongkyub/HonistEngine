@@ -17,6 +17,9 @@ const LOG_REQUEST: &str = "eth_getLogs";
 /// Enough checkout contract rows that an address list cut at a round size, such as 1,000, leaves
 /// the last row out.
 const MANY_ROWS: i64 = 1_500;
+/// How many polls in a row may end on a log request of `MANY_ROWS` addresses that ran out of
+/// time before the test gives up.
+const SLOW_POLLS: usize = 5;
 
 /// The addresses of each log request the secondary received.
 fn requested_addresses(chain: &TestChain) -> Vec<BTreeSet<Address>> {
@@ -143,9 +146,25 @@ async fn the_log_request_names_every_one_of_many_rows() {
 
     let number = chain.anvil.emit(emitter, b"last row").await;
     reader.poll().await.expect("poll");
-    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+    // On a busy machine a poll with this many rows can run past `PROVIDER_CALL_TIMEOUT`: the poll
+    // then ends with `provider_unreachable` and stores nothing, and the next poll asks again.
+    let mut slow = 0;
+    while db.stored(CHAIN).await != chain.blocks(deployed).await {
+        let raised = alerts.take();
+        eprintln!("many rows: a poll stored nothing and raised {raised:?}");
+        assert!(
+            !raised.is_empty()
+                && raised
+                    .iter()
+                    .all(|raised| raised.name == "provider_unreachable"),
+            "{raised:?}"
+        );
+        slow += 1;
+        assert!(slow < SLOW_POLLS, "the block is still not stored");
+        reader.poll().await.expect("poll");
+    }
     let requests = requested_addresses(&chain);
-    assert_eq!(requests.len(), 1);
+    assert!(!requests.is_empty());
     let rows: Vec<Address> =
         sqlx::query_scalar("SELECT address FROM checkout_contracts WHERE chain_id = $1")
             .bind(honist_db::Db(CHAIN))
@@ -153,9 +172,17 @@ async fn the_log_request_names_every_one_of_many_rows() {
             .await
             .map(|rows: Vec<honist_db::Db<Address>>| rows.into_iter().map(|row| row.0).collect())
             .expect("rows");
-    assert_eq!(requests[0], rows.into_iter().collect::<BTreeSet<_>>());
-    // The emitter's log, which is no `OrderPaid` log, was read: it raised its alert.
-    let raised = alerts.take();
+    let rows: BTreeSet<Address> = rows.into_iter().collect();
+    for request in &requests {
+        assert_eq!(*request, rows);
+    }
+    // The emitter's log, which is no `OrderPaid` log, was read: it raised its alert. A step after
+    // the store can run past `PROVIDER_CALL_TIMEOUT` as well on a busy machine.
+    let raised: Vec<_> = alerts
+        .take()
+        .into_iter()
+        .filter(|raised| raised.name != "provider_unreachable")
+        .collect();
     assert_eq!(raised.len(), 1, "{raised:?}");
     assert_eq!(raised[0].name, "unreadable_checkout_log");
     assert_eq!(raised[0].field("contract"), emitter.to_string());

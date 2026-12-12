@@ -1,11 +1,12 @@
-//! A reorg that reaches the finalized block stops the reader, changes no row, and stops it again
-//! after a restart. The walk-back's floor is the lower of the two providers' finalized blocks.
+//! A reorg that replaces the finalized block stops the reader, changes no row, and stops it again
+//! after a restart. The walk-back compares at the lower of the two providers' finalized blocks: an
+//! equal hash there is the split point.
 
 use serde_json::json;
 
 use crate::support::alerts::Alerts;
 use crate::support::{CHAIN, TestChain, TestDb};
-use honist_chain::ReaderError;
+use honist_chain::{MAX_BLOCKS_PER_POLL, ReaderError};
 
 /// anvil's finalized block is the head minus twice this.
 const SLOTS_IN_AN_EPOCH: u64 = 1;
@@ -15,11 +16,11 @@ const MINED: u64 = 20;
 const SERVER_ERROR_CODE: i64 = -32_000;
 
 #[tokio::test]
-async fn a_reorg_that_reaches_the_finalized_block_stops_the_reader_again_after_a_restart() {
+async fn a_reorg_that_replaces_the_finalized_block_stops_the_reader_again_after_a_restart() {
     let (alerts, _guard) = Alerts::catch();
-    // The split point at the finalized block (every block above it replaced), and three blocks
-    // below it (the finalized block replaced too). No split point is above the finalized block.
-    for depth in [FINALIZED_LAG, FINALIZED_LAG + 3] {
+    // The finalized block replaced, and three blocks below it too. No split point is at or above
+    // the finalized block.
+    for depth in [FINALIZED_LAG + 1, FINALIZED_LAG + 3] {
         let db = TestDb::new().await;
         let chain = TestChain::start(CHAIN, SLOTS_IN_AN_EPOCH).await;
         let (emitter, deployed) = chain.anvil.deploy_emitter().await;
@@ -57,33 +58,39 @@ async fn a_reorg_that_reaches_the_finalized_block_stops_the_reader_again_after_a
     }
 }
 
-/// The lowest stored block is the finalized block, and every stored block above it is replaced.
-/// The walk-back looks for a split point above the finalized block only and finds none, so the
-/// reader stops rather than replace the stored chain from its lowest block, the finalized one.
+/// Every stored block above the finalized block is replaced. The walk-back compares at the
+/// finalized block, finds the stored hash there, and recovers from that split point, whether the
+/// finalized block is the lowest stored block or not.
 #[tokio::test]
-async fn a_reorg_of_every_block_above_a_finalized_lowest_block_stops_the_reader() {
+async fn a_reorg_of_every_block_above_the_finalized_block_recovers_from_it() {
     let (alerts, _guard) = Alerts::catch();
-    let db = TestDb::new().await;
-    let chain = TestChain::start(CHAIN, SLOTS_IN_AN_EPOCH).await;
-    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
-    db.add_contract(CHAIN, emitter, deployed).await;
-    chain.anvil.mine(FINALIZED_LAG).await;
-    let mut reader = db.start_reader(&chain).await.expect("start");
-    reader.poll().await.expect("poll");
-    let before = db.stored(CHAIN).await;
-    assert_eq!(before.first().expect("lowest").number, deployed);
+    for mined in [FINALIZED_LAG, MINED] {
+        let db = TestDb::new().await;
+        let chain = TestChain::start(CHAIN, SLOTS_IN_AN_EPOCH).await;
+        let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+        db.add_contract(CHAIN, emitter, deployed).await;
+        chain.anvil.mine(mined).await;
+        let mut reader = db.start_reader(&chain).await.expect("start");
+        reader.poll().await.expect("poll");
+        let finalized = chain.anvil.head().await - FINALIZED_LAG;
+        let lowest = db.stored(CHAIN).await.first().expect("lowest").number;
+        assert!(lowest <= finalized, "mined {mined}");
 
-    chain.anvil.reorg(FINALIZED_LAG).await;
-    match reader.poll().await {
-        Err(ReaderError::FinalizedBlockReplaced { finalized, .. }) => {
-            assert_eq!(finalized, deployed);
-        }
-        other => panic!("expected the reader to stop, got {other:?}"),
+        chain.anvil.reorg(FINALIZED_LAG).await;
+        reader.poll().await.expect("poll");
+        let stored = db.stored(CHAIN).await;
+        assert_eq!(
+            stored.first().expect("lowest").number,
+            lowest,
+            "mined {mined}"
+        );
+        assert_eq!(stored, chain.blocks(lowest).await, "mined {mined}");
+        assert_eq!(
+            alerts.take_besides_emitter(emitter),
+            vec![],
+            "mined {mined}"
+        );
     }
-    assert_eq!(db.stored(CHAIN).await, before);
-    let raised = alerts.take_besides_emitter(emitter);
-    assert_eq!(raised.len(), 1, "{raised:?}");
-    assert_eq!(raised[0].name, "finalized_block_replaced");
 }
 
 /// A provider whose finalized call answers null has no finalized block to give, which fails it
@@ -162,6 +169,9 @@ async fn a_provider_that_fails_the_finalized_call_holds_the_recovery_back() {
     assert_eq!(db.stored(CHAIN).await, before);
 }
 
+/// The primary's finalized block is replaced, and the secondary's lies below the split point: the
+/// walk-back goes down to the lower one and recovers. The first poll prunes below that block too,
+/// so the walk-back finds the split point above the lowest stored block.
 #[tokio::test]
 async fn the_walk_back_goes_down_to_the_lower_of_the_two_finalized_blocks() {
     let db = TestDb::new().await;
@@ -169,19 +179,53 @@ async fn the_walk_back_goes_down_to_the_lower_of_the_two_finalized_blocks() {
     let (emitter, deployed) = chain.anvil.deploy_emitter().await;
     db.add_contract(CHAIN, emitter, deployed).await;
     chain.anvil.mine(MINED).await;
-    let mut reader = db.start_reader(&chain).await.expect("start");
-    reader.poll().await.expect("poll");
-
-    // The primary's finalized block is replaced, the secondary's lies below the split point.
     let depth = FINALIZED_LAG + 3;
     let split = chain.anvil.head().await - depth;
     let lower = split - 1;
-    chain.anvil.reorg(depth).await;
     chain.secondary.rewrite(move |method, params, result| {
         if method == "eth_getBlockByNumber" && params[0] == json!("finalized") {
             result["number"] = json!(format!("{lower:#x}"));
         }
     });
+    let mut reader = db.start_reader(&chain).await.expect("start");
     reader.poll().await.expect("poll");
-    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
+    assert_eq!(
+        db.stored(CHAIN).await.first().expect("lowest").number,
+        lower
+    );
+
+    chain.anvil.reorg(depth).await;
+    reader.poll().await.expect("poll");
+    assert_eq!(db.stored(CHAIN).await, chain.blocks(lower).await);
+}
+
+/// A reader that catches up has stored one poll range, below the finalized block, and pruned
+/// nothing, as the database holds no block at the finalized number yet. A reorg then replaces the
+/// stored tip and every block above it: the split point lies below the finalized block, so the
+/// reader stops and keeps every stored block.
+#[tokio::test]
+async fn a_reorg_below_the_finalized_block_stops_a_reader_that_catches_up() {
+    let (alerts, _guard) = Alerts::catch();
+    let db = TestDb::new().await;
+    let chain = TestChain::start(CHAIN, SLOTS_IN_AN_EPOCH).await;
+    let (emitter, deployed) = chain.anvil.deploy_emitter().await;
+    db.add_contract(CHAIN, emitter, deployed).await;
+    chain.anvil.mine(MAX_BLOCKS_PER_POLL + MINED).await;
+    let mut reader = db.start_reader(&chain).await.expect("start");
+    reader.poll().await.expect("poll");
+    let before = db.stored(CHAIN).await;
+    let tip = before.last().expect("tip").number;
+    let head = chain.anvil.head().await;
+    assert!(tip < head - FINALIZED_LAG, "tip {tip}, head {head}");
+
+    chain.anvil.reorg(head - tip + 1).await;
+    let error = reader.poll().await.expect_err("the reader stops");
+    assert!(
+        matches!(error, ReaderError::FinalizedBlockReplaced { tip: kept, .. } if kept == tip),
+        "{error}"
+    );
+    assert_eq!(db.stored(CHAIN).await, before);
+    let raised = alerts.take_besides_emitter(emitter);
+    assert_eq!(raised.len(), 1, "{raised:?}");
+    assert_eq!(raised[0].name, "finalized_block_replaced");
 }

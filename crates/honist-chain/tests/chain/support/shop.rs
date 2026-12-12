@@ -5,7 +5,7 @@
 
 use alloy_primitives::B256;
 use honist_chain::ChainReader;
-use honist_checkout::{CheckoutDeployment, OrderTerms};
+use honist_checkout::{CheckoutDeployment, Deadline, OrderTerms};
 use honist_db::AppId;
 
 use super::alerts::Raised;
@@ -13,6 +13,15 @@ use super::anvil::FAR_FINALIZED;
 use super::checkout::{Checkout, Fake, Payment, Run, order_paid, paying_transfer};
 use super::orders::{Order, Record};
 use super::{CHAIN, TestChain, TestDb, poll_until_idle};
+
+/// anvil's slots in an epoch on a chain whose `safe` and `finalized` levels move: the safe block
+/// is the head minus `SAFE_LAG`, and the finalized block the head minus `FINALIZED_LAG`.
+pub const SLOTS_IN_AN_EPOCH: u64 = 2;
+pub const SAFE_LAG: u64 = SLOTS_IN_AN_EPOCH;
+pub const FINALIZED_LAG: u64 = 2 * SLOTS_IN_AN_EPOCH;
+/// How far after the newest block's time an order of [`Shop::order_due`] has its deadline: room
+/// for the blocks a test mines before it moves the chain's time past the deadline.
+pub const DUE_AFTER_SECONDS: u64 = 100;
 
 /// Which contract row orders are signed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +115,39 @@ impl Shop {
         self.db
             .create_order(self.app, self.row(), &self.deployment(), terms)
             .await
+    }
+
+    /// Opens a shop on a chain whose `safe` and `finalized` levels follow the head.
+    pub async fn open_moving(in_use: InUse) -> Self {
+        Self::open_with(in_use, SLOTS_IN_AN_EPOCH).await
+    }
+
+    /// New terms whose deadline is `DUE_AFTER_SECONDS` after the newest block's time.
+    pub async fn due_terms(&self) -> OrderTerms {
+        let anvil = &self.chain.anvil;
+        let newest = anvil.block(anvil.head().await).await;
+        let mut terms = self.terms().await;
+        terms.deadline = Deadline::from_unix_seconds(newest.time + DUE_AFTER_SECONDS);
+        terms
+    }
+
+    /// A new purchase of [`Shop::due_terms`].
+    pub async fn order_due(&self) -> Order {
+        let terms = self.due_terms().await;
+        self.order_for(&terms).await
+    }
+
+    /// Mines a block one second past `order`'s deadline, then `SAFE_LAG` more, so the safe block
+    /// is the first block past the deadline. Returns that block's number.
+    pub async fn pass_deadline(&self, order: &Order) -> u64 {
+        let anvil = &self.chain.anvil;
+        anvil
+            .set_next_block_time(order.terms.deadline.unix_seconds() + 1)
+            .await;
+        anvil.mine(1).await;
+        let late = anvil.head().await;
+        anvil.mine(SAFE_LAG).await;
+        late
     }
 
     /// Polls until a poll leaves nothing more to read.

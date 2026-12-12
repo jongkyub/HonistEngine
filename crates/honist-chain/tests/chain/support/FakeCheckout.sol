@@ -15,15 +15,25 @@ contract FakeCheckout {
         uint64 deadline
     );
 
+    /// The payer of each order id, as the real contract's `paidBy` holds it: the payer of the
+    /// first `OrderPaid` step of the id, or of its `SetPayer` step.
+    mapping(bytes16 orderId => address payer) public paidBy;
+
+    /// The fake is never retired, as the real contract is not before its signer retires it.
+    bool public constant retired = false;
+
     enum Kind {
         OrderPaid,
         Transfer,
-        RawLog
+        RawLog,
+        SetPayer
     }
 
-    /// One step of `run`. `OrderPaid` emits the event with the step's fields. `Transfer` calls
+    /// One step of `run`. `OrderPaid` emits the event with the step's fields and sets `paidBy`
+    /// of the order id to the step's payer when it holds none. `Transfer` calls
     /// `token.transferFrom(payer, receiver, amount)`. `RawLog` emits a log with topic `topic` and
-    /// data `data`.
+    /// data `data`. `SetPayer` sets `paidBy` of the order id to the step's payer and emits
+    /// nothing: a payer without a payment event.
     struct Step {
         Kind kind;
         bytes16 orderId;
@@ -40,7 +50,12 @@ contract FakeCheckout {
         for (uint256 i = 0; i < steps.length; i++) {
             Step calldata step = steps[i];
             if (step.kind == Kind.OrderPaid) {
+                if (paidBy[step.orderId] == address(0)) {
+                    paidBy[step.orderId] = step.payer;
+                }
                 emit OrderPaid(step.orderId, step.payer, step.receiver, step.token, step.amount, step.deadline);
+            } else if (step.kind == Kind.SetPayer) {
+                paidBy[step.orderId] = step.payer;
             } else if (step.kind == Kind.Transfer) {
                 (bool ok, bytes memory answer) = step.token.call(
                     abi.encodeWithSignature("transferFrom(address,address,uint256)", step.payer, step.receiver, step.amount)

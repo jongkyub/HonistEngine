@@ -107,7 +107,7 @@ The per-deployment contract that checks an order and moves tokens straight from 
 _Avoid_: payment contract, escrow
 
 **Retired** (retire):
-Said of a checkout contract that gets no new orders. The engine keeps reading its payments. The contract's retire switch, a one-way switch flipped with the signing key, makes every later payment on it revert. The contract emits an event when the switch is flipped, and the engine marks the contract retired and alerts the operator when it reads that event. A contract also becomes retired when a new contract goes into use in its place, or when the engine finds the switch already flipped at start. The operator flips it at once for a bug or a leaked key, and for a planned key rotation only after the contract's last deadline is finalized.
+Said of a checkout contract that gets no new orders. The engine keeps reading its payments. The contract's retire switch, a one-way switch flipped with the signing key, makes every later payment on it revert. The engine reads the switch at a safe block on every poll, and marks the contract retired and alerts the operator when both node providers show it flipped. A contract also becomes retired when a new contract goes into use in its place, or when the engine finds the switch already flipped at start. The operator flips it at once for a bug or a leaked key, and for a planned key rotation only after the contract's last deadline is finalized.
 _Avoid_: paused, deprecated, disabled
 
 **Signing key** (서명 키):

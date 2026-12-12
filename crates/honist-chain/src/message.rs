@@ -4,7 +4,7 @@
 //! and an amount is a decimal string, never a JSON number.
 
 use alloy_primitives::{Address, B256};
-use honist_order::OrderStatus;
+use honist_order::{ExpiryReason, OrderStatus};
 use serde_json::{Value, json};
 
 use crate::store::{OrderRow, RecordRow, status_to_db};
@@ -37,8 +37,12 @@ impl Payment {
 pub(crate) enum MessageData {
     /// `paid`: the payer.
     Paid { payer: Address },
+    /// `finalized`: the payer.
+    Finalized { payer: Address },
     /// `reversed`: nothing.
     Reversed,
+    /// `expired`: why the order expired.
+    Expired { reason: ExpiryReason },
     /// `duplicate_payment`: the order's own payment record, then the second one.
     DuplicatePayment { first: Payment, second: Payment },
     /// `payment_held`: the record whose transaction holds no matching transfer.
@@ -50,7 +54,9 @@ impl MessageData {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::Paid { .. } => "paid",
+            Self::Finalized { .. } => "finalized",
             Self::Reversed => "reversed",
+            Self::Expired { .. } => "expired",
             Self::DuplicatePayment { .. } => "duplicate_payment",
             Self::PaymentHeld { .. } => "payment_held",
         }
@@ -58,8 +64,11 @@ impl MessageData {
 
     fn data(&self, order: Value) -> Value {
         match self {
-            Self::Paid { payer } => json!({"order": order, "payer": payer.to_checksum(None)}),
+            Self::Paid { payer } | Self::Finalized { payer } => {
+                json!({"order": order, "payer": payer.to_checksum(None)})
+            }
             Self::Reversed => json!({"order": order}),
+            Self::Expired { reason } => json!({"order": order, "reason": reason_label(*reason)}),
             Self::DuplicatePayment { first, second } => {
                 json!({"order": order, "payments": [first.json(), second.json()]})
             }
@@ -83,6 +92,14 @@ pub(crate) fn body(
         "data": data.data(snapshot(order, status, sequence)),
     })
     .to_string()
+}
+
+/// The `reason` of an `expired` message.
+const fn reason_label(reason: ExpiryReason) -> &'static str {
+    match reason {
+        ExpiryReason::Deadline => "deadline",
+        ExpiryReason::OrderIdUsed => "order_id_used",
+    }
 }
 
 /// The order snapshot: what the order is after the change the message reports.

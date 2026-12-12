@@ -148,8 +148,8 @@ async fn a_dropped_payment_for_an_unknown_order_id_never_pays_the_order() {
 }
 
 /// A payment of the order's id on the order's own contract with other terms is the order id used
-/// with other terms, which unit U8 decides: the record is kept, not applied, and the order does
-/// not change, however many polls follow.
+/// with other terms. While its block lies above the usable safe block, here for ever, the record
+/// is kept, not applied, and the order does not change, however many polls follow.
 #[tokio::test]
 async fn a_payment_of_the_order_id_with_other_terms_changes_nothing() {
     let (alerts, _guard) = Alerts::catch();
@@ -209,17 +209,26 @@ async fn a_known_order_id_on_another_checkout_contract_alerts_and_changes_nothin
 
 /// A checkout contract's log that is neither a readable `OrderPaid` nor a `Retired` log is stored
 /// as no payment record and alerts once, with the block's fingerprint stored as usual. A
-/// `Retired` log is stored as no record and raises no alert.
+/// `Retired` log is stored as no record, with no alert, and leaves its row as it is: the reader
+/// reads the retired state from the contract at the safe level.
 #[tokio::test]
 async fn a_checkout_log_that_is_no_readable_payment_alerts_and_stores_no_record() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Fake).await;
     let cases = [
-        ("an OrderPaid log without its data", ORDER_PAID_TOPIC0, true),
-        ("a log of another event", B256::repeat_byte(0xab), true),
-        ("a Retired log", RETIRED_TOPIC0, false),
+        (
+            "an OrderPaid log without its data",
+            ORDER_PAID_TOPIC0,
+            Some("unreadable_checkout_log"),
+        ),
+        (
+            "a log of another event",
+            B256::repeat_byte(0xab),
+            Some("unreadable_checkout_log"),
+        ),
+        ("a Retired log", RETIRED_TOPIC0, None),
     ];
-    for (name, topic, alerts_once) in cases {
+    for (name, topic, alert) in cases {
         let run = shop
             .fake
             .run(&shop.chain.anvil, vec![raw_log(topic, Vec::new())])
@@ -234,17 +243,16 @@ async fn a_checkout_log_that_is_no_readable_payment_alerts_and_stores_no_record(
             "{name}"
         );
         let raised = alerts.take();
-        if alerts_once {
-            assert_eq!(names(&raised), vec!["unreadable_checkout_log"], "{name}");
+        assert_eq!(names(&raised), Vec::from_iter(alert), "{name}");
+        if alert.is_some() {
             assert_eq!(raised[0].field("number"), run.block.to_string(), "{name}");
             assert_eq!(
                 raised[0].field("contract"),
                 shop.fake.address.to_string(),
                 "{name}"
             );
-        } else {
-            assert_eq!(raised, vec![], "{name}");
         }
+        assert!(!shop.db.is_retired(shop.fake_row).await, "{name}");
     }
 }
 

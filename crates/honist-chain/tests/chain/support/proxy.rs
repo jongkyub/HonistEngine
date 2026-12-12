@@ -3,7 +3,7 @@
 //! answers, changes their requests, and counts them.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -87,11 +87,12 @@ impl Gate {
     }
 }
 
-/// One call the proxy received, as the reader sent it.
+/// One call the proxy received, as the reader sent it, and when it arrived.
 #[derive(Clone, Debug)]
 struct Call {
     method: String,
     params: Value,
+    at: Instant,
 }
 
 pub struct Proxy {
@@ -209,6 +210,17 @@ impl Proxy {
             .collect()
     }
 
+    /// When each call of `method` the proxy received arrived, with its params, in order.
+    pub fn timed_calls(&self, method: &str) -> Vec<(Instant, Value)> {
+        self.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|call| call.method == method)
+            .map(|call| (call.at, call.params.clone()))
+            .collect()
+    }
+
     /// Forgets the calls received so far.
     pub fn forget_calls(&self) {
         self.calls.lock().expect("calls").clear();
@@ -231,12 +243,14 @@ async fn forward(
     let mut request = sent.clone();
     let rewrite_request = shared.requests.lock().expect("requests").clone();
     {
+        let at = Instant::now();
         let mut calls = shared.calls.lock().expect("calls");
         for call in calls_of(&mut request) {
             let method = call["method"].as_str().unwrap_or_default().to_owned();
             calls.push(Call {
                 method: method.clone(),
                 params: call["params"].clone(),
+                at,
             });
             if let Some(rewrite) = &rewrite_request {
                 rewrite(&method, &mut call["params"]);

@@ -10,12 +10,14 @@ use tokio::process::{Child, Command};
 use url::Url;
 
 /// A log emitter: its runtime code copies the call data to memory and emits it as one log with
-/// the topic `EMITTER_TOPIC`, so each call makes a block with one log of the call's data.
+/// the topic `EMITTER_TOPIC`, so each call makes a block with one log of the call's data. Each
+/// call returns 32 zero bytes, so the reader's `retired()` read of an emitter row answers false.
 ///
-/// Init code: PUSH1 41, DUP1, PUSH1 9, PUSH0, CODECOPY, PUSH0, RETURN (returns the 41 bytes of
+/// Init code: PUSH1 46, DUP1, PUSH1 9, PUSH0, CODECOPY, PUSH0, RETURN (returns the 46 bytes of
 /// runtime code that follow its 9 bytes). Runtime code: CALLDATASIZE, PUSH0, PUSH0, CALLDATACOPY,
-/// PUSH32 topic, CALLDATASIZE, PUSH0, LOG1, STOP.
-const EMITTER_INIT: &str = "60298060095f395ff3";
+/// PUSH32 topic, CALLDATASIZE, PUSH0, LOG1, PUSH1 32, PUSH2 4096, RETURN (32 bytes of memory far
+/// above any call data, still zero).
+const EMITTER_INIT: &str = "602e8060095f395ff3";
 pub const EMITTER_TOPIC: B256 = B256::repeat_byte(0x7e);
 
 /// Finalized is the head minus twice this many blocks, so a large value keeps the finalized block
@@ -156,7 +158,7 @@ impl Anvil {
     /// Deploys a log emitter and returns its address and the block it was deployed in.
     pub async fn deploy_emitter(&self) -> (Address, u64) {
         let runtime = format!(
-            "365f5f377f{}365fa100",
+            "365f5f377f{}365fa16020611000f3",
             alloy_primitives::hex::encode(EMITTER_TOPIC)
         );
         let init = alloy_primitives::hex::decode(format!("{EMITTER_INIT}{runtime}")).expect("hex");

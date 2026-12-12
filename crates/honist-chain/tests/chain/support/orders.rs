@@ -15,8 +15,8 @@ pub const USER: &str = "user-1";
 pub const RECEIVING_USER: &str = "user-2";
 /// A signature's length. The database stores it and checks nothing in it.
 const SIGNATURE_LEN: usize = 65;
-/// The block number an order names as the newest stored block when it was created.
-const CREATED_BLOCK: i64 = 0;
+/// The block number a history row that [`TestDb::status_change`] writes names.
+const SEEDED_BLOCK: i64 = 0;
 
 /// An order as the reader leaves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub struct History {
     pub old_status: String,
     pub new_status: String,
     pub payment_record_id: Option<i64>,
+    /// The block a row not caused by a payment record names: the usable safe block of an expiry.
+    pub block_number: Option<i64>,
 }
 
 /// One message of an order.
@@ -74,6 +76,9 @@ type RecordRow = (
     bool,
     bool,
 );
+
+/// An `order_history` row: sequence, event, old and new status, payment record, block.
+type HistoryRow = (i64, String, String, String, Option<i64>, Option<i64>);
 
 /// One order the HTTP path created.
 #[derive(Clone, Copy, Debug)]
@@ -147,6 +152,22 @@ impl History {
             old_status: old_status.to_owned(),
             new_status: new_status.to_owned(),
             payment_record_id: Some(payment_record_id),
+            block_number: None,
+        }
+    }
+
+    /// A row caused by block `block` rather than a payment record.
+    pub fn at_block(
+        sequence: i64,
+        event: &str,
+        old_status: &str,
+        new_status: &str,
+        block: u64,
+    ) -> Self {
+        Self {
+            payment_record_id: None,
+            block_number: Some(i64::try_from(block).expect("block")),
+            ..Self::new(sequence, event, old_status, new_status, 0)
         }
     }
 }
@@ -233,6 +254,14 @@ impl TestDb {
                 .fetch_one(&self.superuser)
                 .await
                 .expect("token row");
+        // The HTTP path names the chain's highest stored block, where the second fetch starts.
+        let created_block: i64 = sqlx::query_scalar(
+            "SELECT coalesce(max(number), 0) FROM block_fingerprints WHERE chain_id = $1",
+        )
+        .bind(Db(deployment.chain_id))
+        .fetch_one(&self.superuser)
+        .await
+        .expect("stored tip");
         let request_id = Uuid::now_v7();
         let terms_digest = deployment.terms_digest(terms);
         let mut tx = self.http.begin(app).await.expect("begin");
@@ -262,7 +291,7 @@ impl TestDb {
         .bind(Db(B256::from(alloy_primitives::keccak256(
             request_id.as_bytes(),
         ))))
-        .bind(CREATED_BLOCK)
+        .bind(created_block)
         .execute(&mut *tx)
         .await
         .expect("order");
@@ -298,8 +327,9 @@ impl TestDb {
 
     /// The order's history rows, in sequence order.
     pub async fn history(&self, id: OrderId) -> Vec<History> {
-        let rows: Vec<(i64, String, String, String, Option<i64>)> = sqlx::query_as(
-            "SELECT sequence, event::text, old_status::text, new_status::text, payment_record_id \
+        let rows: Vec<HistoryRow> = sqlx::query_as(
+            "SELECT sequence, event::text, old_status::text, new_status::text, payment_record_id, \
+                 block_number \
              FROM order_history WHERE order_id = $1 ORDER BY sequence",
         )
         .bind(Db(id))
@@ -308,12 +338,15 @@ impl TestDb {
         .expect("history");
         rows.into_iter()
             .map(
-                |(sequence, event, old_status, new_status, payment_record_id)| History {
-                    sequence,
-                    event,
-                    old_status,
-                    new_status,
-                    payment_record_id,
+                |(sequence, event, old_status, new_status, payment_record_id, block_number)| {
+                    History {
+                        sequence,
+                        event,
+                        old_status,
+                        new_status,
+                        payment_record_id,
+                        block_number,
+                    }
                 },
             )
             .collect()
@@ -429,7 +462,7 @@ impl TestDb {
         .bind(&old_status)
         .bind(status)
         .bind(record)
-        .bind(CREATED_BLOCK)
+        .bind(SEEDED_BLOCK)
         .execute(&mut *tx)
         .await
         .expect("history");
@@ -446,6 +479,67 @@ impl TestDb {
         .await
         .expect("message");
         tx
+    }
+
+    /// Moves paid `order` back to waiting as another session would, as the superuser: drops the
+    /// payment record it points at, then writes the update, its history row, and its `reversed`
+    /// message.
+    pub async fn reverse(&self, order: OrderId) {
+        let mut tx = self.superuser.begin().await.expect("begin");
+        let (app, sequence, record): (Db<AppId>, i64, i64) = sqlx::query_as(
+            "SELECT app_id, sequence + 1, payment_record_id FROM orders WHERE id = $1",
+        )
+        .bind(Db(order))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("paid order");
+        sqlx::query("UPDATE payment_records SET dropped_at = now() WHERE id = $1")
+            .bind(record)
+            .execute(&mut *tx)
+            .await
+            .expect("drop");
+        sqlx::query(
+            "UPDATE orders SET status = 'waiting', sequence = $2, payment_record_id = NULL, \
+                 payer = NULL WHERE id = $1",
+        )
+        .bind(Db(order))
+        .bind(sequence)
+        .execute(&mut *tx)
+        .await
+        .expect("reverse");
+        sqlx::query(
+            "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
+                 new_status, payment_record_id) \
+             VALUES ($1, $2, $3, 'status_change', 'paid', 'waiting', $4)",
+        )
+        .bind(Db(app.0))
+        .bind(Db(order))
+        .bind(sequence)
+        .bind(record)
+        .execute(&mut *tx)
+        .await
+        .expect("history");
+        sqlx::query(
+            "INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
+             VALUES ($1, $2, $3, $4, 'reversed', '{}')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(Db(app.0))
+        .bind(Db(order))
+        .bind(sequence)
+        .execute(&mut *tx)
+        .await
+        .expect("message");
+        tx.commit().await.expect("commit");
+    }
+
+    /// Whether checkout contract row `contract` is marked retired.
+    pub async fn is_retired(&self, contract: i64) -> bool {
+        sqlx::query_scalar("SELECT retired_at IS NOT NULL FROM checkout_contracts WHERE id = $1")
+            .bind(contract)
+            .fetch_one(&self.superuser)
+            .await
+            .expect("checkout contract")
     }
 
     /// Marks payment record `record` not applied, as a reader that stored it and stopped before

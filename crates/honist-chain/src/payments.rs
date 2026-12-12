@@ -33,17 +33,26 @@ pub(crate) struct NewRecord {
     pub transfer: Option<u64>,
 }
 
-/// The payment records of `block`: one per `OrderPaid` log that a checkout contract row of
-/// `checkouts` emitted, decoded with that row's deployment, each with its matching transfer. A log
-/// of a checkout contract row that is not a `Retired` log and gives no record raises an alert in
-/// the second list. A `Retired` log is left for unit U8, and a token's log is a transfer or nothing.
-pub(crate) fn block_records(
+/// What the checkout contract logs of one block give.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockLogs {
+    /// One payment record per `OrderPaid` log, in log order.
+    pub records: Vec<NewRecord>,
+    /// An alert per checkout contract log that is neither an `OrderPaid` log nor a `Retired` log.
+    pub unreadable: Vec<Alert>,
+}
+
+/// What the logs of `block` that a checkout contract row of `checkouts` emitted give: a payment
+/// record per `OrderPaid` log, decoded with that row's deployment, each with its matching
+/// transfer. A `Retired` log gives nothing: the reader reads a contract's retired state from the
+/// contract at the usable safe block. Any other checkout contract log raises an alert. A token's
+/// log is a transfer or nothing.
+pub(crate) fn block_logs(
     chain: ChainId,
     block: &BlockFacts,
     checkouts: &[CheckoutRow],
-) -> (Vec<NewRecord>, Vec<Alert>) {
-    let mut records: Vec<NewRecord> = Vec::new();
-    let mut alerts = Vec::new();
+) -> BlockLogs {
+    let mut found = BlockLogs::default();
     for log in &block.logs {
         let Some(row) = checkouts
             .iter()
@@ -72,9 +81,9 @@ pub(crate) fn block_records(
                     log.transaction_hash,
                     log.log_index,
                     &payment,
-                    &records,
+                    &found.records,
                 );
-                records.push(NewRecord {
+                found.records.push(NewRecord {
                     contract_id: row.id,
                     transaction: log.transaction_hash,
                     log_index: log.log_index,
@@ -83,7 +92,7 @@ pub(crate) fn block_records(
                     transfer,
                 });
             }
-            Err(reason) => alerts.push(Alert::UnreadableCheckoutLog {
+            Err(reason) => found.unreadable.push(Alert::UnreadableCheckoutLog {
                 chain,
                 number: block.number,
                 log_index: log.log_index,
@@ -92,7 +101,7 @@ pub(crate) fn block_records(
             }),
         }
     }
-    (records, alerts)
+    found
 }
 
 /// The log index of the transfer that pays a payment: the first `Transfer` log of `logs` in the
@@ -137,13 +146,19 @@ fn alloy_log(log: &ChainLog) -> alloy_primitives::Log {
     alloy_primitives::Log::new_unchecked(log.address, log.topics.clone(), log.data.clone())
 }
 
-/// The facts of the order status grid that a payment record makes: a, b, f, and g.
+/// The facts of the order status grid that a payment record makes: a, b, d, e, f, and g.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PaymentFact {
     /// a: a matching payment record appears.
     Matching,
     /// b: the order's payment record is dropped and none other matches.
     Dropped,
+    /// d: a live record of the order's own checkout contract, in a block at or below the usable
+    /// safe block, carries the order's id with other terms.
+    OrderIdUsed,
+    /// e: both providers return the hash of the block of the order's payment record at that
+    /// block's number, which is at or below the lower `finalized` number.
+    Finalized,
     /// f: a second matching payment record appears while the order points at `first`.
     Second { first: RecordRow },
     /// g: a live record carries the order's terms without the matching transfer.
@@ -155,6 +170,8 @@ impl PaymentFact {
         match self {
             Self::Matching => ChainFact::MatchingPayment,
             Self::Dropped => ChainFact::PaymentDropped,
+            Self::OrderIdUsed => ChainFact::OrderIdUsed,
+            Self::Finalized => ChainFact::PaymentFinalized,
             Self::Second { .. } => ChainFact::SecondMatchingPayment,
             Self::Held => ChainFact::HeldPayment,
         }
@@ -169,8 +186,9 @@ pub(crate) enum Meaning<'a> {
     UnknownOrder,
     /// The order was signed for another checkout contract: an alert and no change.
     OtherContract(&'a OrderRow),
-    /// The order's own contract with other terms: the order id used with other terms, which the
-    /// safe level decides (unit U8). The record stays not applied.
+    /// The order's own contract with other terms: the order id used with other terms. The record
+    /// stays not applied until its block is at or below the usable safe block, where the step of
+    /// fact d applies it.
     OtherTerms,
     /// The record carries the order's terms, and makes this fact of the grid.
     Fact(&'a OrderRow, PaymentFact),
@@ -342,14 +360,15 @@ mod tests {
     }
 
     /// One block with, in log order: a token transfer before the payment, the payment, a log of
-    /// an address that is no checkout contract row, a `Retired` log, a log of another event, an
-    /// `OrderPaid` log with amount 0, an `OrderPaid` log with a byte too many, and the transfer
-    /// that pays the payment.
+    /// an address that is no checkout contract row, a `Retired` log, which gives nothing, a log of
+    /// another event, an `OrderPaid` log with amount 0, an `OrderPaid` log with a byte too many,
+    /// and the transfer that pays the payment.
     #[test]
     fn a_block_gives_one_record_per_order_paid_log_and_an_alert_per_other_checkout_log() {
         let checkouts = [CheckoutRow {
             id: CONTRACT_ID,
             deployment: payment().deployment,
+            deployed_block: 1,
         }];
         let stranger = ChainLog {
             address: OTHER,
@@ -381,7 +400,10 @@ mod tests {
                 paying(7),
             ],
         };
-        let (records, alerts) = block_records(CHAIN, &block, &checkouts);
+        let BlockLogs {
+            records,
+            unreadable: alerts,
+        } = block_logs(CHAIN, &block, &checkouts);
         assert_eq!(
             records,
             vec![NewRecord {

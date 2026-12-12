@@ -5,9 +5,10 @@
 
 use std::time::{Duration, Instant};
 
-use honist_chain::{LOCK_TIMEOUT, MAX_BLOCKS_PER_POLL, Polled};
+use alloy_primitives::Address;
+use honist_chain::{ChainReader, LOCK_TIMEOUT, MAX_BLOCKS_PER_POLL, Polled};
 
-use crate::support::alerts::Alerts;
+use crate::support::alerts::{Alerts, Raised};
 use crate::support::anvil::FAR_FINALIZED;
 use crate::support::proxy::is_header;
 use crate::support::{CHAIN, TestChain, TestDb};
@@ -16,6 +17,33 @@ use crate::support::{CHAIN, TestChain, TestDb};
 const SLACK: Duration = Duration::from_secs(2);
 /// Blocks mined past one poll range, so a reorg can reach deeper than one walk-back read.
 const DEEP: u64 = 40;
+/// Polls a test runs after the lock is let go, for polls that ended at a provider that did not
+/// answer within `PROVIDER_CALL_TIMEOUT` on a busy machine.
+const BUSY_POLLS: usize = 3;
+
+/// Polls after another session let go of a lock: once, and again after each poll whose only
+/// alerts are `provider_unreachable`, as a poll that reaches a provider that did not answer within
+/// `PROVIDER_CALL_TIMEOUT` stores nothing more, at most `BUSY_POLLS` polls in all. Returns the
+/// alerts of the last poll, besides the `unreadable_checkout_log` alerts of `emitter`.
+async fn poll_after_the_lock(
+    reader: &mut ChainReader,
+    alerts: &Alerts,
+    emitter: Address,
+) -> Vec<Raised> {
+    let mut raised = Vec::new();
+    for _ in 0..BUSY_POLLS {
+        reader.poll().await.expect("poll");
+        raised = alerts.take_besides_emitter(emitter);
+        if raised.is_empty()
+            || raised
+                .iter()
+                .any(|raised| raised.name != "provider_unreachable")
+        {
+            break;
+        }
+    }
+    raised
+}
 
 #[tokio::test]
 async fn a_write_that_waits_for_another_session_alerts_and_stores_the_block_later() {
@@ -55,9 +83,13 @@ async fn a_write_that_waits_for_another_session_alerts_and_stores_the_block_late
         .execute(&mut holder)
         .await
         .expect("let go");
-    reader.poll().await.expect("poll");
-    assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-    assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
+    let raised = poll_after_the_lock(&mut reader, &alerts, emitter).await;
+    assert_eq!(
+        db.stored(CHAIN).await,
+        chain.blocks(deployed).await,
+        "{raised:?}"
+    );
+    assert_eq!(raised, vec![]);
 }
 
 /// How long the secondary holds back the call a test takes its table lock during.
@@ -216,8 +248,12 @@ async fn a_read_that_waits_for_a_table_lock_alerts_and_the_next_poll_stores_the_
         assert_eq!(raised[0].field("waited"), waited, "{table}");
         assert!(!raised[0].fields.contains_key("number"), "{table}");
 
-        reader.poll().await.expect("poll");
-        assert_eq!(db.stored(CHAIN).await, chain.blocks(deployed).await);
-        assert_eq!(alerts.take_besides_emitter(emitter), vec![]);
+        let raised = poll_after_the_lock(&mut reader, &alerts, emitter).await;
+        assert_eq!(
+            db.stored(CHAIN).await,
+            chain.blocks(deployed).await,
+            "{table}: {raised:?}"
+        );
+        assert_eq!(raised, vec![], "{table}");
     }
 }

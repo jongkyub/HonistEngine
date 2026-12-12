@@ -1,6 +1,10 @@
 //! The chain reader: one per chain, holding the chain's lock on a connection of its own, storing
 //! the fingerprint of every block both providers agree on with the block's payment records and
-//! the order changes they cause, and recovering from reorgs.
+//! the order changes they cause, recovering from reorgs, and running the steps at the `safe` and
+//! the `finalized` level (`levels`).
+
+mod levels;
+mod recheck;
 
 use std::future::Future;
 
@@ -12,8 +16,10 @@ use sqlx::PgConnection;
 use crate::alert::{Alert, Waited, raise};
 use crate::facts::{BlockFacts, agree};
 use crate::orders::{self, FinalizedDrop, Pending};
-use crate::provider::{Endpoints, Pair, Provider, ProviderError, ProviderName};
-use crate::store::{self, CHECK_START, CheckPosition, Contracts, Tip};
+use crate::provider::{Endpoints, Levels, Pair, Provider, ProviderError, ProviderName};
+use crate::store::{
+    self, CHECK_START, CheckPosition, Contracts, EXPIRY_START, ExpiryPosition, Tip,
+};
 use crate::{DATABASE_STEP_TIMEOUT, MAX_BLOCKS_PER_POLL, MAX_RECORDS_PER_CHECK, POLL_INTERVAL};
 
 /// Reads one chain. While it lives, no other reader of the chain can start.
@@ -29,6 +35,33 @@ pub struct ChainReader {
     disagreed: Vec<u64>,
     /// Where the next check of every poll goes on from.
     checked: CheckPosition,
+    /// Where the next expiry step goes on from.
+    expiry_from: ExpiryPosition,
+    /// Where the next finality step goes on from.
+    finality_from: CheckPosition,
+    /// The current poll's read of the two levels.
+    levels: LevelRead,
+    /// The stored blocks whose log answer may lack a payment, which the reader asks for again.
+    rechecks: recheck::Rechecks,
+}
+
+/// The read of the `safe` and the `finalized` level, made once per poll, at its first use.
+#[derive(Clone, Copy, Debug)]
+enum LevelRead {
+    NotRead,
+    /// A provider failed, and its alert is raised: nothing at either level in this poll.
+    Failed,
+    /// Each provider's numbers.
+    Read(Pair<Levels>),
+}
+
+/// The lower of the two providers' numbers for each level, so one provider alone cannot raise a
+/// level.
+fn lower(read: Pair<Levels>) -> Levels {
+    Levels {
+        safe: read.primary.safe.min(read.secondary.safe),
+        finalized: read.primary.finalized.min(read.secondary.finalized),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -72,6 +105,16 @@ pub enum ReaderError {
     )]
     FinalizedPaymentReplaced { chain: u64, orders: Vec<OrderId> },
     #[error(
+        "chain {chain}: both providers return another hash than the stored one for block \
+         {number}, which holds a paid order's payment record and lies at or below the finalized \
+         block {finalized}; the reader finalized nothing and stopped"
+    )]
+    PaymentBlockReplaced {
+        chain: u64,
+        number: u64,
+        finalized: u64,
+    },
+    #[error(
         "chain {chain}: a database step ({waited}) did not end within {DATABASE_STEP_TIMEOUT:?}; \
          the reader closed its connection and stopped"
     )]
@@ -97,10 +140,12 @@ pub enum Polled {
     Behind,
 }
 
-/// What one poll did: what it leaves for the next poll, and how many blocks it stored.
+/// What one poll did: what it leaves for the next poll, how many blocks it stored, and the number
+/// of the last one.
 struct Progress {
     polled: Polled,
     stored: usize,
+    last: Option<u64>,
 }
 
 impl Progress {
@@ -108,6 +153,7 @@ impl Progress {
     const NONE: Self = Self {
         polled: Polled::Idle,
         stored: 0,
+        last: None,
     };
 
     /// A poll that stored `blocks` of a read that ended at `to`, below or at the lower head
@@ -122,6 +168,7 @@ impl Progress {
                 Polled::Idle
             },
             stored: blocks.len(),
+            last: blocks.last().map(|block| block.number),
         }
     }
 }
@@ -268,6 +315,10 @@ impl ChainReader {
             providers,
             disagreed: Vec::new(),
             checked: CHECK_START,
+            expiry_from: EXPIRY_START,
+            finality_from: CHECK_START,
+            levels: LevelRead::NotRead,
+            rechecks: recheck::Rechecks::default(),
         })
     }
 
@@ -307,8 +358,14 @@ impl ChainReader {
     /// poll ends without an alert and leaves `Polled::Behind`, so the next poll reads the blocks
     /// again with the new rows. A row that commits after that read can carry only orders signed
     /// after it, whose payments lie in blocks produced after the blocks the poll had read by then.
+    ///
+    /// After the blocks, the poll asks again for the logs of the stored blocks whose log answer may
+    /// lack a payment and whose next delay of `LOG_RECHECK_DELAYS` has passed. Then it runs the
+    /// steps at the `safe` and the `finalized` level: the order id used with other terms, the
+    /// expiry for the deadline, the mark of a retired checkout contract, finality, and the prune.
     pub async fn poll(&mut self) -> Result<Polled, ReaderError> {
         self.disagreed.clear();
+        self.levels = LevelRead::NotRead;
         match self.poll_once().await {
             Ok(polled) => Ok(polled),
             Err(Stop::Waited(statement)) => {
@@ -383,7 +440,28 @@ impl ChainReader {
                 secondary_head: heads.secondary,
             });
         }
+        self.recheck(&contracts).await?;
+        let highest = progress.last.or(tip.map(|tip| tip.number));
+        self.settle(&contracts, highest).await?;
         Ok(progress.polled)
+    }
+
+    /// Each provider's numbers for the `safe` and the `finalized` level, read once per poll at its
+    /// first use. `None` when a provider failed this poll's read, whose alert it raised then.
+    async fn read_levels(&mut self) -> Option<Pair<Levels>> {
+        match self.levels {
+            LevelRead::Read(read) => return Some(read),
+            LevelRead::Failed => return None,
+            LevelRead::NotRead => {}
+        }
+        let read = self.both(Provider::levels).await;
+        self.levels = read.map_or(LevelRead::Failed, LevelRead::Read);
+        read
+    }
+
+    /// The [`lower`] of the two providers' numbers for each level, read once per poll.
+    async fn levels(&mut self) -> Option<Levels> {
+        self.read_levels().await.map(lower)
     }
 
     /// The check of every poll: applies at most `MAX_RECORDS_PER_CHECK` live payment records that
@@ -488,8 +566,9 @@ impl ChainReader {
     }
 
     /// Stores the leading blocks of `blocks` that each name the block before them, the first
-    /// `parent`, as their parent, each in a transaction of its own, in order. The next poll reads
-    /// the first block that does not again.
+    /// `parent`, as their parent, each in a transaction of its own, in order, and remembers each
+    /// whose log answer may lack a payment for a recheck. The next poll reads the first block it
+    /// did not store again.
     async fn store_new(
         &mut self,
         blocks: Vec<BlockFacts>,
@@ -500,8 +579,9 @@ impl ChainReader {
     ) -> Result<Progress, Stop> {
         let blocks = linked(blocks, parent);
         for block in &blocks {
-            self.write(None, std::slice::from_ref(block), contracts, block.number)
-                .await?;
+            let stored = std::slice::from_ref(block);
+            self.write(None, stored, contracts, block.number).await?;
+            self.remember(stored, contracts);
         }
         Ok(Progress::stored(&blocks, to, head))
     }
@@ -520,18 +600,19 @@ impl ChainReader {
         contracts: &Contracts,
     ) -> Result<Progress, Stop> {
         let chain = self.chain;
-        let Some(finalized) = self.both(Provider::finalized).await else {
+        let Some(Levels { finalized, .. }) = self.levels().await else {
             return Ok(Progress::NONE);
         };
-        let finalized = finalized.primary.min(finalized.secondary);
         let lowest = self
             .step(Waited::StoredBlocks, async |conn| {
                 store::lowest(conn, chain).await
             })
             .await?
             .unwrap_or(tip.number);
-        // The walk-back never goes to or below the finalized block.
-        let floor = lowest.max(finalized.saturating_add(1));
+        // The walk-back never goes below the finalized block. Both providers returning the stored
+        // hash at the finalized number make it the split point. Another hash there stops the
+        // reader, as no split point is left above it.
+        let floor = lowest.max(finalized);
         // The first height the new chain replaces, and the hash its block names as parent.
         let (start, parent) = match self.split_point(replaced, floor).await? {
             Walk::Split(split) => (split.number + 1, Some(split.hash)),
@@ -560,6 +641,7 @@ impl ChainReader {
         let new_chain = linked(self.agreed(views), parent);
         self.write(Some(start), &new_chain, contracts, start)
             .await?;
+        self.remember(&new_chain, contracts);
         Ok(Progress::stored(&new_chain, to, head))
     }
 
@@ -576,7 +658,19 @@ impl ChainReader {
                     store::hashes(conn, chain, low, high).await
                 })
                 .await?;
-            let Some(read) = self.both(|p| p.hashes(low, high)).await else {
+            let numbers: Vec<u64> = (low..=high).collect();
+            let asked = numbers.as_slice();
+            // The heights are of the one stored chain, so a height a provider failed interrupts
+            // the walk, as a failed batch does.
+            let Some(read) = self
+                .both(|p| async move {
+                    p.hashes(asked)
+                        .await?
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .await
+            else {
                 return Ok(Walk::Interrupted);
             };
             for (offset, stored) in stored.into_iter().enumerate().rev() {
@@ -719,16 +813,29 @@ impl ChainReader {
                     (ProviderName::Secondary, secondary.err()),
                 ] {
                     if let Some(error) = failed {
-                        raise(&Alert::ProviderUnreachable {
-                            chain: self.chain,
-                            provider,
-                            error: error.to_string(),
-                        });
+                        self.unreachable(provider, &error);
                     }
                 }
                 None
             }
         }
+    }
+
+    /// `provider`'s answer to one item of a batch whose items stand alone, or `None` after
+    /// `provider_unreachable` for an item the provider failed.
+    fn answered<T>(&self, provider: ProviderName, answer: Result<T, ProviderError>) -> Option<T> {
+        answer
+            .map_err(|error| self.unreachable(provider, &error))
+            .ok()
+    }
+
+    /// Raises `provider_unreachable` for `provider`'s `error`.
+    fn unreachable(&self, provider: ProviderName, error: &ProviderError) {
+        raise(&Alert::ProviderUnreachable {
+            chain: self.chain,
+            provider,
+            error: error.to_string(),
+        });
     }
 
     /// The blocks both providers agree on. A disagreement raises its alert.

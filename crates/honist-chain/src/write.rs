@@ -3,12 +3,46 @@
 //! history row, and the message that row calls for, in that order, in the caller's transaction.
 
 use alloy_primitives::Address;
-use honist_order::{Move, OrderStatus, Outcome, transition};
+use honist_order::{ChainFact, ExpiryReason, Move, OrderStatus, Outcome, transition};
 use sqlx::{Postgres, Transaction};
 
 use crate::message::{MessageData, Payment, body};
 use crate::payments::PaymentFact;
 use crate::store::{self, OrderRow, RecordRow};
+
+/// A fact of the grid, with what caused it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fact<'a> {
+    /// a, b, d, e, f, or g: a fact that payment record `.1` makes.
+    Payment(&'a PaymentFact, &'a RecordRow),
+    /// c: the order's deadline does not admit the time of the usable safe block `block`.
+    DeadlinePassed { block: u64 },
+}
+
+impl Fact<'_> {
+    pub fn chain_fact(self) -> ChainFact {
+        match self {
+            Self::Payment(fact, _) => fact.chain_fact(),
+            Self::DeadlinePassed { .. } => ChainFact::DeadlinePassedAtSafe,
+        }
+    }
+
+    /// What a history row of the fact names as its cause.
+    pub fn cause(self) -> Cause {
+        match self {
+            Self::Payment(_, record) => Cause::Record(record.id),
+            Self::DeadlinePassed { block } => Cause::Block(block),
+        }
+    }
+}
+
+/// What caused a history row: a payment record, or the block whose time the order's deadline does
+/// not admit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    Record(i64),
+    Block(u64),
+}
 
 /// The `order_history_event` of a history row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +92,7 @@ impl Change {
 pub(crate) enum FactAlert {
     DuplicatePayment,
     TokenTransferMissing,
+    OrderIdUsed,
     IllegalStatusEvent,
 }
 
@@ -70,27 +105,11 @@ pub(crate) struct Plan {
     pub stops: bool,
 }
 
-/// The history event `fact` writes when the grid allows it, which [`plan`]'s `recorded` is about.
-pub(crate) const fn event_of(fact: &PaymentFact) -> HistoryEvent {
-    match fact {
-        PaymentFact::Matching | PaymentFact::Dropped => HistoryEvent::StatusChange,
-        PaymentFact::Second { .. } => HistoryEvent::DuplicatePayment,
-        PaymentFact::Held => HistoryEvent::PaymentHeld,
-    }
-}
-
-/// What `fact` of payment record `record` does to an order in `status`, as
-/// `honist_order::transition` decides it, or `None` when the grid says no change. An illegal pair
-/// records the event, alerts, and keeps the status. `recorded` says whether the order's history
-/// already holds a row of [`event_of`]`(fact)` that `record` caused. An event that changes no
-/// status, a held payment or a second payment, is recorded and sent once per payment record, so
-/// with `recorded` it is no change. A status change is planned whatever `recorded` says.
-pub(crate) fn plan(
-    status: OrderStatus,
-    fact: &PaymentFact,
-    record: &RecordRow,
-    recorded: bool,
-) -> Option<Plan> {
+/// What `fact` does to an order in `status`, as `honist_order::transition` decides it, or `None`
+/// when the grid says no change. An illegal pair records the event, alerts, and keeps the status.
+/// The caller writes a plan whose event changes no status, an illegal event included, once per
+/// payment record and cell (see `store::recorded`).
+pub(crate) fn plan(status: OrderStatus, fact: Fact<'_>) -> Option<Plan> {
     let outcome = match transition(status, fact.chain_fact()) {
         Ok(outcome) => outcome,
         Err(illegal) => {
@@ -108,13 +127,13 @@ pub(crate) fn plan(
         Outcome::DuplicatePayment => HistoryEvent::DuplicatePayment,
         Outcome::PaymentHeld => HistoryEvent::PaymentHeld,
     };
-    if recorded && event != HistoryEvent::StatusChange {
-        return None;
-    }
     let pointer = match outcome {
-        Outcome::Move(Move::Paid) => Pointer::Set {
-            record: record.id,
-            payer: record.payer,
+        Outcome::Move(Move::Paid) => match fact {
+            Fact::Payment(_, record) => Pointer::Set {
+                record: record.id,
+                payer: record.payer,
+            },
+            Fact::DeadlinePassed { .. } => Pointer::Keep,
         },
         Outcome::Move(Move::Reversed) => Pointer::Clear,
         Outcome::Move(Move::Finalized | Move::Expired(_))
@@ -123,23 +142,45 @@ pub(crate) fn plan(
         | Outcome::DuplicatePayment
         | Outcome::PaymentHeld => Pointer::Keep,
     };
-    let data = match fact {
-        PaymentFact::Matching => MessageData::Paid {
-            payer: record.payer,
-        },
-        PaymentFact::Dropped => MessageData::Reversed,
-        PaymentFact::Second { first } => MessageData::DuplicatePayment {
-            first: Payment::of(first),
-            second: Payment::of(record),
-        },
-        PaymentFact::Held => MessageData::PaymentHeld {
-            payment: Payment::of(record),
-        },
-    };
-    let alert = match fact {
-        PaymentFact::Matching | PaymentFact::Dropped => None,
-        PaymentFact::Second { .. } => Some(FactAlert::DuplicatePayment),
-        PaymentFact::Held => Some(FactAlert::TokenTransferMissing),
+    let (data, alert) = match fact {
+        Fact::Payment(PaymentFact::Matching, record) => (
+            MessageData::Paid {
+                payer: record.payer,
+            },
+            None,
+        ),
+        Fact::Payment(PaymentFact::Dropped, _) => (MessageData::Reversed, None),
+        Fact::Payment(PaymentFact::Second { first }, record) => (
+            MessageData::DuplicatePayment {
+                first: Payment::of(first),
+                second: Payment::of(record),
+            },
+            Some(FactAlert::DuplicatePayment),
+        ),
+        Fact::Payment(PaymentFact::Held, record) => (
+            MessageData::PaymentHeld {
+                payment: Payment::of(record),
+            },
+            Some(FactAlert::TokenTransferMissing),
+        ),
+        Fact::Payment(PaymentFact::OrderIdUsed, _) => (
+            MessageData::Expired {
+                reason: ExpiryReason::OrderIdUsed,
+            },
+            Some(FactAlert::OrderIdUsed),
+        ),
+        Fact::Payment(PaymentFact::Finalized, record) => (
+            MessageData::Finalized {
+                payer: record.payer,
+            },
+            None,
+        ),
+        Fact::DeadlinePassed { .. } => (
+            MessageData::Expired {
+                reason: ExpiryReason::Deadline,
+            },
+            None,
+        ),
     };
     Some(Plan {
         change: Change {
@@ -153,16 +194,16 @@ pub(crate) fn plan(
     })
 }
 
-/// Writes `change` to `order`, caused by payment record `cause`: updates the order only while it
-/// still has the status and sequence `order` holds, then inserts the history row of that update,
-/// then the message the row calls for, in that order, in `tx`. When the update changes no row, it
-/// writes nothing and returns false. The database refuses every other order of these writes when
-/// the transaction commits.
+/// Writes `change` to `order`, caused by `cause`: updates the order only while it still has the
+/// status and sequence `order` holds, then inserts the history row of that update, then the
+/// message the row calls for, in that order, in `tx`. When the update changes no row, it writes
+/// nothing and returns false. The database refuses every other order of these writes when the
+/// transaction commits.
 pub(crate) async fn write(
     tx: &mut Transaction<'_, Postgres>,
     order: &OrderRow,
     change: &Change,
-    cause: i64,
+    cause: Cause,
 ) -> Result<bool, sqlx::Error> {
     let Some(sequence) = store::update_order(tx, order, change).await? else {
         return Ok(false);
@@ -233,11 +274,12 @@ mod tests {
         })
     }
 
-    /// Every cell of the grid for the facts a payment record makes, with what the write path
-    /// writes for it. Four of them no chain state reaches, because an order without a payment
-    /// record (waiting, expired) has no own record to drop and no first record for a second one.
+    /// Every cell of the grid, with what the write path writes for it. Some of them no chain
+    /// state reaches, such as a dropped own record of an order without a payment record (waiting,
+    /// expired); the transaction that meets them still records them.
     #[test]
-    fn each_cell_of_the_payment_facts_plans_what_the_grid_says() {
+    fn each_cell_of_the_grid_plans_what_the_grid_says() {
+        const SAFE_BLOCK: u64 = 12;
         let this = record(RECORD_ID, 0x22);
         let first = record(FIRST_ID, 0x11);
         let paid_pointer = Pointer::Set {
@@ -252,59 +294,96 @@ mod tests {
         let held = MessageData::PaymentHeld {
             payment: Payment::of(&this),
         };
-        let a = PaymentFact::Matching;
-        let b = PaymentFact::Dropped;
-        let f = PaymentFact::Second {
+        let finalized = MessageData::Finalized { payer: this.payer };
+        let deadline = MessageData::Expired {
+            reason: ExpiryReason::Deadline,
+        };
+        let id_used = MessageData::Expired {
+            reason: ExpiryReason::OrderIdUsed,
+        };
+        let a = Fact::Payment(&PaymentFact::Matching, &this);
+        let b = Fact::Payment(&PaymentFact::Dropped, &this);
+        let c = Fact::DeadlinePassed { block: SAFE_BLOCK };
+        let d = Fact::Payment(&PaymentFact::OrderIdUsed, &this);
+        let e = Fact::Payment(&PaymentFact::Finalized, &this);
+        let second = PaymentFact::Second {
             first: first.clone(),
         };
-        let g = PaymentFact::Held;
+        let f = Fact::Payment(&second, &this);
+        let g = Fact::Payment(&PaymentFact::Held, &this);
         let moved = HistoryEvent::StatusChange;
         let duplicate_event = HistoryEvent::DuplicatePayment;
         let held_event = HistoryEvent::PaymentHeld;
+        let id_used_in = |status| {
+            Some(Plan {
+                change: Change::record_only(HistoryEvent::OrderIdUsed, status),
+                alert: Some(FactAlert::OrderIdUsed),
+                stops: false,
+            })
+        };
         let cells = [
-            (Waiting, &a, change(moved, Paid, paid_pointer, paid.clone())),
-            (Waiting, &b, illegal(Waiting, false)),
-            (Waiting, &f, illegal(Waiting, false)),
+            (Waiting, a, change(moved, Paid, paid_pointer, paid.clone())),
+            (Waiting, b, illegal(Waiting, false)),
+            (Waiting, c, change(moved, Expired, Pointer::Keep, deadline)),
             (
                 Waiting,
-                &g,
+                d,
+                alerting(
+                    change(moved, Expired, Pointer::Keep, id_used),
+                    FactAlert::OrderIdUsed,
+                ),
+            ),
+            (Waiting, e, illegal(Waiting, false)),
+            (Waiting, f, illegal(Waiting, false)),
+            (
+                Waiting,
+                g,
                 alerting(
                     change(held_event, Waiting, Pointer::Keep, held.clone()),
                     FactAlert::TokenTransferMissing,
                 ),
             ),
-            (Paid, &a, None),
+            (Paid, a, None),
             (
                 Paid,
-                &b,
+                b,
                 change(moved, Waiting, Pointer::Clear, MessageData::Reversed),
             ),
+            (Paid, c, None),
+            (Paid, d, id_used_in(Paid)),
+            (Paid, e, change(moved, Finalized, Pointer::Keep, finalized)),
             (
                 Paid,
-                &f,
+                f,
                 alerting(
                     change(duplicate_event, Paid, Pointer::Keep, duplicate.clone()),
                     FactAlert::DuplicatePayment,
                 ),
             ),
-            (Paid, &g, illegal(Paid, false)),
-            (Finalized, &a, None),
-            (Finalized, &b, illegal(Finalized, true)),
+            (Paid, g, illegal(Paid, false)),
+            (Finalized, a, None),
+            (Finalized, b, illegal(Finalized, true)),
+            (Finalized, c, None),
+            (Finalized, d, id_used_in(Finalized)),
+            (Finalized, e, None),
             (
                 Finalized,
-                &f,
+                f,
                 alerting(
                     change(duplicate_event, Finalized, Pointer::Keep, duplicate),
                     FactAlert::DuplicatePayment,
                 ),
             ),
-            (Finalized, &g, illegal(Finalized, false)),
-            (Expired, &a, change(moved, Paid, paid_pointer, paid)),
-            (Expired, &b, illegal(Expired, false)),
-            (Expired, &f, illegal(Expired, false)),
+            (Finalized, g, illegal(Finalized, false)),
+            (Expired, a, change(moved, Paid, paid_pointer, paid)),
+            (Expired, b, illegal(Expired, false)),
+            (Expired, c, None),
+            (Expired, d, id_used_in(Expired)),
+            (Expired, e, illegal(Expired, false)),
+            (Expired, f, illegal(Expired, false)),
             (
                 Expired,
-                &g,
+                g,
                 alerting(
                     change(held_event, Expired, Pointer::Keep, held),
                     FactAlert::TokenTransferMissing,
@@ -312,32 +391,9 @@ mod tests {
             ),
         ];
         for (status, fact, expected) in cells {
-            assert_eq!(
-                plan(status, fact, &this, false),
-                expected,
-                "{status:?} {fact:?}"
-            );
-            // The once-per-record read looks for the event the cell writes.
-            if let Some(event) = expected
-                .as_ref()
-                .map(|plan| plan.change.event)
-                .filter(|event| *event != HistoryEvent::Illegal)
-            {
-                assert_eq!(event_of(fact), event, "{status:?} {fact:?}");
-            }
-            // A held payment or a second payment already in the history is no change. Every other
-            // cell, a status change or an illegal pair, plans the same again.
-            let again = expected.filter(|plan| {
-                !matches!(
-                    plan.change.event,
-                    HistoryEvent::DuplicatePayment | HistoryEvent::PaymentHeld
-                )
-            });
-            assert_eq!(
-                plan(status, fact, &this, true),
-                again,
-                "{status:?} {fact:?}"
-            );
+            assert_eq!(plan(status, fact), expected, "{status:?} {fact:?}");
         }
+        assert_eq!(a.cause(), Cause::Record(RECORD_ID));
+        assert_eq!(c.cause(), Cause::Block(SAFE_BLOCK));
     }
 }
