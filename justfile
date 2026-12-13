@@ -1,4 +1,4 @@
-check: check-rust check-contracts check-vectors check-pages
+check: check-rust check-contracts check-vectors check-pages check-checkout-page
 
 # Downloads the contracts' pinned dependencies and checks them against contracts/soldeer.lock.
 [working-directory: 'contracts']
@@ -82,10 +82,19 @@ check-contracts:
 check-contract-mutants:
     python3 -I contracts/test/mutate.py
 
-# Reruns test-vectors/generate.sh and fails when its output differs from test-vectors/checkout.json.
-# It runs on a copy, because generate.sh rewrites the checkout.json next to it, and a check that
-# rewrote the file would pass on its second run.
-[doc('Fails when rerunning test-vectors/generate.sh changes test-vectors/checkout.json')]
+# The checkout page's script tests (checkout-page/test) under Node's own test runner: keccak, the
+# ABI encoding against test-vectors/checkout-page.json, the permit domain, the decimal amount, the node
+# batch, and the choice of payment method. Needs Node 20 or later on PATH. The browser tests of the
+# page run in `check-rust`, with the API tests.
+[doc('Runs the checkout page script tests under Node')]
+[working-directory: 'checkout-page']
+check-checkout-page:
+    node --test test/
+
+# Reruns test-vectors/generate.sh and fails when its output differs from test-vectors/checkout.json
+# or test-vectors/checkout-page.json. It runs on a copy, because generate.sh rewrites the files next
+# to it, and a check that rewrote the files would pass on its second run.
+[doc('Fails when rerunning test-vectors/generate.sh changes test-vectors/checkout.json or checkout-page.json')]
 check-vectors:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -94,6 +103,7 @@ check-vectors:
     cp test-vectors/generate.sh test-vectors/checkout.inputs.json "$copy"
     "$copy/generate.sh" >/dev/null
     diff -u test-vectors/checkout.json "$copy/checkout.json"
+    diff -u test-vectors/checkout-page.json "$copy/checkout-page.json"
 
 # Signs the test-vector digests through a real AWS KMS key, checks every signature through
 # `OrderSigner`, and prints the median and slowest time of 21 signing calls. Needs

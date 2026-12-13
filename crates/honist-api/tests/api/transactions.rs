@@ -12,12 +12,14 @@ use honist_api::link_page;
 use honist_api::payout_page::{
     DEFAULT_PAGE_LIFETIME, MESSAGE_PATH, PROOF_PATH, start_payout_change, start_registration,
 };
-use honist_db::AppId;
+use honist_db::{AppId, HTTP_ROLE};
 use honist_dispatch::WebhookSecretKey;
 use serde_json::json;
+use sqlx::AssertSqlSafe;
 use uuid::Uuid;
 
 use crate::chain::sign;
+use crate::checkout_page::{order_path, receiver_path};
 use crate::link_pages::{self, open};
 use crate::sends::send_body;
 use crate::support::{
@@ -296,6 +298,53 @@ async fn every_page_route_ends_its_transactions_before_it_replies() {
         });
         let reply = ends_its_transactions(&api, case, post(PROOF_PATH, body)).await;
         assert_eq!(reply.status, status, "{case}: {}", reply.text());
+    }
+}
+
+/// Each path of the checkout page's two routes: an order of the app, an order that does not exist,
+/// an order of another app, an order id that is no UUID, and a read the database refuses.
+#[tokio::test]
+async fn every_checkout_page_route_ends_its_transactions_before_it_replies() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let other = api.create_app().await;
+    let purchase = api.purchase(USER, ONE_USDC);
+    let order = api
+        .post_order(&app.key, Some("c1"), &purchase)
+        .await
+        .order();
+    let id = order["id"].as_str().expect("id");
+    let others = api
+        .post_order(&other.key, Some("c2"), &purchase)
+        .await
+        .order();
+    let other_id = others["id"].as_str().expect("id");
+    let missing = Uuid::now_v7().to_string();
+
+    for (case, order, status) in [
+        ("an order of the app", id, 200),
+        ("no order", missing.as_str(), 404),
+        ("an order of another app", other_id, 404),
+        ("an order id that is no UUID", "abc", 404),
+    ] {
+        for path in [order_path(app.id, order), receiver_path(app.id, order)] {
+            let case = format!("{case} at {path}");
+            let reply = ends_its_transactions(&api, &case, api.send(api.get_request(&path))).await;
+            assert_eq!(reply.status, status, "{case}: {}", reply.text());
+        }
+    }
+
+    // The API's role may no longer read orders, so the database refuses each route's read.
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "REVOKE SELECT ON orders FROM {HTTP_ROLE}"
+    )))
+    .execute(&api.db.superuser)
+    .await
+    .expect("REVOKE");
+    for path in [order_path(app.id, id), receiver_path(app.id, id)] {
+        let case = format!("a read the database refuses at {path}");
+        let reply = ends_its_transactions(&api, &case, api.send(api.get_request(&path))).await;
+        assert_eq!(reply.code(500), "internal_error", "{case}");
     }
 }
 

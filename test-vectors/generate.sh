@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Builds checkout.json from checkout.inputs.json. Every hash, encoding, and signature comes from `cast`,
 # never from forge or the contract or engine code, so both test suites check against a third tool.
-# jq only reads the inputs and writes the JSON text.
+# jq only reads the inputs and writes the JSON text. It also builds checkout-page.json, the checkout
+# page's call data and reads, in a file of its own: the Rust vector tests refuse unknown fields in
+# checkout.json.
 #
-# Usage: test-vectors/generate.sh   (from any directory; rerunning it must give a byte-identical file)
+# Usage: test-vectors/generate.sh   (from any directory; rerunning it must give byte-identical files)
 #
 # Each digest is computed twice and the script stops when the two disagree: once by hand from
 # `cast abi-encode` and `cast keccak` as EIP-712 spells it out, and once by `cast wallet sign --data`,
@@ -13,6 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 INPUTS=checkout.inputs.json
 OUTPUT=checkout.json
+PAGE_OUTPUT=checkout-page.json
 # mktemp creates the file readable by its owner only; the committed file is readable by everyone.
 OUTPUT_MODE=0644
 
@@ -182,6 +185,78 @@ while read -r case_json; do
         <<<"$NEGATIVE_CASES")
 done < <(jq -c '.negative_cases[]' "$INPUTS")
 
+# The checkout page's call data, its token reads, its keccak256, and its permit domain, for
+# checkout-page/test, written to checkout-page.json. Each order of the inputs is paid three ways: the exact approval, the plain
+# pay call, and the permit pay call with the inputs' permit signature.
+TERMS_TUPLE="(bytes16,address,uint256,address,uint64)"
+PAGE_PAYER=$(input .checkout_page.payer)
+PERMIT_V=$(input .checkout_page.permit_signature.v)
+PERMIT_R=$(input .checkout_page.permit_signature.r)
+PERMIT_S=$(input .checkout_page.permit_signature.s)
+PAGE_CALLS='[]'
+while read -r name; do
+    terms="($(order_field "$name" order_id),$(order_field "$name" token),$(order_field "$name" amount),$(order_field "$name" receiver),$(order_field "$name" deadline))"
+    signature=$(order_field "$name" signature)
+    PAGE_CALLS=$(jq -c --arg name "$name" \
+        --arg approve "$(cast calldata 'approve(address,uint256)' "$CHECKOUT" "$(order_field "$name" amount)")" \
+        --arg pay "$(cast calldata "pay($TERMS_TUPLE,bytes)" "$terms" "$signature")" \
+        --arg pay_with_permit "$(cast calldata "payWithPermit($TERMS_TUPLE,bytes,uint8,bytes32,bytes32)" "$terms" \
+            "$signature" "$PERMIT_V" "$PERMIT_R" "$PERMIT_S")" \
+        --arg paid_by "$(cast calldata 'paidBy(bytes16)' "$(order_field "$name" order_id)")" \
+        '. + [{order: $name, approve: $approve, pay: $pay, pay_with_permit: $pay_with_permit, paid_by: $paid_by}]' \
+        <<<"$PAGE_CALLS")
+done < <(jq -r '.[].name' <<<"$ORDERS")
+PAGE_READS=$(jq -n \
+    --arg paused "$(cast calldata 'paused()')" \
+    --arg retired "$(cast calldata 'retired()')" \
+    --arg is_blacklisted "$(cast calldata 'isBlacklisted(address)' "$PAGE_PAYER")" \
+    --arg balance_of "$(cast calldata 'balanceOf(address)' "$PAGE_PAYER")" \
+    --arg allowance "$(cast calldata 'allowance(address,address)' "$PAGE_PAYER" "$CHECKOUT")" \
+    --arg nonces "$(cast calldata 'nonces(address)' "$PAGE_PAYER")" \
+    --arg name "$(cast calldata 'name()')" \
+    --arg version "$(cast calldata 'version()')" \
+    --arg symbol "$(cast calldata 'symbol()')" \
+    --arg domain_separator "$(cast calldata 'DOMAIN_SEPARATOR()')" \
+    '{paused: $paused, retired: $retired, is_blacklisted: $is_blacklisted, balance_of: $balance_of,
+      allowance: $allowance, nonces: $nonces, name: $name, version: $version, symbol: $symbol,
+      domain_separator: $domain_separator}')
+
+PAGE_KECCAK='[]'
+while read -r case_json; do
+    byte=$(jq -r .byte <<<"$case_json")
+    length=$(jq -r .length <<<"$case_json")
+    bytes="0x$(printf "%${length}s" "" | sed "s/ /$byte/g")"
+    PAGE_KECCAK=$(jq -c --arg byte "$byte" --argjson length "$length" --arg hash "$(cast keccak "$bytes")" \
+        '. + [{byte: $byte, length: $length, keccak256: $hash}]' <<<"$PAGE_KECCAK")
+done < <(jq -c '.checkout_page.keccak_inputs[]' "$INPUTS")
+
+PAGE_STRINGS='[]'
+while read -r text; do
+    PAGE_STRINGS=$(jq -c --arg text "$text" --arg encoded "$(cast abi-encode 'f(string)' "$text")" \
+        '. + [{text: $text, encoded: $encoded}]' <<<"$PAGE_STRINGS")
+done < <(input '.checkout_page.strings[]')
+
+PERMIT_NAME=$(input .checkout_page.permit_domain.name)
+PERMIT_VERSION=$(input .checkout_page.permit_domain.version)
+PERMIT_CHAIN=$(input .checkout_page.permit_domain.chain_id)
+PERMIT_TOKEN=$(input .checkout_page.permit_domain.token)
+PERMIT_SEPARATOR=$(cast keccak "$(cast abi-encode 'f(bytes32,bytes32,bytes32,uint256,address)' "$DOMAIN_TYPE_HASH" \
+    "$(cast keccak "$PERMIT_NAME")" "$(cast keccak "$PERMIT_VERSION")" "$PERMIT_CHAIN" "$PERMIT_TOKEN")")
+# The separator Base Sepolia's USDC returned on 2026-11-26 (docs/checkout-contract.md, appendix), of
+# which the doc keeps the first and last digits.
+[[ $PERMIT_SEPARATOR == "$(input .checkout_page.permit_domain.measured_prefix)"*"$(input .checkout_page.permit_domain.measured_suffix)" ]] ||
+    fail "the permit domain separator $PERMIT_SEPARATOR is not the one Base Sepolia's USDC returned"
+
+CHECKOUT_PAGE=$(jq -n --arg checkout "$CHECKOUT" --arg payer "$PAGE_PAYER" --arg v "$PERMIT_V" --arg r "$PERMIT_R" \
+    --arg s "$PERMIT_S" --argjson calls "$PAGE_CALLS" --argjson reads "$PAGE_READS" --argjson keccak "$PAGE_KECCAK" \
+    --argjson strings "$PAGE_STRINGS" --arg permit_name "$PERMIT_NAME" --arg permit_version "$PERMIT_VERSION" \
+    --arg permit_chain "$PERMIT_CHAIN" --arg permit_token "$PERMIT_TOKEN" --arg permit_separator "$PERMIT_SEPARATOR" '{
+        checkout: $checkout, payer: $payer, permit_signature: {v: $v, r: $r, s: $s},
+        calls: $calls, reads: $reads, keccak256: $keccak, strings: $strings,
+        permit_domain: {name: $permit_name, version: $permit_version, chain_id: $permit_chain, token: $permit_token,
+                        separator: $permit_separator}
+    }')
+
 TMP=$(mktemp)
 trap 'rm -f "$TMP"' EXIT
 jq -n --arg key "$KEY" --arg signer "$SIGNER" \
@@ -210,3 +285,11 @@ chmod "$OUTPUT_MODE" "$TMP"
 mv "$TMP" "$OUTPUT"
 trap - EXIT
 echo "wrote $(pwd)/$OUTPUT"
+
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+jq . <<<"$CHECKOUT_PAGE" >"$TMP"
+chmod "$OUTPUT_MODE" "$TMP"
+mv "$TMP" "$PAGE_OUTPUT"
+trap - EXIT
+echo "wrote $(pwd)/$PAGE_OUTPUT"

@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use futures_util::FutureExt;
 use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers;
-use honist_api::{ApiState, PublicOrigin, new_api_key, router};
+use honist_api::{ApiState, DEFAULT_PAY_CUTOFF, PageNode, PublicOrigin, new_api_key, router};
 use honist_checkout::{
     Amount, ChainId, CheckoutDeployment, Deadline, OrderId, OrderSigner, OrderTerms, TokenAddress,
     WalletAddress,
@@ -48,6 +48,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// no chain: a wallet proof that reads the chain through them gets no answer.
 const NO_PRIMARY_PROVIDER: &str = "http://127.0.0.1:9/primary";
 const NO_SECONDARY_PROVIDER: &str = "http://127.0.0.1:9/secondary";
+/// The checkout page's node, where nothing listens, for an engine whose tests load no page.
+const NO_PAGE_NODE: &str = "http://127.0.0.1:9/page-node";
 
 /// Anvil, a test chain, the only kind on which a plain key opens.
 pub const CHAIN: ChainId = ChainId::new(31337);
@@ -369,20 +371,38 @@ async fn worker_pool(db: &TestDb, worker: Worker) -> WorkerPool {
     }
 }
 
+/// What the checkout page reads on an engine: the node it reads the chain through and the pay
+/// cutoff.
+#[derive(Clone, Debug)]
+pub struct PageSettings {
+    pub node: PageNode,
+    pub pay_cutoff: Duration,
+}
+
+impl Default for PageSettings {
+    fn default() -> Self {
+        Self {
+            node: PageNode::parse(NO_PAGE_NODE).expect("page node"),
+            pay_cutoff: DEFAULT_PAY_CUTOFF,
+        }
+    }
+}
+
 /// The link page lifetime of every test engine but those `with_link_page_lifetime` starts.
 fn test_link_page_lifetime() -> PageLifetime {
     PageLifetime::new(Duration::from_secs(LINK_PAGE_LIFETIME_SECONDS)).expect("a page lifetime")
 }
 
-/// The router over `db` with `signer`, `providers`, `worker`, and `link_page_lifetime`, served on
-/// a port of its own, whose address is the engine's public origin: that origin, and the task that
-/// serves it.
+/// The router over `db` with `signer`, `providers`, `worker`, `link_page_lifetime`, and `page`,
+/// served on a port of its own, whose address is the engine's public origin: that origin, and the
+/// task that serves it.
 async fn start_server(
     db: &TestDb,
     signer: OrderSigner,
     providers: Providers,
     worker: Worker,
     link_page_lifetime: PageLifetime,
+    page: PageSettings,
 ) -> (PublicOrigin, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -398,6 +418,8 @@ async fn start_server(
         public_origin: origin.clone(),
         providers,
         link_page_lifetime,
+        pay_cutoff: page.pay_cutoff,
+        page_node: page.node,
     });
     let server = tokio::spawn(async move {
         axum::serve(listener, routes).await.expect("serve");
@@ -500,7 +522,29 @@ impl TestApi {
     /// The engine with the signer of the checkout contract in use, reading the chain through
     /// `providers`.
     pub async fn with_providers(providers: Providers) -> Self {
-        Self::serve(plain_signer(SIGNER_KEY, DEPLOYMENT).await, providers).await
+        Self::serve(
+            plain_signer(SIGNER_KEY, DEPLOYMENT).await,
+            providers,
+            PageSettings::default(),
+        )
+        .await
+    }
+
+    /// The engine with the signer of the checkout contract in use, reading the chain through
+    /// `providers`, whose checkout page reads `page`.
+    pub async fn with_providers_and_page(providers: Providers, page: PageSettings) -> Self {
+        Self::serve(plain_signer(SIGNER_KEY, DEPLOYMENT).await, providers, page).await
+    }
+
+    /// The engine with the signer of the checkout contract in use, whose checkout page reads
+    /// `page`.
+    pub async fn with_page(page: PageSettings) -> Self {
+        Self::serve(
+            plain_signer(SIGNER_KEY, DEPLOYMENT).await,
+            no_providers(),
+            page,
+        )
+        .await
     }
 
     /// The engine with the signer of the checkout contract in use, reading the chain through
@@ -509,6 +553,7 @@ impl TestApi {
         Self::serve_with(
             plain_signer(SIGNER_KEY, DEPLOYMENT).await,
             providers,
+            PageSettings::default(),
             Worker::Closed,
         )
         .await
@@ -516,7 +561,12 @@ impl TestApi {
 
     /// The engine with a signer that `key` opens for `deployment`.
     pub async fn with_signer(key: &str, deployment: CheckoutDeployment) -> Self {
-        Self::serve(plain_signer(key, deployment).await, no_providers()).await
+        Self::serve(
+            plain_signer(key, deployment).await,
+            no_providers(),
+            PageSettings::default(),
+        )
+        .await
     }
 
     /// A second engine on this engine's database, with a signer that `key` opens for
@@ -546,6 +596,7 @@ impl TestApi {
             no_providers(),
             Worker::Open,
             link_page_lifetime,
+            PageSettings::default(),
         )
         .await;
         Self {
@@ -566,15 +617,21 @@ impl TestApi {
         Self::serve(
             OrderSigner::new(DEPLOYMENT, key).expect("the key is SIGNER's"),
             no_providers(),
+            PageSettings::default(),
         )
         .await
     }
 
-    async fn serve(signer: OrderSigner, providers: Providers) -> Self {
-        Self::serve_with(signer, providers, Worker::Open).await
+    async fn serve(signer: OrderSigner, providers: Providers, page: PageSettings) -> Self {
+        Self::serve_with(signer, providers, page, Worker::Open).await
     }
 
-    async fn serve_with(signer: OrderSigner, providers: Providers, worker: Worker) -> Self {
+    async fn serve_with(
+        signer: OrderSigner,
+        providers: Providers,
+        page: PageSettings,
+        worker: Worker,
+    ) -> Self {
         capture_logs();
         let db = TestDb::new().await;
         // Rows before the token and the checkout contract in use, so neither is row 1 and their
@@ -588,8 +645,15 @@ impl TestApi {
         set_contract_time(&db, contract_id, "verified_at").await;
         assert!(token_id != FIRST_ROW_ID && contract_id != FIRST_ROW_ID && token_id != contract_id);
 
-        let (origin, server) =
-            start_server(&db, signer, providers, worker, test_link_page_lifetime()).await;
+        let (origin, server) = start_server(
+            &db,
+            signer,
+            providers,
+            worker,
+            test_link_page_lifetime(),
+            page,
+        )
+        .await;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()

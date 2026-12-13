@@ -45,5 +45,28 @@
     { "name": "other_chain", "signed_order": "amount_one", "chain_id": "1" },
     { "name": "other_contract", "signed_order": "amount_one", "verifying_contract": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512" },
     { "name": "other_amount", "signed_order": "amount_one", "amount": "2" }
-  ]
+  ],
+  "checkout_page": {
+    "payer": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "permit_signature": {
+      "v": "28",
+      "r": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      "s": "0x2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "permit_domain": {
+      "name": "USDC",
+      "version": "2",
+      "chain_id": "84532",
+      "token": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+      "measured_prefix": "0x71f17a3b",
+      "measured_suffix": "9818"
+    },
+    "keccak_inputs": [
+      { "byte": "61", "length": 135 },
+      { "byte": "61", "length": 136 },
+      { "byte": "61", "length": 137 },
+      { "byte": "61", "length": 272 }
+    ],
+    "strings": ["USDC", "a token name longer than one 32-byte word, so its encoding spans two words"]
+  }
 }

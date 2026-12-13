@@ -1,0 +1,400 @@
+// The checkout page: it shows one order, connects the wallet the user picks, checks at each pay
+// click and again right before each wallet request that spends that the payment can go through,
+// and asks the wallet to pay only then. Every value from the engine, the node, or the wallet
+// reaches the screen as text.
+//
+// `main[data-state]` names what the page is doing, and `main[data-reason]` why it stopped.
+
+import { checksummed, address, quantity } from "./abi.mjs";
+import { decimalText } from "./amount.mjs";
+import {
+  ApprovalFailed,
+  ApprovalMissing,
+  CHAIN_UNANSWERED,
+  MaybeSent,
+  ON_CHAIN,
+  PAYMENT_REVERTS,
+  RequestRefused,
+  Stopped,
+  USER_REJECTED,
+  checkedWallet,
+  failureWatch,
+  paidOnChain,
+  parseOrder,
+  parseToken,
+  payOrder,
+  spendCheck,
+  tokenCalls,
+  waitForApproval,
+  walletChain,
+} from "./checkout.mjs";
+import { ANSWER_TIME_LIMIT_MILLISECONDS, answerTimeLimit, nodeBatch } from "./rpc.mjs";
+import { discoverWallets } from "./wallets.mjs";
+
+// The gas of the costliest single pay call measured: `payWithPermit` to a receiver that never
+// held USDC, 170,278 gas with the real USDC contract on a fork of Base Sepolia
+// (docs/checkout-contract.md, appendix). The estimate is that gas at the node's gas price, and
+// leaves out Base's L1 data fee.
+const FEE_GAS_UNITS = 170_278n;
+const ETH_DECIMALS = 18;
+// How often the page reads the engine, and what it sent, while a payment is on its way: about 10
+// blocks at the 0.2 seconds a block docs/requirements.md measured on Base Sepolia.
+const ENGINE_POLL_MILLISECONDS = 2_000;
+const HTTP_NOT_FOUND = 404;
+const PAID_STATUSES = ["paid", "finalized"];
+// The reasons of a check after which the pay click may simply be tried again.
+const RETRY_REASONS = ["node_unreachable", "engine_unreachable", PAYMENT_REVERTS, CHAIN_UNANSWERED, "wrong_chain"];
+
+const MESSAGES = {
+  loading: "Loading the order.",
+  unavailable: "This order cannot be found. Go back to the app.",
+  load_failed: "The order could not be loaded.",
+  ready: "Pick the wallet to pay with.",
+  no_wallet: "No wallet found in this browser.",
+  connecting: "Confirm in your wallet.",
+  connected: "Ready to pay.",
+  checking: "Checking that the payment can go through.",
+  paying: "Confirm the payment in your wallet.",
+  approving: "Waiting for the approval to reach the chain.",
+  sent: "Payment sent. Waiting for the network to confirm it.",
+  [ON_CHAIN]: "A payment for this order is on the chain. Waiting for the network to confirm it.",
+  paid: "Paid.",
+  finalized: "Paid.",
+  expired: "This order expired. Go back to the app for a new order.",
+  receiver_changed: "The receiver of this order has changed. Go back to the app for a new order.",
+  engine_unreachable: "The receiver of this order could not be confirmed.",
+  retired: "This checkout no longer takes payments. Go back to the app for a new order.",
+  deadline: "The time to pay this order has run out. Go back to the app for a new order.",
+  paused: "Transfers of this token are paused.",
+  payer_blacklisted: "The token's issuer has blocked your wallet.",
+  receiver_blacklisted: "The token's issuer has blocked the receiver's wallet.",
+  checkout_blacklisted: "The token's issuer has blocked the checkout contract.",
+  balance: "Your wallet holds less than the amount.",
+  payer_is_receiver: "The wallet you connected is this order's receiver, and cannot pay it.",
+  [PAYMENT_REVERTS]: "The payment would fail on chain, so your wallet was not asked to send it.",
+  node_unreachable: "The page could not read the chain.",
+  [CHAIN_UNANSWERED]: "Your wallet did not say which network it is on.",
+  wrong_chain: "Your wallet is on another network, and did not switch.",
+  rejected: "You rejected the request in your wallet. Nothing more will be asked.",
+  approval_failed: "The approval failed on chain. Nothing was paid.",
+  approval_missing: "The approval has not reached the chain yet. Nothing was paid.",
+  payment_failed: "The payment failed on chain. Nothing was paid.",
+  refused: "The page stopped a wallet request this order does not name.",
+  wallet_error: "Your wallet answered with an error: ",
+  maybe_sent:
+    "The payment may still have been sent, and the page keeps checking the chain for it. Your wallet answered with an error: ",
+  // Before the text of each stop after a request that sends ended in MaybeSent (`refuse`).
+  sent_earlier: "The payment sent earlier may still arrive, and the page keeps checking for it. ",
+};
+
+const element = (id) => document.getElementById(id);
+const view = {
+  main: element("checkout"),
+  appName: element("app-name"),
+  amount: element("amount"),
+  symbol: element("symbol"),
+  fee: element("fee"),
+  receiver: element("receiver"),
+  payer: element("payer"),
+  status: element("status"),
+  wallets: element("wallets"),
+  pay: element("pay"),
+  retry: element("retry"),
+};
+
+const [appId, orderId] = window.location.pathname.split("/").slice(-2);
+const orderPath = `/v1/checkout/${encodeURIComponent(appId)}/${encodeURIComponent(orderId)}`;
+const receiverPath = `${orderPath}/receiver`;
+
+let order = null;
+let payer = null;
+let wallet = null;
+let retryStep = null;
+// The way to pay each pay click starts at (`payOrder`'s `start`), which `payOrder` moves past a way
+// whose request that sends ended in MaybeSent. It lives in this page load's memory only, so a
+// reload starts at the batch again.
+const start = { way: "batch" };
+// Whether a request that sends ended in MaybeSent in this page load (`maybeSent`): the payment it
+// may have sent can still arrive, so every stop after it keeps watching (`refuse`). It lives in
+// this page load's memory only, as `start` does.
+let maybeSentEarlier = false;
+// The number of the newest watch (`watch`); a watch whose number is older has ended.
+let watching = 0;
+const wallets = discoverWallets(() => {
+  if (view.main.dataset.state === "ready") showWallets();
+});
+
+function show(state, { reason = "", text = MESSAGES[reason || state], retry = null } = {}) {
+  view.main.dataset.state = state;
+  view.main.dataset.reason = reason;
+  view.status.textContent = text;
+  retryStep = retry;
+  view.retry.hidden = retry === null;
+  view.pay.hidden = state !== "connected";
+  if (state !== "ready") view.wallets.replaceChildren();
+}
+
+/** Shows that the payment stopped for `reason`, with `text` and with `retry` as the step to try
+ * again (none when null). Every stop with no watch of its own goes through here, and nothing else
+ * shows the state refused. Once a request that sends ended in MaybeSent in this page load, the payment it
+ * may have sent can still arrive: the stop then says so before its own text, and watches as
+ * `maybeSent` does, reading the engine until it says paid or expired and after each read the
+ * order's payer on the chain (`payerOnChain`). */
+function refuse(reason, retry = null, text = MESSAGES[reason]) {
+  if (!maybeSentEarlier) {
+    show("refused", { reason, text, retry });
+    return undefined;
+  }
+  return watch("refused", { shown: { reason, text: MESSAGES.sent_earlier + text, retry }, next: payerOnChain });
+}
+
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+// Resolves to null at the time limit of a wallet request the user does not confirm.
+const timeLimit = () => sleep(ANSWER_TIME_LIMIT_MILLISECONDS).then(() => null);
+const errorText = (error) => String(error?.message ?? error);
+
+/** The engine answered with this HTTP status. */
+class EngineError extends Error {
+  constructor(status) {
+    super(`the engine answered ${status}`);
+    this.status = status;
+  }
+}
+
+/** The engine's JSON answer at `path`. A request with no answer within the time limit throws. */
+async function engine(path) {
+  const response = await fetch(path, { cache: "no-store", credentials: "omit", signal: answerTimeLimit() });
+  if (!response.ok) {
+    throw new EngineError(response.status);
+  }
+  return response.json();
+}
+
+const readNode = (calls) => nodeBatch(order.node, calls);
+
+function showRow(id, text) {
+  const value = element(id);
+  value.textContent = text;
+  value.hidden = false;
+  element(`${id}-label`).hidden = false;
+}
+
+async function load() {
+  show("loading");
+  try {
+    order = parseOrder(await engine(orderPath));
+  } catch (error) {
+    if (error instanceof EngineError && error.status === HTTP_NOT_FOUND) {
+      show("unavailable");
+    } else {
+      refuse("load_failed", load);
+    }
+    return;
+  }
+  view.appName.textContent = order.appName;
+  view.amount.textContent = decimalText(order.amount, order.decimals);
+  if (order.kind === "send") {
+    showRow("receiver", checksummed(order.receiver));
+  }
+  if (order.status !== "waiting") {
+    show(order.status);
+    return;
+  }
+  await loadToken();
+}
+
+async function loadToken() {
+  show("loading");
+  try {
+    const token = parseToken(await readNode(tokenCalls(order)));
+    view.symbol.textContent = token.symbol;
+    view.fee.textContent = `about ${decimalText(FEE_GAS_UNITS * token.gasPrice, ETH_DECIMALS)} ETH`;
+  } catch {
+    refuse("node_unreachable", loadToken);
+    return;
+  }
+  showWallets();
+}
+
+function showWallets() {
+  const found = wallets();
+  show("ready", { reason: found.length === 0 ? "no_wallet" : "" });
+  view.wallets.replaceChildren(
+    ...found.map(({ name, provider: chosen }) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = `Connect ${name}`;
+      button.addEventListener("click", () => connect(chosen));
+      return button;
+    }),
+  );
+}
+
+async function connect(chosen) {
+  wallet = checkedWallet(chosen, order, () => payer);
+  payer = null;
+  show("connecting");
+  try {
+    const accounts = await wallet.request("eth_requestAccounts", []);
+    payer = address(accounts[0]);
+    const chain = await walletChain(wallet, timeLimit);
+    if (chain !== order.chainId) {
+      try {
+        await wallet.request("wallet_switchEthereumChain", [{ chainId: quantity(order.chainId) }]);
+      } catch (error) {
+        if (error?.code === USER_REJECTED) throw error;
+        refuse("wrong_chain", () => connect(chosen));
+        return;
+      }
+    }
+  } catch (error) {
+    stopped(error, () => connect(chosen));
+    return;
+  }
+  showRow("payer", checksummed(payer));
+  show("connected");
+}
+
+async function receiverCurrent() {
+  const answer = await engine(receiverPath);
+  if (typeof answer.receiver_current !== "boolean") {
+    throw new Error("the engine's answer has no receiver_current");
+  }
+  return answer.receiver_current;
+}
+
+/** The checks of `spendCheck` for this order and payer, with the screen saying what happens. */
+function checks() {
+  const check = spendCheck({ order, payer, wallet, receiverCurrent, readNode, timeLimit });
+  return async (request) => {
+    show("checking");
+    const reads = await check(request);
+    show("paying");
+    return reads;
+  };
+}
+
+function approvalLands(hash) {
+  show("approving");
+  return waitForApproval({ order, payer, hash, readNode, sleep, now: Date.now });
+}
+
+/** Shows why the payment stopped, with `retry` as the step to try again where the stop offers one.
+ * An order the chain holds as paid is watched until the engine says so, an approval that failed or
+ * did not land says that nothing was paid only through `nothingPaid`, an error after a request
+ * that sends is watched through `maybeSent`, and every other stop goes to `refuse` as
+ * `refusalOf` names it. */
+function stopped(error, retry = pay) {
+  if (error instanceof Stopped && error.reason === ON_CHAIN) return watch(ON_CHAIN);
+  if (error instanceof ApprovalFailed) return nothingPaid("approval_failed", error.block);
+  if (error instanceof ApprovalMissing) return nothingPaid("approval_missing", null, pay);
+  if (error instanceof MaybeSent) return maybeSent(error.cause);
+  return refuse(...refusalOf(error, retry));
+}
+
+/** The arguments of `refuse` for `error`, a check's reason, the user's rejection, the page's own
+ * refusal of a request, or the wallet's error: the reason, then the step to try again (none when
+ * left out), then the text when it is not the reason's own. */
+function refusalOf(error, retry) {
+  if (error instanceof Stopped) return [error.reason, RETRY_REASONS.includes(error.reason) ? retry : null];
+  if (error?.code === USER_REJECTED) return ["rejected"];
+  if (error instanceof RequestRefused) return ["refused"];
+  return ["wallet_error", retry, MESSAGES.wallet_error + errorText(error)];
+}
+
+/** Shows the wallet's error `cause` after a request that sends, says that the payment may still
+ * have been sent, and offers a retry, while it watches as after a payment it sent: it reads the
+ * engine until the engine says paid or expired, and after each read the order's payer on the
+ * chain (`payerOnChain`). From then on in this page load, every stop watches the same way
+ * (`refuse`). */
+function maybeSent(cause) {
+  maybeSentEarlier = true;
+  return watch("maybe_sent", {
+    shown: { reason: "wallet_error", text: MESSAGES.maybe_sent + errorText(cause), retry: pay },
+    next: payerOnChain,
+  });
+}
+
+/** The read a watch of a payment that may have been sent makes after each read of the engine: the
+ * order's payer on the chain, which moves the page to the payment on the chain once it is set. A
+ * read the node does not answer is no news. */
+async function payerOnChain() {
+  const paid = await paidOnChain({ order, readNode, block: null }).catch(() => false);
+  return paid ? () => watch(ON_CHAIN) : null;
+}
+
+/** Shows `reason`, a text that says nothing was paid, only once the chain shows no payment of the
+ * order, read at or after `block`, the block of the failed receipt (null when the page saw none),
+ * and with `retry`. A payment of the order on the chain is watched until the engine says paid; a
+ * read that cannot tell shows that the chain could not be read, with a retry. */
+async function nothingPaid(reason, block, retry = null) {
+  try {
+    if (await paidOnChain({ order, readNode, block })) return watch(ON_CHAIN);
+  } catch (error) {
+    return stopped(error);
+  }
+  return refuse(reason, retry);
+}
+
+/** Ends the watch that runs, if one does. */
+const endWatch = () => {
+  watching += 1;
+};
+
+/** Pays the order, after it ends any watch, so a retry never leaves two. After the payment is
+ * sent, it watches for its failure on chain (`failureWatch`), and on a failure goes to
+ * `nothingPaid`, with a way to try again. */
+async function pay() {
+  endWatch();
+  let sent;
+  try {
+    sent = await payOrder({ order, payer, wallet, check: checks(), waitForApproval: approvalLands, timeLimit, start });
+  } catch (error) {
+    await stopped(error);
+    return;
+  }
+  const failed = failureWatch({ sent, wallet, readNode, timeLimit });
+  await watch("sent", {
+    next: async () => {
+      const failure = await failed();
+      return failure === null ? null : () => nothingPaid("payment_failed", failure.block, pay);
+    },
+  });
+}
+
+/** Shows `state`, with `shown` as the rest of what `show` takes, and reads the engine until it
+ * says the order is paid or expired; only the engine says paid. After each read it runs `next`,
+ * whose answer is null to read on, or the step the page takes instead. A watch ends once a newer
+ * one starts or `pay` starts, so two never run at once. */
+async function watch(state, { shown = {}, next = async () => null } = {}) {
+  endWatch();
+  const own = watching;
+  const ended = () => own !== watching;
+  show(state, shown);
+  for (;;) {
+    await sleep(ENGINE_POLL_MILLISECONDS);
+    if (ended()) return undefined;
+    let latest = null;
+    try {
+      latest = parseOrder(await engine(orderPath));
+    } catch {
+      // No answer this time: the next read follows.
+    }
+    if (ended()) return undefined;
+    if (latest !== null && PAID_STATUSES.includes(latest.status)) {
+      show("paid");
+      return undefined;
+    }
+    if (latest?.status === "expired") {
+      show("expired");
+      return undefined;
+    }
+    const step = await next();
+    if (ended()) return undefined;
+    if (step !== null) return step();
+  }
+}
+
+view.pay.addEventListener("click", pay);
+view.retry.addEventListener("click", () => retryStep?.());
+load();

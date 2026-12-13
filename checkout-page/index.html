@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Checkout</title>
+<link rel="stylesheet" href="../files/page.css">
+<script type="module" src="../files/main.mjs"></script>
+</head>
+<body>
+<main id="checkout" data-state="loading" data-reason="">
+  <h1>Pay <span id="app-name"></span></h1>
+  <dl>
+    <dt>Amount</dt>
+    <dd><span id="amount"></span> <span id="symbol"></span></dd>
+    <dt>Network fee</dt>
+    <dd id="fee"></dd>
+    <dt id="receiver-label" hidden>Receiver</dt>
+    <dd id="receiver" hidden></dd>
+    <dt id="payer-label" hidden>Paying from</dt>
+    <dd id="payer" hidden></dd>
+  </dl>
+  <p id="status" role="status"></p>
+  <div id="wallets"></div>
+  <button id="pay" type="button" hidden>Pay</button>
+  <button id="retry" type="button" hidden>Try again</button>
+</main>
+</body>
+</html>

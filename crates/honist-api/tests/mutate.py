@@ -63,6 +63,10 @@ LOG_DIR = WORK / "logs"
 DATABASE_URL_VAR = "HONIST_TEST_DATABASE_URL"
 COPIED_FILES = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
 COPIED_DIRECTORIES = ["crates", "test-vectors", "contracts/src"]
+# The checkout page, which the API embeds and its tests run under Node and in Chrome, and the
+# checkout contract's dependencies and settings, which the page's browser tests build it with.
+COPIED_DIRECTORIES += ["checkout-page", "contracts/dependencies"]
+CONTRACT_SETTINGS = "contracts/foundry.toml"
 # A full run of the API tests takes one to two minutes; a request that hangs fails at its 30 s
 # timeout.
 RUN_TIMEOUT_SECONDS = 600
@@ -88,6 +92,17 @@ PAGE = "src/payout_page/mod.rs"
 OPERATOR = "src/payout_page/operator.rs"
 LINK = "src/link_page/mod.rs"
 TRANSACTION = "src/transaction.rs"
+CHECKOUT_ROUTES = "src/checkout_page/mod.rs"
+# The checkout page's own files sit outside the crate, at the workspace root.
+PAGE_DIR = "../../checkout-page/"
+PAGE_CHECKOUT = PAGE_DIR + "checkout.mjs"
+PAGE_MAIN = PAGE_DIR + "main.mjs"
+PAGE_AMOUNT = PAGE_DIR + "amount.mjs"
+PAGE_KECCAK = PAGE_DIR + "keccak.mjs"
+PAGE_EIP712 = PAGE_DIR + "eip712.mjs"
+PAGE_WALLETS = PAGE_DIR + "wallets.mjs"
+PAGE_RPC = PAGE_DIR + "rpc.mjs"
+PAGE_ABI = PAGE_DIR + "abi.mjs"
 
 # The proof route's body and its wallet proof, from the end of `ProofBody` to the proof's check.
 PROOF_ROUTE_START = "    signature: String,\n}\n\n#[derive(Serialize)]\nstruct ProofReply {"
@@ -314,6 +329,10 @@ API_KEY_ROUTES = "transactions::every_api_key_route_ends_its_transactions_before
 INSERT_AFTER_SIGNING = "transactions::an_insert_refused_after_signing_ends_its_transaction_before_the_reply"
 PAGE_ROUTES = "transactions::every_page_route_ends_its_transactions_before_it_replies"
 OPERATOR_FUNCTIONS = "transactions::an_operator_function_ends_its_transaction_before_it_returns"
+CHECKOUT_PAGE_ROUTES = "transactions::every_checkout_page_route_ends_its_transactions_before_it_replies"
+# The end of the read's transaction in the checkout page's order route and receiver route.
+CHECKOUT_ORDER_END = "    let row = roll_back(tx, row).await?;\n"
+CHECKOUT_RECEIVER_END = "    let current = roll_back(tx, current).await?;\n"
 # A read of a page and its end, in each page route, and the line after it.
 PAYOUT_READ = "    let page = open_page(&mut tx, &body.page).await;\n    let page = roll_back(tx, page).await?;\n"
 PAYOUT_READ_DROPPED = "    let page = open_page(&mut tx, &body.page).await?;\n    tx.rollback().await?;\n"
@@ -438,6 +457,143 @@ def host_clock_age() -> tuple[str, str]:
     host_now = ("    .bind(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)"
                 ".expect(\"a time after 1970\").as_secs_f64())\n")
     return old, old.replace(AGE_SQL, "greatest($2::numeric - block_time, 0)::float8", 1) + host_now
+
+
+# The checkout page's checks before a request that spends (`spendCheck` of checkout.mjs): the
+# node's reads, the engine's receiver check, and the wallet's chain, each left out before one of
+# the four requests that `request` can be.
+PAGE_NODE_CHECK = "    const blocked = obstacle(order, reads);\n"
+PAGE_ENGINE_CHECK = ("    if (receiver.status === \"rejected\") throw new Stopped(\"engine_unreachable\");\n"
+                     "    if (!receiver.value) throw new Stopped(\"receiver_changed\");\n")
+PAGE_CHAIN_CHECK = ("    if (chain.status === \"rejected\") throw chain.reason;\n"
+                    "    if (chain.value !== order.chainId) throw new Stopped(\"wrong_chain\");\n")
+# The check's three reads, which go out at once (`spendCheck` of checkout.mjs).
+PAGE_CHECK_READS = ("    const [receiver, node, chain] = await Promise.allSettled([\n"
+                    "      receiverCurrent(),\n"
+                    "      readNode(checkCalls(order, payer, request)).then(parseChecks),\n"
+                    "      walletChain(wallet, timeLimit),\n"
+                    "    ]);\n")
+# The batch's refusals that go on to the permit (`BATCH_DECLINED` of checkout.mjs), by name.
+PAGE_BATCH_REFUSALS = [("5700, an unsupported capability", "UNSUPPORTED_CAPABILITY"),
+                       ("5710, an unsupported chain", "UNSUPPORTED_CHAIN"),
+                       ("5740, a batch too large", "BUNDLE_TOO_LARGE"),
+                       ("5750, a declined account upgrade", "ATOMIC_UPGRADE_REJECTED"),
+                       ("5760", "ATOMICITY_NOT_SUPPORTED"),
+                       ("-32602, invalid params", "INVALID_PARAMS")]
+PAGE_PAY_DATA = "payData(termsOf(order), order.signature)"
+# The watch of a stop after an error after a send (`refuse` of main.mjs).
+PAGE_STOP_WATCH = ("  return watch(\"refused\", { shown: { reason, text: MESSAGES.sent_earlier + text, retry }, "
+                   "next: payerOnChain });\n")
+# The capabilities request's catch, and the permit signature's (`payOrder` of checkout.mjs).
+PAGE_CAPABILITIES_CATCH = "timeLimit);\n    } catch (error) {\n      if (userRejected(error)) throw error;\n"
+PAGE_PERMIT_CATCH = "JSON.stringify(typedData)]);\n    } catch (error) {\n      if (userRejected(error)) throw error;\n"
+# The batch's error that is no refusal, and the batch way up to the batch (`payOrder`).
+PAGE_BATCH_ERROR = "        if (!batchDeclined(error)) throw sendFailed(error, \"permit\");\n"
+PAGE_BATCH_WAY = ("  if (start.way === \"batch\") {\n"
+                  "    const chainHex = quantity(order.chainId);\n"
+                  "    let capabilities = null;\n"
+                  "    try {\n"
+                  "      capabilities = await within(wallet.request(\"wallet_getCapabilities\", [payer, [chainHex]]), timeLimit);\n"
+                  + PAGE_CAPABILITIES_CATCH[len("timeLimit);\n"):] +
+                  "    }\n"
+                  "    if (atomicReady(capabilities, chainHex)) {\n")
+PAGE_REQUESTS = [
+    ("the batch", "request?.method === \"wallet_sendCalls\""),
+    ("the approval", "request?.params[0].to === order.token"),
+    ("payWithPermit", f"(request?.params[0].to === order.checkout && request.params[0].data !== {PAGE_PAY_DATA})"),
+    ("pay", f"request?.params[0].data === {PAGE_PAY_DATA}"),
+]
+
+
+def left_out_before(before: str, check: str) -> str:
+    """`check` run only when the request is not the one `before` names."""
+    return f"    if (!({before})) {{\n" + check + "    }\n"
+
+
+def checks_left_out() -> list[tuple[str, str, str, str]]:
+    """One wrong version per check and request: the check left out right before the request."""
+    mutants = []
+    for request, before in PAGE_REQUESTS:
+        mutants += [
+            (f"the node's reads not checked right before {request}", PAGE_CHECKOUT, PAGE_NODE_CHECK,
+             f"    const blocked = {before} ? null : obstacle(order, reads);\n"),
+            (f"the receiver not checked right before {request}", PAGE_CHECKOUT, PAGE_ENGINE_CHECK,
+             left_out_before(before, PAGE_ENGINE_CHECK)),
+            (f"the wallet's chain not checked right before {request}", PAGE_CHECKOUT, PAGE_CHAIN_CHECK,
+             left_out_before(before, PAGE_CHAIN_CHECK)),
+        ]
+    return mutants
+
+
+# A stop before any error after a send (`refuse` of main.mjs): its own text and retry, no watch.
+PAGE_PLAIN_STOP = ("  if (!maybeSentEarlier) {\n"
+                   "    show(\"refused\", { reason, text, retry });\n"
+                   "    return undefined;\n"
+                   "  }\n")
+# What `maybeSent` of main.mjs remembers for the stops after it, and the approval's wait.
+PAGE_MAYBE_SENT_SEEN = "  maybeSentEarlier = true;\n"
+PAGE_APPROVAL_WAIT = "  return waitForApproval({ order, payer, hash, readNode, sleep, now: Date.now });\n"
+# A watch's loop from its pause to the step it runs after reading the engine (`watch` of main.mjs).
+PAGE_WATCH_LOOP = ("    await sleep(ENGINE_POLL_MILLISECONDS);\n"
+                   "    if (ended()) return undefined;\n"
+                   "    let latest = null;\n"
+                   "    try {\n"
+                   "      latest = parseOrder(await engine(orderPath));\n"
+                   "    } catch {\n"
+                   "      // No answer this time: the next read follows.\n"
+                   "    }\n"
+                   "    if (ended()) return undefined;\n"
+                   "    if (latest !== null && PAID_STATUSES.includes(latest.status)) {\n"
+                   "      show(\"paid\");\n"
+                   "      return undefined;\n"
+                   "    }\n"
+                   "    if (latest?.status === \"expired\") {\n"
+                   "      show(\"expired\");\n"
+                   "      return undefined;\n"
+                   "    }\n"
+                   "    const step = await next();\n")
+# The tests of the stops after an error after a send (tests/api/checkout_page/pages.rs).
+WALLET_ERROR_AFTER_BATCH = "checkout_page::pages::a_wallet_error_at_the_retry_after_an_error_at_the_batch_is_watched_until_paid"
+REJECTION_AFTER_BATCH = "checkout_page::pages::a_rejection_at_the_retry_after_an_error_at_the_batch_is_watched_until_paid"
+FAILED_PAYMENT_AFTER_PAY = "checkout_page::pages::a_failed_payment_at_the_retry_after_an_error_at_pay_is_watched_until_paid"
+TWO_STOPS = "checkout_page::pages::two_stops_in_a_row_after_an_error_at_the_batch_leave_one_watch"
+EARLIER_WATCH = "checkout_page::pages::the_watch_of_an_earlier_stop_does_not_change_a_later_state"
+PLAIN_STOPS = ("checkout_page::pages::a_wallet_error_a_node_down_and_a_rejection_with_no_error_after_a_send_"
+               "before_them_read_nothing_more")
+ENGINE_WHILE_NODE_HOLDS = ("checkout_page::pages::a_stop_after_an_error_at_the_batch_shows_the_engines_paid_while_"
+                           "the_node_holds_its_answers")
+
+
+def stop_shown_without_watch(condition: str) -> str:
+    """The stop after an error after a send keeps its text and retry, and watches only when
+    `condition` does not hold."""
+    return (f"  if ({condition}) {{\n"
+            "    show(\"refused\", { reason, text: MESSAGES.sent_earlier + text, retry });\n"
+            "    return undefined;\n"
+            "  }\n" + PAGE_STOP_WATCH)
+
+
+def plain_stop_watched(condition: str) -> str:
+    """A stop before any error after a send keeps its own text and retry, and watches when
+    `condition` holds."""
+    return (f"  if (!maybeSentEarlier && {condition}) {{\n"
+            "    return watch(\"refused\", { shown: { reason, text, retry }, next: payerOnChain });\n"
+            "  }\n" + PAGE_PLAIN_STOP)
+
+
+def stop_watch_left_out_after_pay() -> tuple[str, str]:
+    """A stop after an error at `pay` keeps its text and retry and shows no watch: the page marks
+    an approval that landed, and an error after a send that follows that mark, the error at `pay`
+    of the exact approval way."""
+    text = (REPO / CRATE / PAGE_MAIN).read_text()
+    start = text.index(PAGE_STOP_WATCH)
+    end = text.index(PAGE_MAYBE_SENT_SEEN, start) + len(PAGE_MAYBE_SENT_SEEN)
+    old = text[start:end]
+    landed = PAGE_APPROVAL_WAIT.replace(");\n", ").then(() => {\n    start.landed = true;\n  });\n", 1)
+    new = (old.replace(PAGE_STOP_WATCH, stop_shown_without_watch("start.afterPay"), 1)
+           .replace(PAGE_APPROVAL_WAIT, landed, 1)
+           .replace(PAGE_MAYBE_SENT_SEEN, PAGE_MAYBE_SENT_SEEN + "  start.afterPay = start.landed === true;\n", 1))
+    return old, new
 
 
 @dataclass
@@ -1305,6 +1461,19 @@ MUTANTS = [Mutant(*m) for m in [
     ("a payout change for no app returns before its transaction ends", OPERATOR,
      "    commit_or_roll_back(tx, inserted).await?;\n    Ok(PageAddress::new(origin, &token))",
      "    inserted?;\n    tx.commit().await?;\n    Ok(PageAddress::new(origin, &token))", (OPERATOR_FUNCTIONS,)),
+    ("the checkout page's order route returns an order before its transaction ends", CHECKOUT_ROUTES,
+     CHECKOUT_ORDER_END,
+     "    let row = match row {\n        Ok(Some(row)) => Some(row),\n        row => roll_back(tx, row).await?,\n    };\n",
+     (CHECKOUT_PAGE_ROUTES,)),
+    ("the checkout page's order route returns a refused read before its transaction ends", CHECKOUT_ROUTES,
+     CHECKOUT_ORDER_END, "    let row = row?;\n    tx.rollback().await?;\n", (CHECKOUT_PAGE_ROUTES,)),
+    ("the checkout page's receiver route returns an answer before its transaction ends", CHECKOUT_ROUTES,
+     CHECKOUT_RECEIVER_END,
+     "    let current = match current {\n        Ok(Some(current)) => Some(current),\n"
+     "        current => roll_back(tx, current).await?,\n    };\n",
+     (CHECKOUT_PAGE_ROUTES,)),
+    ("the checkout page's receiver route returns a refused read before its transaction ends", CHECKOUT_ROUTES,
+     CHECKOUT_RECEIVER_END, "    let current = current?;\n    tx.rollback().await?;\n", (CHECKOUT_PAGE_ROUTES,)),
     # The payout page's bounds, written out in the tests.
     ("the message route's bound is 2048 bytes", PAGE,
      "pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;", "pub const MAX_MESSAGE_BODY_BYTES: usize = 2048;",
@@ -1467,6 +1636,347 @@ MUTANTS = [Mutant(*m) for m in [
      "let seconds = i64::try_from(lifetime.as_secs()).ok()?;",
      "let seconds = i64::try_from(lifetime.as_secs() + u64::from(lifetime.subsec_nanos() > 0)).ok()?;",
      ("link_pages::a_page_lifetime_counts_whole_seconds_only",)),
+    # The checkout page's routes: one app's rows, the receiver as it is now, nothing cached.
+    ("the order route for the page reads through the worker pool", CHECKOUT_ROUTES,
+     "    let mut tx = api.pool.begin(app).await?;\n    let row: Result<Option<PageOrderRow>",
+     "    let mut tx = api.worker.begin().await?;\n    let row: Result<Option<PageOrderRow>"),
+    ("the receiver check reads through the worker pool", CHECKOUT_ROUTES,
+     "    let mut tx = api.pool.begin(app).await?;\n    let current: Result<Option<bool>",
+     "    let mut tx = api.worker.begin().await?;\n    let current: Result<Option<bool>"),
+    ("a send's receiver checked against the app's payout wallet", CHECKOUT_ROUTES,
+     "WHEN 'send' THEN (SELECT l.address FROM wallet_links l \\\n"
+     "                     WHERE l.app_id = o.app_id AND l.user_id = o.receiving_user_id)",
+     "WHEN 'send' THEN (SELECT a.payout_wallet FROM apps a WHERE a.id = o.app_id)"),
+    ("a send's receiver checked against the sender's link", CHECKOUT_ROUTES,
+     "l.user_id = o.receiving_user_id", "l.user_id = o.user_id"),
+    ("a receiving user with no linked wallet counted as current", CHECKOUT_ROUTES,
+     "             END, false) \\", "             END, true) \\"),
+    ("the receiver check always answers current", CHECKOUT_ROUTES,
+     "let receiver_current = current.ok_or(Refusal::OrderNotFound)?;",
+     "let receiver_current = current.is_some() || current.ok_or(Refusal::OrderNotFound)?;"),
+    ("the page's order can be cached", CHECKOUT_ROUTES,
+     "    ([(CACHE_CONTROL, NO_STORE)], read_order(&api, ids).await)", "    read_order(&api, ids).await"),
+    ("the receiver check can be cached", CHECKOUT_ROUTES,
+     "    (\n        [(CACHE_CONTROL, NO_STORE)],\n        receiver_current(&api, ids).await,\n    )",
+     "    receiver_current(&api, ids).await"),
+    ("the checkout page can be framed by its own origin", CHECKOUT_ROUTES,
+     "        (X_FRAME_OPTIONS, \"DENY\".to_owned()),", "        (X_FRAME_OPTIONS, \"SAMEORIGIN\".to_owned()),"),
+    ("the checkout page sends its address as the referrer", CHECKOUT_ROUTES,
+     "(REFERRER_POLICY, \"no-referrer\".to_owned())", "(REFERRER_POLICY, \"unsafe-url\".to_owned())"),
+    ("the checkout page runs inline scripts", CHECKOUT_ROUTES,
+     "script-src 'self'; style-src", "script-src 'self' 'unsafe-inline'; style-src"),
+    ("the checkout page connects to any host", CHECKOUT_ROUTES,
+     "connect-src 'self' {}; \\", "connect-src * {}; \\"),
+    ("the checkout page takes strings as HTML", CHECKOUT_ROUTES,
+     "             require-trusted-types-for 'script'; trusted-types 'none'\",",
+     "             trusted-types 'none'\","),
+    ("the policy carries the page node's path, where a ';' adds a directive", CHECKOUT_ROUTES,
+     "self.0.origin().ascii_serialization()", "self.0.as_str().trim_end_matches('/')"),
+    ("a page node over http to a public host accepted", CHECKOUT_ROUTES,
+     "        if !https_or_loopback(&url) {", "        if false {"),
+    ("a page node with a user name, password, or fragment accepted", CHECKOUT_ROUTES,
+     "if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {",
+     "if false {"),
+    ("the page pays one base unit more than the order signs", CHECKOUT_ROUTES,
+     "amount: amount.0.get().to_string(),",
+     "amount: (amount.0.get() + alloy_primitives::U256::from(1u8)).to_string(),"),
+    ("the page's deadline one second later than the order signs", CHECKOUT_ROUTES,
+     "deadline: deadline.0.unix_seconds().to_string(),",
+     "deadline: (deadline.0.unix_seconds() + 1).to_string(),"),
+    ("the page's order id as UUID text, not its 16 bytes", CHECKOUT_ROUTES,
+     "order_id: hex::encode_prefixed(id.to_bytes16()),", "order_id: id.as_uuid().to_string(),"),
+    ("the page's receiver read from the app's payout wallet", CHECKOUT_ROUTES,
+     "SELECT o.kind::text, o.status::text, o.receiver, o.amount",
+     "SELECT o.kind::text, o.status::text, a.payout_wallet, o.amount"),
+    ("the page's pay cutoff always zero", CHECKOUT_ROUTES,
+     "pay_cutoff_seconds: api.pay_cutoff_seconds.to_string(),", "pay_cutoff_seconds: 0.to_string(),"),
+    ("a malformed app id refused unlike an unknown order", CHECKOUT_ROUTES,
+     "let app = Uuid::try_parse(&app).map_err(|_| Refusal::OrderNotFound)?;",
+     "let app = Uuid::try_parse(&app).map_err(|_| Refusal::NotFound)?;"),
+    # The checkout page asks the wallet only for the exact approval and payment the order names.
+    ("the batch approves one base unit more than the amount", PAGE_CHECKOUT,
+     "      { to: order.token, data: approveData(order.checkout, order.amount) },",
+     "      { to: order.token, data: approveData(order.checkout, order.amount + 1n) },"),
+    ("the exact approval names the token as spender", PAGE_CHECKOUT,
+     "    const approval = sendTransaction(payer, order.token, approveData(order.checkout, order.amount));",
+     "    const approval = sendTransaction(payer, order.token, approveData(order.token, order.amount));"),
+    ("the request check lets an approval of any amount through", PAGE_CHECKOUT,
+     "    return tx.data === approveData(order.checkout, order.amount);",
+     "    return tx.data.slice(0, 74) === approveData(order.checkout, order.amount).slice(0, 74);"),
+    ("the request check lets a transaction carry ETH", PAGE_CHECKOUT,
+     "!sameJson(Object.keys(tx).sort(), TRANSACTION_FIELDS) || tx.from !== payer", "tx.from !== payer"),
+    ("the checked wallet forwards a refused request", PAGE_CHECKOUT,
+     "      if (!allowed) {", "      if (false) {"),
+    # A batch the wallet refused goes on to the permit, and any other error at the batch may
+    # follow a batch the wallet sent.
+    *[(f"a batch refused with {code} ends the payment", PAGE_CHECKOUT, f"  {name},\n", "")
+      for code, name in PAGE_BATCH_REFUSALS],
+    ("another error at the batch goes on to the permit", PAGE_CHECKOUT,
+     PAGE_BATCH_ERROR, "        if (userRejected(error)) throw error;\n"),
+    ("a rejected capabilities request goes on to another method", PAGE_CHECKOUT,
+     PAGE_CAPABILITIES_CATCH, "timeLimit);\n    } catch (error) {\n"),
+    ("the batch used when the atomic capability is unsupported", PAGE_CHECKOUT,
+     "const ATOMIC_STATUSES = [\"supported\", \"ready\"];",
+     "const ATOMIC_STATUSES = [\"supported\", \"ready\", \"unsupported\"];"),
+    ("the permit used when its domain differs from the token's", PAGE_CHECKOUT,
+     " && domainSeparator(domain) === reads.separator) {", ") {"),
+    ("a permit signature longer than 65 bytes cut to 65", PAGE_CHECKOUT,
+     "  if (bytes.length !== SIGNATURE_BYTES) {", "  if (bytes.length < SIGNATURE_BYTES) {"),
+    ("the payment sent before the approval is in a block", PAGE_CHECKOUT,
+     "    await waitForApproval(await send(approval, \"approval\"));", "    await send(approval, \"approval\");"),
+    ("an allowance equal to the amount approved again", PAGE_CHECKOUT,
+     "  if (reads.allowance < order.amount) {", "  if (reads.allowance <= order.amount) {"),
+    ("a retired checkout contract not checked", PAGE_CHECKOUT,
+     "  if (reads.retired) return \"retired\";\n", ""),
+    ("the pay cutoff left out of the deadline check", PAGE_CHECKOUT,
+     "reads.blockTime + order.payCutoff >= order.deadline", "reads.blockTime >= order.deadline"),
+    ("a newest block at the deadline taken as time to pay", PAGE_CHECKOUT,
+     "reads.blockTime + order.payCutoff >= order.deadline", "reads.blockTime + order.payCutoff > order.deadline"),
+    ("a blacklisted receiver not checked", PAGE_CHECKOUT,
+     "  if (reads.receiverBlacklisted) return \"receiver_blacklisted\";\n", ""),
+    ("a balance one base unit short taken as enough", PAGE_CHECKOUT,
+     "  if (reads.balance < order.amount) return \"balance\";",
+     "  if (reads.balance + 1n < order.amount) return \"balance\";"),
+    ("the receiver's blacklist read for the payer", PAGE_CHECKOUT,
+     "    ethCall(order.token, calls.isBlacklisted(order.receiver)),",
+     "    ethCall(order.token, calls.isBlacklisted(payer)),"),
+    ("the balance read for the checkout contract, not the payer", PAGE_CHECKOUT,
+     "    ethCall(order.token, calls.balanceOf(payer)),", "    ethCall(order.token, calls.balanceOf(order.checkout)),"),
+    # The checks right before each request that spends, and the node's run of the payment.
+    *checks_left_out(),
+    ("the permit signed over the pay click's reads, not the newest", PAGE_CHECKOUT,
+     "    reads = await check(batch);", "    await check(batch);"),
+    ("a payer that is the order's receiver not stopped", PAGE_CHECKOUT,
+     "    if (payer === order.receiver) throw new Stopped(\"payer_is_receiver\");\n", ""),
+    ("payWithPermit not run on the node before the wallet sends it", PAGE_CHECKOUT,
+     "  if (transaction?.to === order.checkout) {",
+     f"  if (transaction?.to === order.checkout && transaction.data === {PAGE_PAY_DATA}) {{"),
+    ("pay not run on the node before the wallet sends it", PAGE_CHECKOUT,
+     "  if (transaction?.to === order.checkout) {",
+     f"  if (transaction?.to === order.checkout && transaction.data !== {PAGE_PAY_DATA}) {{"),
+    ("a payWithPermit that reverts on the node ends the payment", PAGE_CHECKOUT,
+     "    if (error instanceof Stopped && error.reason === PAYMENT_REVERTS) return false;\n", ""),
+    ("the node's revert of the payment's run taken as a result", PAGE_RPC,
+     "      results[id] = REVERTED;", "      results[id] = answer.error.data;"),
+    # Every wait ends, and the page watches what it sent.
+    ("the node's requests have no time limit", PAGE_RPC,
+     "      signal: answerTimeLimit(),\n", ""),
+    ("the engine's requests have no time limit", PAGE_MAIN,
+     "credentials: \"omit\", signal: answerTimeLimit() });", "credentials: \"omit\" });"),
+    ("the approval wait ends only on its own hash's receipt", PAGE_CHECKOUT,
+     "({ failed: failedIn(receipt), allowance: decodeUint(allowance) })",
+     "({ failed: failedIn(receipt), allowance: receipt?.status === RECEIPT_SUCCESS ? order.amount : 0n })"),
+    ("the approval wait has no time limit", PAGE_CHECKOUT,
+     "    if (now() >= giveUpAt) throw new ApprovalMissing(\"the approval has not reached the chain\");\n", ""),
+    ("a failed approval receipt not seen", PAGE_CHECKOUT,
+     "      if (seen.failed !== null) throw", "      if (false) throw"),
+    ("a payment transaction that failed on chain not shown", PAGE_CHECKOUT,
+     "      return block === null ? null : { block };", "      return null;"),
+    ("a batch that failed on chain not shown", PAGE_CHECKOUT,
+     "        if (!Number.isInteger(answer?.status) || answer.status < CALLS_FAILED_FROM) return null;",
+     "        return null;"),
+    # EIP-5792 lets a wallet give an atomic batch's receipts as one receipt object.
+    ("a failed batch's one receipt object taken as no receipts", PAGE_CHECKOUT,
+     "Array.isArray(receipts) ? receipts : [receipts]", "Array.isArray(receipts) ? receipts : []"),
+    ("a failed batch's one receipt object taken as no news", PAGE_CHECKOUT,
+     "Array.isArray(receipts) ? receipts : [receipts]", "receipts"),
+    ("a batch's status asked by any id", PAGE_CHECKOUT,
+     "      return batchId !== null && sameJson(params, [batchId]);", "      return payer !== null;"),
+    # No text sends a user to a new order while this one may be paid.
+    ("the receiver check's answer ignored", PAGE_CHECKOUT,
+     "    if (!receiver.value) throw new Stopped(\"receiver_changed\");", "    if (false) throw new Stopped(\"receiver_changed\");"),
+    ("an engine with no answer taken as a current receiver", PAGE_CHECKOUT,
+     "    if (receiver.status === \"rejected\") throw new Stopped(\"engine_unreachable\");",
+     "    if (receiver.status === \"rejected\") receiver.value = true;"),
+    ("an engine with no answer shown as a changed receiver", PAGE_CHECKOUT,
+     "    if (receiver.status === \"rejected\") throw new Stopped(\"engine_unreachable\");",
+     "    if (receiver.status === \"rejected\") throw new Stopped(\"receiver_changed\");"),
+    ("the receiver check outranks a payment on the chain", PAGE_CHECKOUT,
+     PAGE_NODE_CHECK + "    if (blocked !== null) throw new Stopped(blocked);\n" + PAGE_ENGINE_CHECK,
+     PAGE_ENGINE_CHECK + PAGE_NODE_CHECK + "    if (blocked !== null) throw new Stopped(blocked);\n"),
+    ("a payment on the chain refused, not watched until the engine says paid", PAGE_MAIN,
+     "  if (error instanceof Stopped && error.reason === ON_CHAIN) return watch(ON_CHAIN);\n", ""),
+    ("a payment on the chain shown paid before the engine says so", PAGE_MAIN,
+     "error.reason === ON_CHAIN) return watch(ON_CHAIN);", "error.reason === ON_CHAIN) return show(\"paid\");"),
+    ("any failure at load shown as an order not found", PAGE_MAIN,
+     "      refuse(\"load_failed\", load);", "      show(\"unavailable\");"),
+    ("an order not found at load shown as not loaded", PAGE_MAIN,
+     "    if (error instanceof EngineError && error.status === HTTP_NOT_FOUND) {", "    if (false) {"),
+    ("an unconfirmed receiver offers no retry", PAGE_MAIN,
+     "const RETRY_REASONS = [\"node_unreachable\", \"engine_unreachable\", ",
+     "const RETRY_REASONS = [\"node_unreachable\", "),
+    ("a failed read at the pay click offers no retry", PAGE_MAIN,
+     "const RETRY_REASONS = [\"node_unreachable\", ", "const RETRY_REASONS = ["),
+    # A wallet that cannot sign the permit still pays by exact approval; only the user's rejection
+    # ends the payment there.
+    ("any permit signature error ends the payment", PAGE_CHECKOUT,
+     PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace("if (userRejected(error)) throw error;", "throw error;")),
+    ("a rejection at the permit signature goes on to exact approval", PAGE_CHECKOUT,
+     PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace("      if (userRejected(error)) throw error;\n", "")),
+    # A wallet on another network can be tried again, and its chain id is read as a number.
+    ("a wallet on another chain at the pay click offers no retry", PAGE_MAIN,
+     "CHAIN_UNANSWERED, \"wrong_chain\"];", "CHAIN_UNANSWERED];"),
+    ("a wallet on another chain at connect offers no retry", PAGE_MAIN,
+     "refuse(\"wrong_chain\", () => connect(chosen));", "refuse(\"wrong_chain\");"),
+    ("a wallet's chain id with leading zeros refused", PAGE_ABI,
+     "const CHAIN_ID_TEXT = /^0x[0-9a-fA-F]+$/;", "const CHAIN_ID_TEXT = /^0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)$/;"),
+    ("the wallet's chain id read by its last five digits, so another chain's id with a leading zero passes",
+     PAGE_CHECKOUT, "  return parseChainId(answer);", "  return BigInt(`0x${answer.slice(-5)}`);"),
+    # The page says that nothing was paid only when a read of the chain at or after the failure
+    # shows no payment of the order.
+    ("payment_failed shown without a read of the chain", PAGE_MAIN,
+     "() => nothingPaid(\"payment_failed\", failure.block, pay)", "() => refuse(\"payment_failed\", pay)"),
+    ("approval_failed shown without a read of the chain", PAGE_MAIN,
+     "return nothingPaid(\"approval_failed\", error.block);", "return refuse(\"approval_failed\");"),
+    ("approval_missing shown without a read of the chain", PAGE_MAIN,
+     "return nothingPaid(\"approval_missing\", null, pay);", "return refuse(\"approval_missing\", pay);"),
+    ("the read after a failure ignores the order's payer", PAGE_CHECKOUT,
+     "  return paidBy !== ZERO_ADDRESS;\n}", "  return false;\n}"),
+    ("a read after a failure that got no answer shown as nothing paid", PAGE_CHECKOUT,
+     "  } catch {\n    throw new Stopped(\"node_unreachable\");\n  }", "  } catch {\n    return false;\n  }"),
+    ("a read after a failure from a node behind the failure's block trusted", PAGE_CHECKOUT,
+     "  if (block !== null && newest < block) throw new Stopped(\"node_unreachable\");\n", ""),
+    ("the failed payment's block left out of the read after it", PAGE_CHECKOUT,
+     "      return block === null ? null : { block };", "      return block === null ? null : { block: null };"),
+    ("the failed payment's block not passed to the read after it", PAGE_MAIN,
+     "nothingPaid(\"payment_failed\", failure.block, pay)", "nothingPaid(\"payment_failed\", null, pay)"),
+    ("the failed batch's block left out of the read after it", PAGE_CHECKOUT,
+     "        return { block };", "        return { block: null };"),
+    ("the failed approval's block left out of the read after it", PAGE_CHECKOUT,
+     "throw new ApprovalFailed(seen.failed);", "throw new ApprovalFailed(null);"),
+    ("the failed approval's block not passed to the read after it", PAGE_MAIN,
+     "nothingPaid(\"approval_failed\", error.block)", "nothingPaid(\"approval_failed\", null)"),
+    # An error after a request that sends may follow a payment the wallet sent: the page says so,
+    # offers a retry, and watches the engine and the order's payer, one watch at a time.
+    ("an error after a send shown as a plain wallet error with no watch", PAGE_MAIN,
+     "  if (error instanceof MaybeSent) return maybeSent(error.cause);\n", ""),
+    ("the watch of a payment that may have been sent never reads the chain's payer", PAGE_MAIN,
+     "  const paid = await paidOnChain({ order, readNode, block: null }).catch(() => false);",
+     "  const paid = false;"),
+    ("the watch never reads the engine", PAGE_MAIN,
+     "      latest = parseOrder(await engine(orderPath));", "      latest = null;"),
+    ("a wallet error offers no retry", PAGE_MAIN,
+     "  return [\"wallet_error\", retry, MESSAGES.wallet_error", "  return [\"wallet_error\", null, MESSAGES.wallet_error"),
+    ("a watch goes on beside the one the retry starts", PAGE_MAIN,
+     "  const ended = () => own !== watching;", "  const ended = () => false;"),
+    # After such an error, every later stop in the page load keeps its text and retry, says first
+    # that the payment sent earlier may still arrive, and watches the engine and the order's payer.
+    # Every stop goes through `refuse`, from two places a pay click ends at: `stopped`, for a
+    # check's reason, a rejection, the page's own refusal of a request, and a wallet error, and
+    # `nothingPaid`, for the texts that say nothing was paid.
+    ("an error after a send not remembered for the stops after it", PAGE_MAIN,
+     "  maybeSentEarlier = true;\n", ""),
+    ("a stop after an error after a send shows no watch", PAGE_MAIN,
+     PAGE_STOP_WATCH, "  show(\"refused\", { reason, text: MESSAGES.sent_earlier + text, retry });\n  return undefined;\n"),
+    ("the watch of a stop after an error after a send never reads the chain's payer", PAGE_MAIN,
+     "retry }, next: payerOnChain });", "retry } });"),
+    ("the watch of a stop after an error after a send never reads the engine", PAGE_MAIN,
+     "      latest = parseOrder(await engine(orderPath));",
+     "      latest = state === \"refused\" ? null : parseOrder(await engine(orderPath));"),
+    ("a stop after an error after a send does not say the payment may still arrive", PAGE_MAIN,
+     "text: MESSAGES.sent_earlier + text,", "text,"),
+    ("a stop with no error after a send before it watches and says the payment may still arrive", PAGE_MAIN,
+     "let maybeSentEarlier = false;", "let maybeSentEarlier = true;"),
+    ("the stops of stopped left out of the watch after an error after a send", PAGE_MAIN,
+     "  return refuse(...refusalOf(error, retry));\n",
+     "  const [reason, again = null, text] = refusalOf(error, retry);\n"
+     "  show(\"refused\", { reason, text, retry: again });\n  return undefined;\n"),
+    ("the texts that say nothing was paid left out of the watch after an error after a send", PAGE_MAIN,
+     "  return refuse(reason, retry);\n}", "  show(\"refused\", { reason, retry });\n  return undefined;\n}"),
+    ("the watch of a stop after an error after a send left out for a wallet error only", PAGE_MAIN,
+     PAGE_STOP_WATCH, stop_shown_without_watch("reason === \"wallet_error\""),
+     (WALLET_ERROR_AFTER_BATCH, ENGINE_WHILE_NODE_HOLDS)),
+    ("the watch of a stop after an error after a send left out for a rejection only", PAGE_MAIN,
+     PAGE_STOP_WATCH, stop_shown_without_watch("reason === \"rejected\""), (REJECTION_AFTER_BATCH,)),
+    ("the watch of a stop after an error after a send left out for a failed payment only", PAGE_MAIN,
+     PAGE_STOP_WATCH, stop_shown_without_watch("reason === \"payment_failed\""), (FAILED_PAYMENT_AFTER_PAY,)),
+    # A MaybeSent at the batch, and only there, moves the next try to the permit.
+    ("the watch of a stop after an error at the batch left out", PAGE_MAIN,
+     PAGE_STOP_WATCH, stop_shown_without_watch("start.way === \"permit\""),
+     (WALLET_ERROR_AFTER_BATCH, REJECTION_AFTER_BATCH, TWO_STOPS, ENGINE_WHILE_NODE_HOLDS)),
+    ("the watch of a stop after an error at pay left out", PAGE_MAIN, *stop_watch_left_out_after_pay(),
+     (FAILED_PAYMENT_AFTER_PAY,)),
+    ("the watch of a stop after an error after a send reads the engine only while the node answers", PAGE_MAIN,
+     "retry }, next: payerOnChain });",
+     "retry }, next: () => paidOnChain({ order, readNode, block: null })"
+     ".then((paid) => (paid ? () => watch(ON_CHAIN) : null), () => new Promise(() => {})) });",
+     (ENGINE_WHILE_NODE_HOLDS,)),
+    ("a watch a later state ended goes on reading the engine", PAGE_MAIN,
+     PAGE_WATCH_LOOP, PAGE_WATCH_LOOP.replace("    if (ended()) return undefined;\n", "")
+     .replace("    const step = await next();\n", "    if (ended()) continue;\n    const step = await next();\n"),
+     (EARLIER_WATCH, TWO_STOPS)),
+    ("a stop with a retry before any error after a send watches", PAGE_MAIN,
+     PAGE_PLAIN_STOP, plain_stop_watched("retry !== null"), (PLAIN_STOPS,)),
+    ("a rejection before any error after a send watches", PAGE_MAIN,
+     PAGE_PLAIN_STOP, plain_stop_watched("reason === \"rejected\""), (PLAIN_STOPS,)),
+    ("a wallet error before any error after a send watches", PAGE_MAIN,
+     PAGE_PLAIN_STOP, plain_stop_watched("reason === \"wallet_error\""), (PLAIN_STOPS,)),
+    # A later try in the page load starts past a way whose request that sends ended in MaybeSent: at
+    # the permit after the batch, at the exact approval after payWithPermit. A declined batch moves
+    # nothing, and the exact approval, the last way, is always tried.
+    ("the retry after a maybe-sent batch asks for the batch again", PAGE_CHECKOUT,
+     PAGE_BATCH_ERROR, "        if (!batchDeclined(error)) throw afterSend(error);\n"),
+    ("the retry after a maybe-sent batch asks wallet_getCapabilities again", PAGE_CHECKOUT,
+     PAGE_BATCH_WAY, PAGE_BATCH_WAY.replace("  if (start.way === \"batch\") {\n", "  {\n")
+     .replace("    if (atomicReady(", "    if (start.way === \"batch\" && atomicReady(")),
+    ("the retry after a maybe-sent payWithPermit asks for the permit again", PAGE_CHECKOUT,
+     "return { method: \"permit\", answer: await send(payment, \"approval\") };",
+     "return { method: \"permit\", answer: await send(payment, \"permit\") };"),
+    ("a maybe-sent batch also skips the permit", PAGE_CHECKOUT,
+     PAGE_BATCH_ERROR, PAGE_BATCH_ERROR.replace("\"permit\"", "\"approval\"")),
+    ("a maybe-sent payWithPermit also skips the exact approval", PAGE_CHECKOUT,
+     "  if (reads.allowance < order.amount) {", "  if (start.way !== \"approval\" && reads.allowance < order.amount) {"),
+    ("a declined batch remembered like a maybe-sent one", PAGE_CHECKOUT,
+     PAGE_BATCH_ERROR, PAGE_BATCH_ERROR + "        start.way = \"permit\";\n"),
+    # The reads of a check go out at once, and a wallet request the user does not confirm ends at
+    # the time limit.
+    ("the wallet's chain asked after the engine and the node answer", PAGE_CHECKOUT, PAGE_CHECK_READS,
+     PAGE_CHECK_READS.replace("      walletChain(wallet, timeLimit),\n", "").replace("[receiver, node, chain]", "[receiver, node]")
+     + "    const [chain] = await Promise.allSettled([walletChain(wallet, timeLimit)]);\n"),
+    ("eth_chainId has no time limit", PAGE_CHECKOUT,
+     "  const answer = await within(wallet.request(\"eth_chainId\", []), timeLimit);",
+     "  const answer = await wallet.request(\"eth_chainId\", []);"),
+    ("wallet_getCapabilities has no time limit", PAGE_CHECKOUT,
+     "    capabilities = await within(wallet.request(\"wallet_getCapabilities\", [payer, [chainHex]]), timeLimit);",
+     "    capabilities = await wallet.request(\"wallet_getCapabilities\", [payer, [chainHex]]);"),
+    ("a capabilities request with no answer in time ends the payment", PAGE_CHECKOUT,
+     "  if (atomicReady(capabilities, chainHex)) {",
+     "  if (capabilities === NO_ANSWER) throw new Error(\"no capabilities\");\n"
+     "  if (atomicReady(capabilities, chainHex)) {"),
+    # The checkout page's screen: text only, and paid only on the engine's word.
+    ("a wallet on another chain kept without a switch", PAGE_MAIN,
+     "    if (chain !== order.chainId) {\n      try {", "    if (false) {\n      try {"),
+    ("an order shown paid once the wallet answers", PAGE_MAIN,
+     "  const failed = failureWatch({ sent, wallet, readNode, timeLimit });\n",
+     "  show(\"paid\");\n  return;\n"),
+    ("an order paid in the engine offered for payment on load", PAGE_MAIN,
+     "  if (order.status !== \"waiting\") {\n    show(order.status);\n    return;\n  }\n", ""),
+    ("the app name written as HTML", PAGE_MAIN,
+     "view.appName.textContent = order.appName;", "view.appName.innerHTML = order.appName;"),
+    ("the amount shown in base units", PAGE_MAIN,
+     "view.amount.textContent = decimalText(order.amount, order.decimals);",
+     "view.amount.textContent = order.amount.toString();"),
+    ("a send's receiver not shown", PAGE_MAIN,
+     "    showRow(\"receiver\", checksummed(order.receiver));\n", ""),
+    ("the network fee not shown", PAGE_MAIN,
+     "    view.fee.textContent = `about", "    void `about"),
+    # The page's own arithmetic, hashing, and wallet discovery.
+    ("the amount's fraction computed through a JavaScript number", PAGE_AMOUNT,
+     "  const fraction = baseUnits % scale;", "  const fraction = BigInt(Number(baseUnits) % Number(scale));"),
+    ("keccak with the SHA3-256 padding", PAGE_KECCAK,
+     "const PAD_FIRST = 0x01;", "const PAD_FIRST = 0x06;"),
+    ("the permit domain's chain id sent as text", PAGE_EIP712,
+     "domain: { name, version, chainId: Number(chainId), verifyingContract: address(token) },",
+     "domain: { name, version, chainId: chainId.toString(), verifyingContract: address(token) },"),
+    ("window.ethereum offered when a wallet announces itself", PAGE_WALLETS,
+     "    if (announced.size > 0) {", "    if (false) {"),
+    ("each announced wallet replaces the one before", PAGE_WALLETS,
+     "announced.set(detail.info.uuid, ", "announced.set(\"wallet\", "),
+    ("a node error answer taken as a result", PAGE_RPC,
+     "    if (answer.error !== undefined || !Object.hasOwn(answer, \"result\")) {",
+     "    if (!Object.hasOwn(answer, \"result\") && answer.error === undefined) {"),
+    ("node answers taken in the order they arrive", PAGE_RPC,
+     "    results[id] = answer.result;", "    results[answered.size - 1] = answer.result;"),
 ]]
 
 
@@ -1497,6 +2007,7 @@ def copy_workspace():
     for directory in COPIED_DIRECTORIES:
         shutil.copytree(REPO / directory, COPY / directory, copy_function=shutil.copy,
                         ignore=shutil.ignore_patterns("target"))
+    shutil.copy(REPO / CONTRACT_SETTINGS, COPY / CONTRACT_SETTINGS)
 
 
 def build(env: dict[str, str]) -> tuple[str | None, str]:

@@ -1,4 +1,5 @@
 # The test wallets of the wallet proof tests. The tests build them with forge once per test process.
+# TestUsdc.sol is the token of the checkout page tests.
 [profile.default]
 src = "."
 out = "out"

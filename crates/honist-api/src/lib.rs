@@ -13,6 +13,7 @@
 //! An order's signature leaves the engine only in a reply sent after the transaction that stored
 //! the order has committed, and every order reply is read back from the stored row.
 
+mod checkout_page;
 mod key;
 pub mod link_page;
 mod origin;
@@ -40,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+pub use checkout_page::{DEFAULT_PAY_CUTOFF, PageNode, PageNodeError};
 pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
 pub use origin::{OriginError, PublicOrigin};
 
@@ -74,6 +76,11 @@ pub struct ApiState {
     /// How long a link page waits for its proof (`LINK_PAGE_TTL`), in whole seconds from the
     /// database's clock. `link_page::DEFAULT_LINK_PAGE_LIFETIME` unless the deployment sets one.
     pub link_page_lifetime: PageLifetime,
+    /// How long before an order's deadline the checkout page stops offering payment
+    /// (`PAY_CUTOFF_SECONDS`, `DEFAULT_PAY_CUTOFF`), in whole seconds.
+    pub pay_cutoff: Duration,
+    /// The node the checkout page reads the chain through from the user's browser.
+    pub page_node: PageNode,
 }
 
 struct Api {
@@ -85,6 +92,8 @@ struct Api {
     public_origin: PublicOrigin,
     providers: Providers,
     link_page_lifetime: PageLifetime,
+    pay_cutoff_seconds: u64,
+    page_node: PageNode,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -97,6 +106,8 @@ pub fn router(state: ApiState) -> Router {
         public_origin: state.public_origin,
         providers: state.providers,
         link_page_lifetime: state.link_page_lifetime,
+        pay_cutoff_seconds: state.pay_cutoff.as_secs(),
+        page_node: state.page_node,
     };
     Router::new()
         .route("/v1/orders", post(create_order))
@@ -104,6 +115,7 @@ pub fn router(state: ApiState) -> Router {
         .route("/v1/users/{user_id}/orders", get(list_user_orders))
         .merge(link_page::routes())
         .merge(payout_page::routes())
+        .merge(checkout_page::routes(&api.checkout_page_base))
         .method_not_allowed_fallback(method_not_allowed)
         .fallback(not_found)
         .with_state(Arc::new(api))
