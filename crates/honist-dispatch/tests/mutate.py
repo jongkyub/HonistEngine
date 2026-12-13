@@ -22,9 +22,10 @@ stale fingerprint. The script never edits the repository's own files.
 
 One wrong version. The script checks that each file it edits has the sha256 of the repository's
 file, writes the edited text (each old text must occur exactly once), builds the crate's unit
-test binary and its database test binary, which must succeed, runs both against the Postgres at
-HONIST_TEST_DATABASE_URL (the server of `just db-up`), writes the original bytes back, and checks
-the sha256 again. A wrong version is caught when at least one test fails.
+test binary, its database test binary, and its freed-memory test binary, which must succeed, runs
+them against the Postgres at HONIST_TEST_DATABASE_URL (the server of `just db-up`), writes the
+original bytes back, and checks the sha256 again. A wrong version is caught when at least one test
+fails, and, when it names tests in `caught_by`, when one of those fails.
 
 Before the first wrong version, the unchanged copy must build and pass. The exit status is 0 only
 when every wrong version builds and is caught and every file is restored. Logs and results.tsv go
@@ -91,10 +92,13 @@ class Mutant:
     file: str
     # (old text, new text) pairs, applied in order. Each old text occurs exactly once.
     edits: list[tuple[str, str]]
+    # Tests of the rule the wrong version breaks, by the name the test binary prints. When it
+    # names any, the wrong version is caught only when one of them fails.
+    caught_by: tuple[str, ...] = ()
 
 
-def mutant(name: str, file: str, old: str, new: str) -> Mutant:
-    return Mutant(name, file, [(old, new)])
+def mutant(name: str, file: str, old: str, new: str, caught_by: tuple[str, ...] = ()) -> Mutant:
+    return Mutant(name, file, [(old, new)], caught_by)
 
 
 MUTANTS = [
@@ -138,6 +142,23 @@ MUTANTS = [
     mutant("shows the secret in Debug", SECRET,
            'f.write_str("WebhookSecret(..)")',
            'write!(f, "WebhookSecret({:?})", self.0.as_slice())'),
+    # `write!(f, "WebhookSecretKey({:?})", self.0)` and the same for `WebhookSecret` are not here:
+    # `self.0` is a `Zeroizing`, whose `Debug` in zeroize 1.9 writes `Zeroizing { .. }` and no byte
+    # of what it holds, so either prints no more of a secret than the code does. The two versions
+    # above print the bytes themselves.
+    Mutant("keeps the key in memory that is not zeroed", SECRET, [
+        ("pub struct WebhookSecretKey(Zeroizing<[u8; KEY_LEN]>);",
+         "pub struct WebhookSecretKey([u8; KEY_LEN]);"),
+        ("        let key = Self(Zeroizing::new(bytes));\n        bytes.zeroize();\n        key",
+         "        Self(bytes)"),
+    ], ("a_dropped_key_leaves_its_bytes_in_no_freed_block",)),
+    mutant("opens the secret into memory that is not zeroed", SECRET,
+           "    let opened = Zeroizing::new(\n        key.cipher()\n"
+           "            .decrypt(&Nonce::from(nonce), payload)\n"
+           "            .map_err(|_| SecretError::DoesNotOpen)?,\n    );",
+           "    let opened = key\n        .cipher()\n        .decrypt(&Nonce::from(nonce), payload)\n"
+           "        .map_err(|_| SecretError::DoesNotOpen)?;",
+           ("an_opened_secret_leaves_its_bytes_in_no_freed_block",)),
     mutant("signs every app's messages with one app's secret and URL", STORE,
            "WHERE m.event_id = claimed.event_id AND a.id = m.app_id",
            "WHERE m.event_id = claimed.event_id AND a.id = (SELECT id FROM apps ORDER BY id LIMIT 1)"),
@@ -219,6 +240,9 @@ MUTANTS = [
            "            let _ = reply.bytes().await;\n            Reply::Refused(status)\n        }"),
     # The time bound and the lease.
     mutant("has no time bound", SEND, "        .timeout(ATTEMPT_TIME_BOUND)\n", ""),
+    mutant("bounds only the connection", SEND,
+           "        .timeout(ATTEMPT_TIME_BOUND)\n", "        .connect_timeout(ATTEMPT_TIME_BOUND)\n",
+           ("failures::an_attempt_ends_within_two_seconds_after_the_time_bound_however_the_server_stalls",)),
     mutant("has a 30-second time bound", SEND,
            "Duration = Duration::from_secs(15);", "Duration = Duration::from_secs(30);"),
     mutant("has a 10-second time bound", SEND,
@@ -237,6 +261,13 @@ MUTANTS = [
            "Duration::from_secs(4 * ATTEMPT_TIME_BOUND.as_secs())", "Duration::from_secs(24 * 3600)"),
     mutant("claims with no lease", STORE,
            "next_attempt_at = now() + $5", "next_attempt_at = now() + $5 * 0"),
+    Mutant("leases from the dispatcher's clock", STORE, [
+        ("next_attempt_at = now() + $5", "next_attempt_at = to_timestamp($6::float8) + $5"),
+        ("    .bind(lease)\n    .fetch_all(&mut *tx)",
+         "    .bind(lease)\n    .bind(\n        std::time::SystemTime::now()\n"
+         "            .duration_since(std::time::UNIX_EPOCH)\n"
+         "            .map_or(0.0, |since| since.as_secs_f64()),\n    )\n    .fetch_all(&mut *tx)"),
+    ], ("failures::a_claim_leases_by_the_databases_clock_while_the_hosts_clock_is_an_hour_behind",)),
     mutant("leases for less than the time bound", LIB,
            "Duration::from_secs(4 * ATTEMPT_TIME_BOUND.as_secs())", "Duration::from_secs(10)"),
     mutant("claims without SKIP LOCKED", STORE, "FOR UPDATE OF m SKIP LOCKED", "FOR UPDATE OF m"),
@@ -439,8 +470,8 @@ def copy_workspace():
 def build(env: dict[str, str]) -> tuple[list[str] | None, str]:
     """Builds the crate's unit test binary and its database test binary in the copy. Returns
     their paths, or None and the compiler's output."""
-    result = run(["cargo", "test", "-p", "honist-dispatch", "--lib", "--test", "dispatch", "--no-run",
-                  "--locked", "--message-format=json"], COPY, env)
+    result = run(["cargo", "test", "-p", "honist-dispatch", "--lib", "--test", "dispatch",
+                  "--test", "freed_memory", "--no-run", "--locked", "--message-format=json"], COPY, env)
     if result.returncode != 0:
         return None, result.stderr + "\n".join(
             json.loads(line).get("message", {}).get("rendered") or ""
@@ -451,13 +482,13 @@ def build(env: dict[str, str]) -> tuple[list[str] | None, str]:
         if message.get("reason") != "compiler-artifact" or not message.get("executable"):
             continue
         target = message["target"]
-        if target["name"] == "dispatch":
-            binaries["dispatch"] = message["executable"]
+        if target["name"] in ("dispatch", "freed_memory"):
+            binaries[target["name"]] = message["executable"]
         elif target["name"] == "honist_dispatch" and message["profile"]["test"]:
             binaries["lib"] = message["executable"]
-    if set(binaries) != {"lib", "dispatch"}:
-        return None, f"cargo built {binaries}, not the unit and database test binaries"
-    return [binaries["lib"], binaries["dispatch"]], ""
+    if set(binaries) != {"lib", "dispatch", "freed_memory"}:
+        return None, f"cargo built {binaries}, not the unit, database, and freed-memory test binaries"
+    return [binaries["lib"], binaries["dispatch"], binaries["freed_memory"]], ""
 
 
 @dataclass
@@ -495,6 +526,8 @@ def check_mutants_apply(originals: dict[str, bytes]):
     if len(set(names)) != len(names):
         sys.exit(f"mutant names repeat: {sorted({n for n in names if names.count(n) > 1})}")
     for m in MUTANTS:
+        if len(set(m.caught_by)) != len(m.caught_by):
+            sys.exit(f"{m.name}: caught_by names a test twice")
         text = originals[m.file].decode()
         for old, new in m.edits:
             count = text.count(old)
@@ -555,7 +588,7 @@ def main():
                 if tests.problem:
                     status = f"PROBLEM: {tests.problem}"
                     problems.append(m.name)
-                elif failed:
+                elif failed and (not m.caught_by or set(m.caught_by) & set(failed)):
                     status = "CAUGHT"
                 else:
                     status = "NOT CAUGHT"

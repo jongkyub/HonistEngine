@@ -10,11 +10,12 @@ use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
 use honist_db::{AppId, Db, HttpPool};
 use sha2::{Digest, Sha256};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::refusal::Refusal;
+use crate::transaction::roll_back;
 
 const KEY_PREFIX: &str = "hk_";
 const SEPARATOR: char = '_';
@@ -100,7 +101,8 @@ fn presented_key(headers: &HeaderMap) -> Option<&str> {
 
 /// Checks the request's API key and returns its app with a transaction begun for that app. The
 /// key's hash is compared with the app's stored hash in constant time. A missing or malformed
-/// key, an unknown app, and a wrong secret all give `Refusal::Unauthorized`.
+/// key, an unknown app, and a wrong secret all give `Refusal::Unauthorized`, with the transaction
+/// rolled back.
 pub async fn authenticate(
     pool: &HttpPool,
     headers: &HeaderMap,
@@ -108,10 +110,18 @@ pub async fn authenticate(
     let key = presented_key(headers).ok_or(Refusal::Unauthorized)?;
     let app = app_of(key).ok_or(Refusal::Unauthorized)?;
     let mut tx = pool.begin(app).await?;
+    match check_key(&mut tx, app, key).await {
+        Ok(()) => Ok((app, tx)),
+        Err(refusal) => roll_back(tx, Err(refusal)).await,
+    }
+}
+
+/// Refuses `key` unless it hashes to the hash `app`'s row stores. An app with no row has no key.
+async fn check_key(conn: &mut PgConnection, app: AppId, key: &str) -> Result<(), Refusal> {
     let stored: Option<Db<B256>> =
         sqlx::query_scalar("SELECT api_key_hash FROM apps WHERE id = $1")
             .bind(Db(app))
-            .fetch_optional(&mut *tx)
+            .fetch_optional(conn)
             .await?;
     let Some(Db(stored)) = stored else {
         return Err(Refusal::Unauthorized);
@@ -119,5 +129,5 @@ pub async fn authenticate(
     if !bool::from(hash_key(key).as_slice().ct_eq(stored.as_slice())) {
         return Err(Refusal::Unauthorized);
     }
-    Ok((app, tx))
+    Ok(())
 }

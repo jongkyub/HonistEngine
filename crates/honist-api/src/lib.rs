@@ -20,6 +20,7 @@ pub mod payout_page;
 mod refusal;
 mod request;
 mod store;
+mod transaction;
 pub mod wallet_proof;
 
 use std::sync::Arc;
@@ -31,9 +32,12 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use honist_checkout::{ChainId, Deadline, OrderId, OrderSigner, OrderTerms, SignOrderError};
+use honist_checkout::{
+    ChainId, Deadline, OrderId, OrderSigner, OrderTerms, SignOrderError, WalletAddress,
+};
 use honist_db::{AppId, HttpPool, WorkerPool};
 use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
@@ -44,6 +48,7 @@ use payout_page::PageLifetime;
 use refusal::{Refusal, internal};
 use request::{OrderKind, OrderRequest, RequestId, UserId};
 use store::{NewOrder, StoredOrder};
+use transaction::roll_back;
 use wallet_proof::Providers;
 
 /// The most orders one page of a user's orders holds.
@@ -188,7 +193,13 @@ impl OrderReply {
 /// the reads then run in, so the key is valid when the order's terms are read: the check and the
 /// reads run back to back on one connection, with no wait for the body or for a connection
 /// between them. A key replaced after that point, while the signer is called, is not checked a
-/// third time. The reads' transaction ends before the signer is called.
+/// third time. The reads' transaction ends before the signer is called. A new order is signed
+/// only when the reads find the newest stored block of the token's chain at most
+/// `MAX_NEWEST_BLOCK_AGE` old by the database's clock, and its row is committed only when a second
+/// read in the insert's transaction, after the row's insert, finds that chain's newest stored
+/// block at most that old too; otherwise the request is refused with no row stored. A request
+/// whose order is already stored, by this request or by another one with its request id, gets
+/// that order at any age.
 ///
 /// A purchase pays the app's payout wallet and a send pays the receiving user's wallet link, each
 /// read in the reads' transaction with no lock. The insert runs in a second, short transaction
@@ -212,27 +223,16 @@ async fn create_order(
     let request_hash = order.request_hash();
 
     let (_, mut reads) = authenticate(&api.pool, &head.headers).await?;
-    if let Some(stored) = store::order_by_request_id(&mut reads, app, &request_id).await? {
-        return created(&api, app, stored, request_hash);
-    }
-    let token = store::accepted_token(&mut reads, order.chain_id, order.token)
-        .await?
-        .ok_or(Refusal::TokenNotAccepted)?;
-    let contract = store::contract_in_use(&mut reads, order.chain_id)
-        .await?
-        .ok_or(Refusal::NoCheckoutContract)?;
-    let receiver = match &order.kind {
-        OrderKind::Purchase => store::payout_wallet(&mut reads, app).await?,
-        OrderKind::Send { receiving_user_id } => {
-            store::wallet_link(&mut reads, app, receiving_user_id)
-                .await?
-                .ok_or(Refusal::NoWalletLink)?
-        }
+    let read = read_terms(&mut reads, app, &request_id, &order).await;
+    let Terms {
+        token,
+        contract,
+        receiver,
+        block,
+    } = match roll_back(reads, read).await? {
+        Read::Stored(stored) => return created(&api, app, stored, request_hash),
+        Read::New(terms) => terms,
     };
-    let block = store::newest_block(&mut reads, order.chain_id)
-        .await?
-        .ok_or(Refusal::NoBlock)?;
-    reads.rollback().await?;
 
     if *api.signer.deployment() != contract.deployment {
         tracing::error!(
@@ -257,32 +257,116 @@ async fn create_order(
     let signed = api.signer.sign_order(terms).await.map_err(sign_refusal)?;
 
     let mut insert = api.pool.begin(app).await?;
-    store::insert_order(
-        &mut insert,
-        &NewOrder {
-            app,
-            kind: &order.kind,
-            user_id: &order.user_id,
-            token_id: token.id,
-            contract_id: contract.id,
-            signed: &signed,
-            request_id: &request_id,
-            request_hash,
-            created_block: block.number,
-        },
-    )
-    .await
-    .map_err(|error| insert_refusal(&order.kind, error))?;
-    // The order this request inserted, or, when no row was inserted, the one another request
-    // with the same request id stored first. The insert waited for that request to end.
-    let stored = store::order_by_request_id(&mut insert, app, &request_id)
-        .await?
-        .ok_or_else(|| internal("no order after the insert", &request_id.as_str()))?;
+    let new_order = NewOrder {
+        app,
+        kind: &order.kind,
+        user_id: &order.user_id,
+        token_id: token.id,
+        contract_id: contract.id,
+        signed: &signed,
+        request_id: &request_id,
+        request_hash,
+        created_block: block.number,
+    };
+    let stored = match insert_and_read_back(&mut insert, &new_order, order.chain_id).await {
+        Ok(stored) => stored,
+        Err(refusal) => return roll_back(insert, Err(refusal)).await,
+    };
     insert
         .commit()
         .await
         .map_err(|error| insert_refusal(&order.kind, error))?;
     created(&api, app, stored, request_hash)
+}
+
+/// The oldest the newest stored block of the token's chain may be, by the database's clock, when
+/// an order is signed and when it is stored. The chain reader stores a block about every second.
+/// One restart of the reader after a database statement's time-out takes up to about 18 seconds:
+/// the 10-second statement time-out, the 5-second pause before the restart, and one poll with its
+/// 2-second provider limit and its write (an estimate, not a measurement). So one such restart
+/// refuses no order, and once the reader has stopped for good, order creation refuses every new
+/// order from this long after the reader's last block.
+const MAX_NEWEST_BLOCK_AGE: Duration = Duration::from_secs(30);
+
+/// What the reads' transaction found for a request.
+enum Read {
+    /// The order this request id already holds.
+    Stored(StoredOrder),
+    /// The terms of a new order.
+    New(Terms),
+}
+
+struct Terms {
+    token: store::Token,
+    contract: store::ContractInUse,
+    receiver: WalletAddress,
+    block: store::Block,
+}
+
+/// The order `request_id` already holds, or the terms of a new order for `order`: the token, the
+/// checkout contract in use, the receiver, and the newest stored block of the token's chain, which
+/// is at most `MAX_NEWEST_BLOCK_AGE` old.
+async fn read_terms(
+    reads: &mut PgConnection,
+    app: AppId,
+    request_id: &RequestId,
+    order: &OrderRequest,
+) -> Result<Read, Refusal> {
+    if let Some(stored) = store::order_by_request_id(reads, app, request_id).await? {
+        return Ok(Read::Stored(stored));
+    }
+    let token = store::accepted_token(reads, order.chain_id, order.token)
+        .await?
+        .ok_or(Refusal::TokenNotAccepted)?;
+    let contract = store::contract_in_use(reads, order.chain_id)
+        .await?
+        .ok_or(Refusal::NoCheckoutContract)?;
+    let receiver = match &order.kind {
+        OrderKind::Purchase => store::payout_wallet(reads, app).await?,
+        OrderKind::Send { receiving_user_id } => store::wallet_link(reads, app, receiving_user_id)
+            .await?
+            .ok_or(Refusal::NoWalletLink)?,
+    };
+    let block = store::newest_block(reads, order.chain_id)
+        .await?
+        .ok_or(Refusal::NoBlock)?;
+    if block.age > MAX_NEWEST_BLOCK_AGE {
+        return Err(Refusal::ChainReaderBehind);
+    }
+    Ok(Read::New(Terms {
+        token,
+        contract,
+        receiver,
+        block,
+    }))
+}
+
+/// Inserts `order` and reads back the order its request id holds: the one this request inserted,
+/// or, when no row was inserted, the one another request with the same request id stored first.
+/// The insert waited for that request to end. When the order read back is the one this request
+/// inserted, the function reads the newest stored block of `chain_id` once more, after the insert
+/// and its lock waits, and refuses the order when that block is older than `MAX_NEWEST_BLOCK_AGE`
+/// by the database's clock; the caller then rolls the row back.
+async fn insert_and_read_back(
+    insert: &mut PgConnection,
+    order: &NewOrder<'_>,
+    chain_id: ChainId,
+) -> Result<StoredOrder, Refusal> {
+    store::insert_order(insert, order)
+        .await
+        .map_err(|error| insert_refusal(order.kind, error))?;
+    let stored = store::order_by_request_id(insert, order.app, order.request_id)
+        .await?
+        .ok_or_else(|| internal("no order after the insert", &order.request_id.as_str()))?;
+    if stored.id == order.signed.terms().order_id {
+        let newest = store::newest_block(insert, chain_id)
+            .await?
+            .ok_or(Refusal::NoBlock)?;
+        if newest.age > MAX_NEWEST_BLOCK_AGE {
+            return Err(Refusal::ChainReaderBehind);
+        }
+    }
+    Ok(stored)
 }
 
 /// The reply for the order a request id created: refused when that order came from another
@@ -339,11 +423,14 @@ async fn get_order(
     let id = order_id
         .ok()
         .and_then(|Path(id)| Uuid::try_parse(&id).ok())
-        .map(OrderId::from_uuid)
-        .ok_or(Refusal::OrderNotFound)?;
-    let order = store::order_by_id(&mut tx, app, id)
-        .await?
-        .ok_or(Refusal::OrderNotFound)?;
+        .map(OrderId::from_uuid);
+    let found = match id {
+        Some(id) => store::order_by_id(&mut tx, app, id)
+            .await
+            .map_err(Refusal::from),
+        None => Ok(None),
+    };
+    let order = roll_back(tx, found).await?.ok_or(Refusal::OrderNotFound)?;
     Ok(Json(OrderReply::new(&api, app, order)))
 }
 
@@ -368,21 +455,8 @@ async fn list_user_orders(
     page: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Json<OrderPage>, Refusal> {
     let (app, mut tx) = authenticate(&api.pool, &headers).await?;
-    let Ok(Path(user_id)) = user_id else {
-        return Err(Refusal::InvalidUserId);
-    };
-    let user_id = UserId::parse(user_id)?;
-    let Ok(Query(page)) = page else {
-        return Err(Refusal::InvalidCursor);
-    };
-    let before = page
-        .before
-        .map(|id| Uuid::try_parse(&id).map(OrderId::from_uuid))
-        .transpose()
-        .map_err(|_| Refusal::InvalidCursor)?;
-    // One more than a page, to know whether another page follows.
-    let limit = i64::from(ORDERS_PAGE_SIZE) + 1;
-    let mut orders = store::user_orders(&mut tx, app, &user_id, before, limit).await?;
+    let read = user_orders_page(&mut tx, app, user_id, page).await;
+    let mut orders = roll_back(tx, read).await?;
     let page_size = usize::from(ORDERS_PAGE_SIZE);
     let next_before = if orders.len() > page_size {
         orders.truncate(page_size);
@@ -397,4 +471,28 @@ async fn list_user_orders(
             .collect(),
         next_before,
     }))
+}
+
+/// The orders of the user of the path on the page `page` asks for.
+async fn user_orders_page(
+    conn: &mut PgConnection,
+    app: AppId,
+    user_id: Result<Path<String>, PathRejection>,
+    page: Result<Query<PageQuery>, QueryRejection>,
+) -> Result<Vec<StoredOrder>, Refusal> {
+    let Ok(Path(user_id)) = user_id else {
+        return Err(Refusal::InvalidUserId);
+    };
+    let user_id = UserId::parse(user_id)?;
+    let Ok(Query(page)) = page else {
+        return Err(Refusal::InvalidCursor);
+    };
+    let before = page
+        .before
+        .map(|id| Uuid::try_parse(&id).map(OrderId::from_uuid))
+        .transpose()
+        .map_err(|_| Refusal::InvalidCursor)?;
+    // One more than a page, to know whether another page follows.
+    let limit = i64::from(ORDERS_PAGE_SIZE) + 1;
+    Ok(store::user_orders(conn, app, &user_id, before, limit).await?)
 }

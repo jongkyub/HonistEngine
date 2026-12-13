@@ -17,6 +17,10 @@ const SLACK: Duration = Duration::from_secs(2);
 const QUICK: Duration = Duration::from_secs(5);
 /// A claim leases its message for four time bounds.
 const LEASE_SECONDS: i64 = 60;
+/// How far the database's clock runs ahead of the host's in the test of a wrong host clock: far
+/// more than a lease, so a lease counted from the host's clock ends long before the database's
+/// now.
+const DATABASE_CLOCK_AHEAD: Duration = Duration::from_secs(3600);
 /// The attempt before the first one that alerts.
 const ATTEMPTS_BEFORE_ALERTING: i32 = 4;
 
@@ -258,4 +262,36 @@ async fn a_claim_leases_the_message_for_sixty_seconds_from_the_databases_now() {
     receiver.release(0, 200);
     assert_eq!(poll.await.expect("task").expect("poll"), 1);
     assert!(db.message(event_id).await.delivered_at.is_some());
+}
+
+/// The dispatcher's sessions read a database clock an hour ahead of the host's, so the host's
+/// clock is an hour wrong as the database sees it. The lease still ends 60 seconds after the
+/// claim by the database's clock.
+#[tokio::test]
+async fn a_claim_leases_by_the_databases_clock_while_the_hosts_clock_is_an_hour_behind() {
+    let db = TestDb::new().await;
+    let key = TestKey::random();
+    let receiver = Receiver::start(Behavior::Hold).await;
+    let app = add_app(&db, &key, &receiver.url()).await;
+    let event_id = add_message(&db, app.id, BODY).await;
+    let dispatcher = db
+        .dispatcher_with_clock_ahead(&key, DATABASE_CLOCK_AHEAD)
+        .await;
+    let ahead = i64::try_from(DATABASE_CLOCK_AHEAD.as_micros()).expect("micros");
+
+    let before_claim = db.now_micros().await + ahead;
+    let poll = tokio::spawn(async move { dispatcher.poll().await });
+    receiver.wait_for(1, QUICK).await;
+    let after_claim = db.now_micros().await + ahead;
+    let row = db.message(event_id).await;
+    assert_eq!(row.attempts, 1);
+    let lease = seconds(LEASE_SECONDS);
+    assert!(
+        (before_claim + lease..=after_claim + lease).contains(&row.next_attempt_at),
+        "leased until {} s after the claim by the database's clock",
+        (row.next_attempt_at - before_claim) / seconds(1)
+    );
+
+    receiver.release(0, 200);
+    assert_eq!(poll.await.expect("task").expect("poll"), 1);
 }

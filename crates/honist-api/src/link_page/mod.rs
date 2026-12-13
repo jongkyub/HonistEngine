@@ -30,7 +30,7 @@ use honist_db::{AppId, Db};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Api;
@@ -41,6 +41,7 @@ use crate::payout_page::{
 };
 use crate::refusal::{Refusal, internal};
 use crate::request::{UserId, read_body};
+use crate::transaction::{commit_or_roll_back, roll_back};
 use crate::wallet_proof::{Nonce, SignInMessage, SignInTime, Statement, prove};
 
 /// `POST` with the API key: opens a link page for the user of the path.
@@ -129,25 +130,9 @@ async fn open(
     user_id: Result<Path<String>, PathRejection>,
 ) -> Result<(StatusCode, Json<OpenReply>), Refusal> {
     let (app, mut tx) = authenticate(&api.pool, &headers).await?;
-    let Ok(Path(user_id)) = user_id else {
-        return Err(Refusal::InvalidUserId);
-    };
-    let user_id = UserId::parse(user_id)?;
     let lifetime = api.link_page_lifetime.seconds();
-    let token = PageToken::new()?;
-    let expires_at: i64 = sqlx::query_scalar(
-        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at) \
-         SELECT $1, $2, $3, created_at, created_at + $4 * interval '1 second' \
-         FROM date_trunc('second', now()) AS created_at \
-         RETURNING extract(epoch FROM expires_at)::bigint",
-    )
-    .bind(Db(token_hash(&token.0)))
-    .bind(Db(app))
-    .bind(user_id.as_str())
-    .bind(lifetime)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let opened = insert_page(&mut tx, app, user_id, lifetime).await;
+    let (token, expires_at) = commit_or_roll_back(tx, opened).await?;
     tracing::info!(app = %app.as_uuid(), "a link page was opened");
     Ok((
         StatusCode::CREATED,
@@ -161,6 +146,34 @@ async fn open(
             expires_at,
         }),
     ))
+}
+
+/// Inserts a page of `app` for the user of the path that lives `lifetime` whole seconds from the
+/// database's clock. Returns its token and its expiry in unix seconds.
+async fn insert_page(
+    conn: &mut PgConnection,
+    app: AppId,
+    user_id: Result<Path<String>, PathRejection>,
+    lifetime: i64,
+) -> Result<(PageToken, i64), Refusal> {
+    let Ok(Path(user_id)) = user_id else {
+        return Err(Refusal::InvalidUserId);
+    };
+    let user_id = UserId::parse(user_id)?;
+    let token = PageToken::new()?;
+    let expires_at: i64 = sqlx::query_scalar(
+        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at) \
+         SELECT $1, $2, $3, created_at, created_at + $4 * interval '1 second' \
+         FROM date_trunc('second', now()) AS created_at \
+         RETURNING extract(epoch FROM expires_at)::bigint",
+    )
+    .bind(Db(token_hash(&token.0)))
+    .bind(Db(app))
+    .bind(user_id.as_str())
+    .bind(lifetime)
+    .fetch_one(conn)
+    .await?;
+    Ok((token, expires_at))
 }
 
 /// `GET /v1/link-page`: one HTML file with its script inline. The script reads the app id from the
@@ -207,8 +220,8 @@ async fn message(
     let address = wallet_address(&body.address)?;
     let app = page_app(&body.app_id)?;
     let mut tx = api.pool.begin(app).await?;
-    let page = open_page(&mut tx, app, &body.page).await?;
-    tx.rollback().await?;
+    let page = open_page(&mut tx, app, &body.page).await;
+    let page = roll_back(tx, page).await?;
     let message = sign_in_message(&api, app, &body.page, &page, address)?;
     Ok(Json(MessageReply {
         message: message.text(),
@@ -273,32 +286,52 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
         })?;
     let app = page_app(&body.app_id)?;
     let mut tx = api.pool.begin(app).await?;
-    let page = open_page(&mut tx, app, &body.page).await?;
-    tx.rollback().await?;
+    let page = open_page(&mut tx, app, &body.page).await;
+    let page = roll_back(tx, page).await?;
     let message = sign_in_message(&api, app, &body.page, &page, address)?;
     prove(&api.providers, &message, &signature)
         .await
         .map_err(proof_refusal)?;
 
     let mut tx = api.pool.begin(app).await?;
+    let linked = link(&mut tx, app, &body.page, address).await;
+    commit_or_roll_back(tx, linked).await?;
+    tracing::info!(
+        app = %app.as_uuid(),
+        wallet = %address,
+        "a wallet was linked on a link page"
+    );
+    Ok(Json(ProofReply {
+        address: address.to_checksum(None),
+    }))
+}
+
+/// Marks the page of `token` used, while it is unused and unexpired, links `address` to the page's
+/// user, and inserts the `wallet_linked` message.
+async fn link(
+    tx: &mut Transaction<'static, Postgres>,
+    app: AppId,
+    token: &str,
+    address: Address,
+) -> Result<(), Refusal> {
     // The link commits before the page's reply says so, whatever `synchronous_commit` the server
     // or the role sets.
     sqlx::query("SET LOCAL synchronous_commit = on")
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let user_id: Option<String> = sqlx::query_scalar(
         "UPDATE link_pages SET used_at = now() \
          WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \
          RETURNING user_id",
     )
-    .bind(Db(token_hash(&body.page)))
+    .bind(Db(token_hash(token)))
     .bind(Db(app))
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(user_id) = user_id else {
         return Err(Refusal::LinkPageUnavailable);
     };
-    if contract_address(&mut tx, address).await? {
+    if contract_address(tx, address).await? {
         return Err(Refusal::LinkedWalletRefused);
     }
     // The upsert takes the link row's lock, and only then reads the clock for the proven time, so
@@ -316,7 +349,7 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
         .bind(&user_id)
         .bind(Db(address))
         .bind(RFC3339_MICROS)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
     let message_body = serde_json::to_string(&WalletLinkedBody {
         kind: WALLET_LINKED,
@@ -336,17 +369,9 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
     .bind(Uuid::now_v7())
     .bind(Db(app))
     .bind(&message_body)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    tracing::info!(
-        app = %app.as_uuid(),
-        wallet = %address,
-        "a wallet was linked on a link page"
-    );
-    Ok(Json(ProofReply {
-        address: address.to_checksum(None),
-    }))
+    Ok(())
 }
 
 /// Reads at most `limit` bytes of `body` and parses the JSON of `shape`. A refusal never quotes

@@ -2,14 +2,14 @@
 """Shows that the honist-test-db tests fail for a wrong version of the crate's source, one wrong
 version at a time.
 
-A wrong version is one or two text edits to crates/honist-test-db/src/lib.rs that break a rule
-the copies keep: a template name that two migration sets share or that leaves out part of what
-the template holds, a build that two sessions run at once, a template named before its
-migrations are in it or while a session is open on it, a template that accepts sessions, a build
-that takes what a copy would lose, a copy with other grants or another owner than a migrated
-database, a refused clone that makes no copy, a copy error taken for a refused clone, and so on.
-MUTANTS below lists them, each with the tests whose failure catches it. `just
-check-test-db-mutants` runs this script.
+A wrong version is one or two text edits to crates/honist-test-db/src/lib.rs or src/compare.rs
+that break a rule the copies keep: a template name that two migration sets share or that leaves
+out part of what the template holds, a build that two sessions run at once, a template named
+before its migrations are in it or while a session is open on it, a template that accepts
+sessions, a build that takes what a copy would lose, a copy with other grants or another owner
+than a migrated database, a refused clone that makes no copy, a copy error taken for a refused
+clone, a comparison that passes two databases that differ, and so on. MUTANTS below lists them,
+each with the tests whose failure catches it. `just check-test-db-mutants` runs this script.
 
 Usage: python3 -I crates/honist-test-db/tests/mutate.py [WORD...]
 With words, it runs only the wrong versions whose name holds one of them.
@@ -20,8 +20,8 @@ target/test-db-mutants/workspace and builds there with a target folder of its ow
 gives every copied file a fresh modification time, so cargo builds from the copy and not from a
 stale fingerprint. The script never edits the repository's own files.
 
-One wrong version. The script checks that lib.rs has the sha256 of the repository's file, writes
-the edited text (each old text must occur exactly once), builds the crate's test binary, which
+One wrong version. The script checks that the file it edits has the sha256 of the repository's
+file, writes the edited text (each old text must occur exactly once), builds the crate's test binary, which
 must succeed, starts a throwaway Postgres 18 of its own, runs the tests against it, stops it, and
 writes the original bytes back. A server of its own for each run keeps a template that a wrong
 version built from being copied by the next run: a template's name holds a digest of what it
@@ -31,7 +31,7 @@ version is a problem, never a catch. EQUIVALENT lists the wrong versions that be
 does, each with the reason, and they must pass every test.
 
 Before the first wrong version, the unchanged copy must build and pass. The exit status is 0 only
-when every wrong version is caught or equivalent as listed and the file is restored. Needs
+when every wrong version is caught or equivalent as listed and every file is restored. Needs
 PostgreSQL 18's initdb and pg_ctl, and its pg_dump, on PATH. Logs and results.tsv go to
 target/test-db-mutants.
 """
@@ -54,6 +54,7 @@ sys.stdout.reconfigure(line_buffering=True)
 REPO = Path(__file__).resolve().parents[3]
 CRATE = Path("crates") / "honist-test-db"
 LIB = f"{CRATE}/src/lib.rs"
+COMPARE = f"{CRATE}/src/compare.rs"
 WORK = REPO / "target" / "test-db-mutants"
 COPY = WORK / "workspace"
 CARGO_TARGET = WORK / "cargo-target"
@@ -88,6 +89,10 @@ T_REFUSED = "tests::a_clone_that_postgres_refuses_is_made_with_wal_log_and_so_is
 T_NO_REFUSAL = "tests::a_failed_clone_that_is_no_refusal_fails_the_copy"
 T_GRANTS = "tests::a_copy_holds_the_database_grants_its_migrations_make"
 T_PREFIX = "tests::a_database_whose_name_begins_with_a_template_name_is_no_template"
+T_HELD = "tests::a_build_drops_a_building_database_that_a_dead_build_left_with_a_session_open"
+T_MOVED = "tests::text_moved_between_a_migrations_description_and_its_sql_changes_the_template_name"
+T_SAME = "compare::tests::two_copies_of_a_template_are_the_same_and_a_difference_made_by_hand_is_named"
+T_PARTS = "compare::tests::each_part_of_a_snapshot_holds_a_difference_made_in_what_it_reads"
 # The tests that build a template and use it.
 BUILDS = [T_COPY, T_CHANGED, T_ROLES, T_TWO, T_SESSION, T_LEFT_OVER, T_GRANTS, T_PREFIX]
 
@@ -100,6 +105,12 @@ REFUSE = "    refuse_what_a_copy_would_lose(conn, BUILDING).await;\n"
 DIGEST_HEX_LEN = "const DIGEST_HEX_LEN: usize = 32;"
 
 
+def compare_block(label: str, field: str) -> str:
+    """The call of `assert_same_database` that compares one part of the two snapshots."""
+    return (f'    assert_same(\n        &differ("{label}"),\n        expected,\n        actual,\n'
+            f'        &want.{field},\n        &got.{field},\n    );\n')
+
+
 @dataclass
 class Mutant:
     name: str
@@ -107,10 +118,12 @@ class Mutant:
     edits: list[tuple[str, str]]
     # The tests whose failure catches it. None for an equivalent version.
     caught_by: list[str] | None
+    # The file it edits, from the workspace root.
+    file: str = LIB
 
 
-def mutant(name: str, old: str, new: str, caught_by: list[str] | None) -> Mutant:
-    return Mutant(name, [(old, new)], caught_by)
+def mutant(name: str, old: str, new: str, caught_by: list[str] | None, file: str = LIB) -> Mutant:
+    return Mutant(name, [(old, new)], caught_by, file)
 
 
 MUTANTS = [
@@ -207,6 +220,60 @@ MUTANTS = [
            'let option = if grantable && false { " WITH GRANT OPTION" } else { "" };', [T_GRANTS]),
     mutant("the grant copy skips every template", "    if !changed {\n        return;\n    }",
            "    if true || !changed {\n        return;\n    }", [T_COPY, T_GRANTS]),
+    # A build that a dead build left behind, and the template's name.
+    mutant("a building database that a dead build left with a session open is dropped without FORCE",
+           '"DROP DATABASE IF EXISTS {BUILDING} WITH (FORCE)"', '"DROP DATABASE IF EXISTS {BUILDING}"',
+           [T_HELD]),
+    mutant("the digest takes each field without its length",
+           '        digest.update(u64::try_from(bytes.len()).expect("length").to_le_bytes());\n', "",
+           [T_MOVED]),
+    # The comparison of two databases. A comparison that leaves out the owners, the grants, the
+    # rights, or the database's own settings is not here: pg_dump's lines show each difference the
+    # tests make in those parts, so the comparison still fails, at its pg_dump lines. Nor is one
+    # that runs pg_dump without --create or with --no-owner --no-privileges: the owners, grants,
+    # and database settings parts still show what the dump then leaves out.
+    mutant("the comparison leaves out the pg_dump lines", compare_block("pg_dump lines", "dump"), "",
+           [T_SAME], COMPARE),
+    mutant("the comparison leaves out the migration rows", compare_block("migration rows", "history"), "",
+           [T_SAME], COMPARE),
+    mutant("the comparison reads the expected snapshot from the actual database",
+           "let want = snapshot(admin, expected).await;", "let want = snapshot(admin, actual).await;",
+           [T_SAME], COMPARE),
+    mutant("the comparison reads the actual snapshot from the expected database",
+           "let got = snapshot(admin, actual).await;", "let got = snapshot(admin, expected).await;",
+           [T_SAME], COMPARE),
+    mutant("a part's comparison never fails", "    if expected == actual {\n        return;\n    }",
+           "    if true {\n        return;\n    }", [T_SAME], COMPARE),
+    mutant("the migration history leaves out the checksum",
+           '"SELECT version, description, success, checksum FROM _sqlx_migrations ORDER BY version"',
+           "\"SELECT version, description, success, ''::bytea FROM _sqlx_migrations ORDER BY version\"",
+           [T_SAME, T_PARTS], COMPARE),
+    mutant("the owners are only those of the database and its schemas",
+           "const FIRST_NORMAL_OID: i64 = 16_384;", "const FIRST_NORMAL_OID: i64 = i64::MAX;",
+           [T_PARTS], COMPARE),
+    mutant("the rights are only those of PUBLIC",
+           "VALUES ('public'), ('honist_owner'), ('honist_http'), ('honist_worker')", "VALUES ('public')",
+           [T_PARTS], COMPARE),
+    mutant("the database's own settings leave out its comment",
+           "coalesce(shobj_description(oid, 'pg_database'), 'none')", "'none'", [T_PARTS], COMPARE),
+    mutant("the database's own settings leave out its connection limit",
+           "SELECT 'connection limit', datconnlimit::text FROM", "SELECT 'connection limit', '-1' FROM",
+           [T_PARTS], COMPARE),
+    mutant("the database's own settings leave out the settings made on it",
+           "FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase\n"
+           "WHERE d.datname = current_database()",
+           "FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase\nWHERE false",
+           [T_PARTS], COMPARE),
+    mutant("the grants leave out column grants",
+           "    UNION ALL SELECT 'pg_class'::regclass, attrelid, attnum, attacl FROM pg_attribute\n", "",
+           [T_PARTS], COMPARE),
+    mutant("the rights leave out columns",
+           "UNION ALL\nSELECT 'column', h.role, a.attrelid::regclass::text || '.' || quote_ident(a.attname), "
+           "p.privilege,\n    has_column_privilege(h.role, a.attrelid, a.attnum, p.privilege)\n"
+           "FROM holders h, own_classes c JOIN pg_attribute a ON a.attrelid = c.oid,\n"
+           "    unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'REFERENCES']) p(privilege)\n"
+           "WHERE c.relkind IN ('r', 'v', 'm', 'p', 'f') AND a.attnum > 0 AND NOT a.attisdropped\n", "",
+           [T_PARTS], COMPARE),
 ]
 
 # The wrong versions that behave as the code does, by name, with the reason.
@@ -338,18 +405,18 @@ def test_panic(output: str, test: str) -> str:
     return " ".join(panics[-1].split())[:PANIC_SHOWN] if panics else ""
 
 
-def check_mutants_apply(original: str):
+def check_mutants_apply(originals: dict[str, bytes]):
     names = [m.name for m in MUTANTS]
     if len(set(names)) != len(names):
         sys.exit(f"mutant names repeat: {sorted({n for n in names if names.count(n) > 1})}")
     if set(EQUIVALENT) != {m.name for m in MUTANTS if m.caught_by is None}:
         sys.exit("EQUIVALENT and the mutants without tests differ")
     for m in MUTANTS:
-        text = original
+        text = originals[m.file].decode()
         for old, new in m.edits:
             count = text.count(old)
             if count != 1:
-                sys.exit(f"{m.name}: {LIB} holds {count} copies of {old!r}, not one")
+                sys.exit(f"{m.name}: {m.file} holds {count} copies of {old!r}, not one")
             if old == new:
                 sys.exit(f"{m.name}: an edit changes nothing")
             text = text.replace(old, new)
@@ -372,8 +439,8 @@ def main():
     selected = [m for m in MUTANTS if not words or any(word in m.name for word in words)]
     if not selected:
         sys.exit(f"no mutant name holds any of: {words}")
-    original = (REPO / LIB).read_bytes()
-    check_mutants_apply(original.decode())
+    originals = {file: (REPO / file).read_bytes() for file in sorted({m.file for m in MUTANTS})}
+    check_mutants_apply(originals)
 
     shutil.rmtree(LOG_DIR, ignore_errors=True)
     LOG_DIR.mkdir(parents=True)
@@ -390,11 +457,11 @@ def main():
         sys.exit(f"the unchanged copy fails its tests: {control.problem} {control.failed}; see {LOG_DIR}/control.log")
     print(f"control (unchanged): the honist-test-db tests pass; {len(selected)} wrong versions to run")
 
-    path = COPY / LIB
     rows, bad = [], []
     for index, m in enumerate(selected, 1):
+        path, original = COPY / m.file, originals[m.file]
         if sha256(path.read_bytes()) != sha256(original):
-            sys.exit(f"{LIB} is not the original before {m.name!r}")
+            sys.exit(f"{m.file} is not the original before {m.name!r}")
         log = [f"=== {m.name}\n--- {m.edits!r}"]
         failed, detail = [], ""
         try:
@@ -419,7 +486,7 @@ def main():
             path.write_bytes(original)
             (LOG_DIR / f"{index:02d}.log").write_text("\n".join(log))
         if sha256(path.read_bytes()) != sha256(original):
-            sys.exit(f"restoring {LIB} after {m.name!r} left it changed")
+            sys.exit(f"restoring {m.file} after {m.name!r} left it changed")
         if status not in ("CAUGHT", "equivalent"):
             bad.append(m.name)
         print(f"{index:02d} {status:<10} {m.name} | {len(failed)} failing | {detail}")
@@ -428,8 +495,11 @@ def main():
     (WORK / "results.tsv").write_text(
         "\t".join(["#", "wrong version", "result", "failing tests", "catching test: its failure, or why equivalent"])
         + "\n" + "\n".join(rows) + "\n")
+    for file, original in originals.items():
+        if sha256((COPY / file).read_bytes()) != sha256(original):
+            sys.exit(f"{file} differs from the original at the end")
     print(f"\n{len(selected) - len(bad)} of {len(selected)} wrong versions caught or equivalent; "
-          f"{LIB} restored; took {time.monotonic() - started:.0f} s")
+          f"every file restored; took {time.monotonic() - started:.0f} s")
     if bad:
         print("NOT CAUGHT OR A PROBLEM: " + "; ".join(bad))
     sys.exit(1 if bad else 0)

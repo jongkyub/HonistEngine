@@ -11,10 +11,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::chain::sign;
-use crate::link_pages::{Page, link, link_with, message, open, proof, wait_until, wallet_link};
+use crate::link_pages::{
+    Page, link, link_with, message, open, open_reply, proof, wait_until, wallet_link,
+};
 use crate::support::{
-    ControlledKey, HTTP_CONNECTIONS, ONE_USDC, Reply, TestApi, TestApp, address_of, unique_address,
-    verified_digest,
+    CHAIN, ControlledKey, HTTP_CONNECTIONS, LONGEST_ID, ONE_USDC, Reply, TestApi, TestApp,
+    address_of, insert_token, set_contract_time, unique_address, verified_digest,
 };
 
 const PAYER: &str = "alice";
@@ -25,7 +27,7 @@ const OVERLAPPING_SENDS: usize = 3;
 const RACES: usize = 50;
 
 /// A send of one USDC from `user` to `receiving`.
-fn send_body(api: &TestApi, user: &str, receiving: &str) -> Value {
+pub fn send_body(api: &TestApi, user: &str, receiving: &str) -> Value {
     let mut body = api.purchase(user, ONE_USDC);
     body["kind"] = json!("send");
     body["receiving_user_id"] = json!(receiving);
@@ -189,6 +191,23 @@ async fn a_send_to_oneself_is_refused() {
     let reply = send(&api, &app, "send-1", &send_body(&api, PAYER, PAYER)).await;
     assert_eq!(reply.code(422), "send_to_self");
     assert_eq!(api.order_count().await, 0);
+}
+
+/// A send to oneself is a send to the same user id byte for byte: `alice` pays `alice ` and
+/// ` alice`, which are other users with wallets of their own, and `alice ` cannot pay `alice `.
+#[tokio::test]
+async fn a_send_between_user_ids_that_differ_by_a_space_is_not_a_send_to_oneself() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let trailing = link(&api, &app, "alice%20").await;
+    let leading = link(&api, &app, "%20alice").await;
+    link(&api, &app, "alice").await;
+    let one = send(&api, &app, "s1", &send_body(&api, "alice", "alice ")).await;
+    assert_eq!(address_of(&one.order()["receiver"]), trailing);
+    let two = send(&api, &app, "s2", &send_body(&api, "alice ", " alice")).await;
+    assert_eq!(address_of(&two.order()["receiver"]), leading);
+    let own = send(&api, &app, "s3", &send_body(&api, "alice ", "alice ")).await;
+    assert_eq!(own.code(422), "send_to_self");
 }
 
 /// A send to oneself is a send to the same user id, byte for byte: `Alice` may pay `alice`, and
@@ -545,4 +564,81 @@ async fn a_send_racing_a_relink_pays_the_link_its_transaction_committed_with() {
              {refused} refused and sent again"
         );
     }
+}
+
+/// A send whose receiving user's linked wallet has since become a token is refused as
+/// `receiver_refused`, the purchase's code for a receiver that is no wallet, and stores nothing.
+#[tokio::test]
+async fn a_send_to_a_link_that_became_a_token_is_refused_as_no_wallet() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let wallet = link(&api, &app, RECEIVER).await;
+    insert_token(&api.db, CHAIN, wallet).await;
+    let reply = send(&api, &app, "token", &send_body(&api, PAYER, RECEIVER)).await;
+    assert_eq!(reply.code(422), "receiver_refused");
+    assert_eq!(api.order_count().await, 0);
+}
+
+/// The request hash of a send covers the receiving user id whole, in its own case and to its last
+/// byte: under the request id of a send to `bob`, a send to an id that differs only in case, in a
+/// space, or in one byte is another request, and so is a send to an id that agrees with a stored
+/// one in its first 103 bytes and differs in its 104th.
+#[tokio::test]
+async fn a_sends_request_hash_covers_the_receiving_user_id_whole() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    link(&api, &app, "bob").await;
+    send(&api, &app, "r", &send_body(&api, PAYER, "bob"))
+        .await
+        .order();
+    for other in ["Bob", " bob", "bob ", "bobx", "bo"] {
+        let reply = send(&api, &app, "r", &send_body(&api, PAYER, other)).await;
+        assert_eq!(reply.code(422), "request_id_reused", "{other:?}");
+    }
+    let common = format!("bob{}", "x".repeat(100));
+    let (one, two) = (format!("{common}1"), format!("{common}2"));
+    link(&api, &app, &one).await;
+    send(&api, &app, "long", &send_body(&api, PAYER, &one))
+        .await
+        .order();
+    let reply = send(&api, &app, "long", &send_body(&api, PAYER, &two)).await;
+    assert_eq!(reply.code(422), "request_id_reused");
+    assert_eq!(api.order_count().await, 2);
+}
+
+/// A send sent again under its request id gets its stored order with nothing read or signed
+/// again: it still comes back once the checkout contract is retired and the signer fails.
+#[tokio::test]
+async fn a_stored_send_comes_back_with_nothing_read_or_signed_again() {
+    let key = ControlledKey::new();
+    let api = TestApi::with_key(key.clone()).await;
+    let app = api.create_app().await;
+    link(&api, &app, RECEIVER).await;
+    let body = send_body(&api, PAYER, RECEIVER);
+    let first = send(&api, &app, "again", &body).await;
+    first.order();
+    set_contract_time(&api.db, api.contract_id, "retired_at").await;
+    key.set_failing(true);
+    assert_eq!(send(&api, &app, "again", &body).await, first);
+}
+
+/// The longest receiving user id is 255 bytes, counted in bytes: 85 three-byte characters are a
+/// user with a link to pay, and one more byte is refused, as a send's receiving user and as the
+/// user of a link page.
+#[tokio::test]
+async fn a_receiving_user_id_is_at_most_255_bytes() {
+    const THREE_BYTE_CHARACTERS: usize = 85;
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let longest = "한".repeat(THREE_BYTE_CHARACTERS);
+    assert_eq!(longest.len(), LONGEST_ID);
+    let too_long = format!("{longest}a");
+    link(&api, &app, &longest).await;
+    send(&api, &app, "a", &send_body(&api, PAYER, &longest))
+        .await
+        .order();
+    let reply = send(&api, &app, "b", &send_body(&api, PAYER, &too_long)).await;
+    assert_eq!(reply.code(400), "invalid_user_id");
+    let page = open_reply(&api, &app.key, &too_long).await;
+    assert_eq!(page.code(400), "invalid_user_id");
 }

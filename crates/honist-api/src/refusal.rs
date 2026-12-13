@@ -39,6 +39,9 @@ pub enum Refusal {
     PayoutWalletChanged,
     NoCheckoutContract,
     NoBlock,
+    /// The newest stored block of the token's chain is older than `MAX_NEWEST_BLOCK_AGE`, so the
+    /// engine is not reading that chain now and would not see a payment of the order.
+    ChainReaderBehind,
     /// The signer is for a deployment other than the checkout contract in use.
     SignerNotForContract,
     SignerFailed,
@@ -167,6 +170,13 @@ impl Refusal {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no_block",
                 "the engine has stored no block of the token's chain yet".into(),
+            ),
+            Self::ChainReaderBehind => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "chain_reader_behind",
+                "the engine has stored no recent block of the token's chain, so it is not reading \
+                 that chain now"
+                    .into(),
             ),
             Self::SignerNotForContract => (
                 StatusCode::SERVICE_UNAVAILABLE,

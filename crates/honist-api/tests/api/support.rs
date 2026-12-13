@@ -14,6 +14,7 @@ use alloy_primitives::{Address, B256, Signature, U256, address, hex};
 use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
+use futures_util::FutureExt;
 use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers;
 use honist_api::{ApiState, PublicOrigin, new_api_key, router};
@@ -71,10 +72,9 @@ pub const ORDER_LIFETIME_SECONDS: u64 = 15 * 60;
 /// The link page lifetime of every test engine: not the default, so a page that lives the default
 /// in place of the engine's setting shows.
 pub const LINK_PAGE_LIFETIME_SECONDS: u64 = 10 * 60;
-/// The first stored block: its number, and a time in 2001, far from the server's clock, so a
-/// deadline counted from the clock would show.
+/// The number of the first stored block of a chain. Its time is the database's clock when the
+/// engine starts (`TestApi::first_block_time`).
 pub const FIRST_BLOCK: i64 = 7_000;
-pub const FIRST_BLOCK_TIME: u64 = 1_000_000_000;
 pub const CHECKOUT_PAGE: &str = "https://pay.example/checkout/";
 /// The longest request id and user id the API takes, in bytes.
 pub const LONGEST_ID: usize = 255;
@@ -159,6 +159,9 @@ fn capture_logs() {
 pub struct TestDb {
     name: String,
     admin: PgConnectOptions,
+    /// What `http` and `worker` pass each connection the code hands back through before they test
+    /// it and take it back.
+    pub gate: ReleaseGate,
     pub http: HttpPool,
     pub worker: PgPool,
     /// `worker` as the API takes it.
@@ -191,9 +194,18 @@ impl TestDb {
         .expect("ALTER DATABASE");
         conn.close().await.expect("close");
 
-        let http_raw = pool(&admin, &name, honist_db::HTTP_ROLE, HTTP_CONNECTIONS).await;
+        let gate = ReleaseGate::open();
+        let http_raw =
+            gated_pool(&admin, &name, honist_db::HTTP_ROLE, HTTP_CONNECTIONS, &gate).await;
         let http = HttpPool::new(http_raw).await.expect("HttpPool");
-        let worker = pool(&admin, &name, honist_db::WORKER_ROLE, WORKER_CONNECTIONS).await;
+        let worker = gated_pool(
+            &admin,
+            &name,
+            honist_db::WORKER_ROLE,
+            WORKER_CONNECTIONS,
+            &gate,
+        )
+        .await;
         let worker_pool = WorkerPool::new(worker.clone()).await.expect("WorkerPool");
         let superuser = PgPoolOptions::new()
             .max_connections(OTHER_CONNECTIONS)
@@ -203,6 +215,7 @@ impl TestDb {
         Self {
             name,
             admin,
+            gate,
             http,
             worker,
             worker_pool,
@@ -247,6 +260,76 @@ async fn pool(admin: &PgConnectOptions, database: &str, role: &str, size: u32) -
         .connect_with(admin.clone().username(role).database(database))
         .await
         .unwrap_or_else(|e| panic!("connect as {role}: {e}"))
+}
+
+/// `pool` whose connections pass `gate` when the code hands them back.
+async fn gated_pool(
+    admin: &PgConnectOptions,
+    database: &str,
+    role: &str,
+    size: u32,
+    gate: &ReleaseGate,
+) -> PgPool {
+    let gate = gate.clone();
+    PgPoolOptions::new()
+        .max_connections(size)
+        .after_release(move |_, _| {
+            let gate = gate.clone();
+            async move {
+                gate.pass().await;
+                Ok(true)
+            }
+            .boxed()
+        })
+        .connect_with(admin.clone().username(role).database(database))
+        .await
+        .unwrap_or_else(|e| panic!("connect as {role}: {e}"))
+}
+
+/// Where a pool's connection waits, once the code hands it back, before the pool tests it and
+/// takes it back. That test is the first thing the pool sends on it: when the code dropped a
+/// transaction without ending it, sqlx queued the `ROLLBACK`, and the test sends it. So while
+/// the gate is shut, a connection that the code left in a transaction stays in it, and the test
+/// of a route sees a transaction the route did not end before its reply. A connection that waits
+/// passes once the gate opens, even when the gate shuts again before the connection's task runs.
+#[derive(Clone)]
+pub struct ReleaseGate(Arc<tokio::sync::watch::Sender<GateState>>);
+
+#[derive(Clone, Copy)]
+struct GateState {
+    open: bool,
+    /// How many times the gate has opened after it was shut.
+    reopened: u64,
+}
+
+impl ReleaseGate {
+    fn open() -> Self {
+        let state = GateState {
+            open: true,
+            reopened: 0,
+        };
+        Self(Arc::new(tokio::sync::watch::channel(state).0))
+    }
+
+    pub fn shut(&self) {
+        self.0.send_modify(|state| state.open = false);
+    }
+
+    pub fn reopen(&self) {
+        self.0.send_modify(|state| {
+            state.open = true;
+            state.reopened += 1;
+        });
+    }
+
+    async fn pass(&self) {
+        let mut state = self.0.subscribe();
+        let seen = state.borrow().reopened;
+        state
+            .wait_for(|state| state.open || state.reopened > seen)
+            .await
+            .expect("the gate's sender lives in the pool's hook");
+    }
 }
 
 /// The order signer `open_order_signer` opens from the plain test key `key` for `deployment`.
@@ -396,6 +479,9 @@ pub struct TestApi {
     pub token: Address,
     pub token_id: i64,
     pub contract_id: i64,
+    /// The time of the first stored block of `CHAIN`, in unix seconds: the database's clock when
+    /// the engine started, in whole seconds.
+    pub first_block_time: u64,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -470,6 +556,7 @@ impl TestApi {
             token: self.token,
             token_id: self.token_id,
             contract_id: self.contract_id,
+            first_block_time: self.first_block_time,
             server,
         }
     }
@@ -507,7 +594,7 @@ impl TestApi {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .expect("client");
-        let api = Self {
+        let mut api = Self {
             db: Arc::new(db),
             base: origin.to_string(),
             origin,
@@ -515,9 +602,11 @@ impl TestApi {
             token,
             token_id,
             contract_id,
+            first_block_time: 0,
             server,
         };
-        api.add_block(CHAIN, FIRST_BLOCK_TIME).await;
+        let (_, first_block_time) = api.add_block_aged(CHAIN, Duration::ZERO).await;
+        api.first_block_time = first_block_time;
         api
     }
 
@@ -580,6 +669,38 @@ impl TestApi {
         .await
         .expect("block");
         number
+    }
+
+    /// Stores the next block of `chain` with a time `age` before the database's clock, in whole
+    /// seconds. Returns its number and its time.
+    pub async fn add_block_aged(&self, chain: ChainId, age: Duration) -> (i64, u64) {
+        let now: i64 = sqlx::query_scalar("SELECT floor(extract(epoch FROM now()))::bigint")
+            .fetch_one(&self.db.superuser)
+            .await
+            .expect("the database's clock");
+        let time = u64::try_from(now).expect("a time after 1970") - age.as_secs();
+        (self.add_block(chain, time).await, time)
+    }
+
+    /// The backends of the API's two roles in this test's database that are in a transaction,
+    /// each with its pid, role, state, transaction start, and last statement. A statement that
+    /// fails inside a transaction aborts it: Postgres then clears the backend's `xact_start`, and
+    /// the backend stays in the transaction, in the state `idle in transaction (aborted)`, until
+    /// its `ROLLBACK`.
+    pub async fn backends_in_a_transaction(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT format('pid=%s role=%s state=%s xact_start=%s query=%s', pid, usename, \
+                 state, xact_start, query) \
+             FROM pg_stat_activity \
+             WHERE datname = current_database() AND usename IN ($1, $2) \
+                 AND (xact_start IS NOT NULL OR state = 'idle in transaction (aborted)') \
+             ORDER BY pid",
+        )
+        .bind(honist_db::HTTP_ROLE)
+        .bind(honist_db::WORKER_ROLE)
+        .fetch_all(&self.db.superuser)
+        .await
+        .expect("pg_stat_activity")
     }
 
     /// A purchase body for the token in use.
@@ -666,10 +787,13 @@ impl TestApi {
     }
 
     /// Each `honist_http` and `honist_worker` backend of this test's database, by its process id,
-    /// with the time its state last changed: a statement sent on any of them changes the list.
+    /// with the time its last statement started: a statement sent on any of them changes the
+    /// list. sqlx tests each connection the code hands back with a lone Sync message, which can
+    /// reach the backend after the reply. That message starts no statement: it moves the backend's
+    /// `state_change` and leaves its `query_start` as it is.
     pub async fn run_time_backends(&self) -> Vec<(i32, String)> {
         sqlx::query_as(
-            "SELECT pid, coalesce(state_change::text, '') FROM pg_stat_activity \
+            "SELECT pid, coalesce(query_start::text, '') FROM pg_stat_activity \
              WHERE datname = current_database() AND usename IN ($1, $2) ORDER BY pid",
         )
         .bind(honist_db::HTTP_ROLE)

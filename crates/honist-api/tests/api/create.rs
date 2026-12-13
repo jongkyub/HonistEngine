@@ -2,6 +2,8 @@
 //! with a deadline counted from the newest stored block; a request id makes at most one order;
 //! and no signature leaves without a committed row.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use alloy_primitives::{Address, U256, address, hex};
 use futures_util::future::join_all;
 use honist_checkout::{Amount, CheckoutDeployment, Deadline};
@@ -9,13 +11,17 @@ use honist_db::Db;
 use serde_json::{Value, json};
 
 use crate::support::{
-    CHAIN, CHECKOUT_PAGE, CONTRACT, ControlledKey, DEPLOYMENT, FIRST_BLOCK, FIRST_BLOCK_TIME,
-    HTTP_CONNECTIONS, LONGEST_ID, ONE_USDC, ORDER_LIFETIME_SECONDS, OTHER_CHAIN, Reply, SIGNER,
-    SIGNER_KEY, TestApi, TestApp, address_of, insert_contract, insert_token, logs,
-    set_contract_time, unique_address, verified_digest,
+    CHAIN, CHECKOUT_PAGE, CONTRACT, ControlledKey, DEPLOYMENT, FIRST_BLOCK, HTTP_CONNECTIONS,
+    LONGEST_ID, ONE_USDC, ORDER_LIFETIME_SECONDS, OTHER_CHAIN, Reply, SIGNER, SIGNER_KEY, TestApi,
+    TestApp, address_of, insert_contract, insert_token, logs, set_contract_time, unique_address,
+    verified_digest,
 };
 
 const USER: &str = "user-1";
+/// The ages of two blocks stored after the first, by the database's clock: both under the
+/// 30 seconds within which an order is signed.
+const OLDER_BLOCK_AGE: Duration = Duration::from_secs(25);
+const NEWEST_BLOCK_AGE: Duration = Duration::from_secs(20);
 
 /// What a 201 carries, field by field, and that the row holds the same terms and signature.
 #[tokio::test]
@@ -35,7 +41,10 @@ async fn a_new_order_replies_its_stored_terms_signed_by_the_deployments_signer()
     assert_eq!(address_of(&order["token"]["address"]), api.token);
     assert_eq!(order["amount"], ONE_USDC);
     assert_eq!(address_of(&order["receiver"]), app.payout);
-    assert_eq!(order["deadline"], FIRST_BLOCK_TIME + ORDER_LIFETIME_SECONDS);
+    assert_eq!(
+        order["deadline"],
+        api.first_block_time + ORDER_LIFETIME_SECONDS
+    );
     assert_eq!(order["status"], "waiting");
     assert_eq!(order["request_id"], "order-17");
     assert_eq!(order["checkout_contract"]["chain_id"], CHAIN.get());
@@ -60,7 +69,7 @@ async fn a_new_order_replies_its_stored_terms_signed_by_the_deployments_signer()
     );
     assert_eq!(
         stored.deadline,
-        Deadline::from_unix_seconds(FIRST_BLOCK_TIME + ORDER_LIFETIME_SECONDS)
+        Deadline::from_unix_seconds(api.first_block_time + ORDER_LIFETIME_SECONDS)
     );
     assert_eq!(stored.request_id, "order-17");
     assert_eq!(stored.created_block, FIRST_BLOCK);
@@ -75,9 +84,8 @@ async fn a_new_order_replies_its_stored_terms_signed_by_the_deployments_signer()
 async fn the_deadline_counts_from_the_newest_stored_block_of_the_tokens_chain() {
     let api = TestApi::new().await;
     let app = api.create_app().await;
-    let newer_time = FIRST_BLOCK_TIME + 12;
-    api.add_block(CHAIN, FIRST_BLOCK_TIME + 2).await;
-    let newest = api.add_block(CHAIN, newer_time).await;
+    api.add_block_aged(CHAIN, OLDER_BLOCK_AGE).await;
+    let (newest, newer_time) = api.add_block_aged(CHAIN, NEWEST_BLOCK_AGE).await;
     // Another chain's blocks: more of them, with higher numbers and later times.
     for step in 1..=5 {
         api.add_block(OTHER_CHAIN, newer_time + 1_000 * step).await;
@@ -89,14 +97,16 @@ async fn the_deadline_counts_from_the_newest_stored_block_of_the_tokens_chain() 
         .order();
     let deadline = order["deadline"].as_u64().expect("deadline");
     assert_eq!(deadline, newer_time + ORDER_LIFETIME_SECONDS);
-    // The server clock is in 2026 and the blocks are in 2001.
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    // The newest block is `NEWEST_BLOCK_AGE` old, so a deadline counted from the server clock
+    // would be at least that much later.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
     assert!(
-        deadline < now,
-        "{deadline} is not counted from the 2001 block"
+        deadline + NEWEST_BLOCK_AGE.as_secs() <= now + ORDER_LIFETIME_SECONDS,
+        "{deadline} is not counted from the block {} s old",
+        NEWEST_BLOCK_AGE.as_secs()
     );
     verified_digest(&order);
     let stored = api.stored(order["id"].as_str().unwrap()).await;
@@ -120,7 +130,7 @@ async fn a_retried_request_returns_the_same_order_byte_for_byte() {
     let order = first.order();
     verified_digest(&order);
 
-    api.add_block(CHAIN, FIRST_BLOCK_TIME + 60).await;
+    api.add_block(CHAIN, api.first_block_time + 60).await;
     let again = api
         .post_order(&app.key, Some("retry-me"), &api.purchase(USER, ONE_USDC))
         .await;
@@ -490,11 +500,11 @@ async fn a_request_id_stored_by_another_request_while_this_one_signs_gives_that_
         contract: NEXT_CONTRACT,
         ..DEPLOYMENT
     };
-    let newer_time = FIRST_BLOCK_TIME + BLOCK_INTERVAL_SECONDS;
-    let newer_deadline = newer_time + ORDER_LIFETIME_SECONDS;
     for same_body in [false, true] {
         let key = ControlledKey::new();
         let api = TestApi::with_key(key.clone()).await;
+        let newer_time = api.first_block_time + BLOCK_INTERVAL_SECONDS;
+        let newer_deadline = newer_time + ORDER_LIFETIME_SECONDS;
         let next_engine = api.another_engine(SIGNER_KEY, next_deployment).await;
         let app = api.create_app().await;
         let new_wallet = unique_address();

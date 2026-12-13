@@ -22,7 +22,7 @@ use sqlx::AssertSqlSafe;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::chain::{Chain, sign};
-use crate::proxy::Behavior;
+use crate::proxy::{Behavior, Gate};
 use crate::support::{
     CHAIN, LINK_PAGE_LIFETIME_SECONDS, REQUEST_TIMEOUT, Reply, SIGNER, TestApi, TestApp,
     insert_contract, insert_token, logs, no_providers, unique_hash,
@@ -31,9 +31,6 @@ use crate::support::{
 pub const USER: &str = "user-1";
 /// Proofs of one page sent at once.
 const SIMULTANEOUS_PROOFS: usize = 20;
-/// How long the providers hold a proof's chain read while a test expires its page: shorter than
-/// `PROVIDER_CALL_TIMEOUT`.
-const HELD_READ: Duration = Duration::from_secs(1);
 pub const POLL: Duration = Duration::from_millis(10);
 /// Connections that each send most of a body over the message route's limit, then stall.
 const STALLED_CONNECTIONS: usize = 1000;
@@ -675,7 +672,8 @@ async fn an_unavailable_page_gets_one_reply() {
 }
 
 /// A page that expires while its proof reads the chain changes nothing: the used mark checks the
-/// expiry by the database's clock in the transaction that writes the link.
+/// expiry by the database's clock in the transaction that writes the link. The primary provider
+/// holds the proof's chain read until the test has expired the page.
 #[tokio::test]
 async fn a_page_expiring_during_its_chain_read_changes_nothing() {
     let chain = Chain::start().await;
@@ -685,7 +683,10 @@ async fn a_page_expiring_during_its_chain_read_changes_nothing() {
     let owner = PrivateKeySigner::random();
     let wallet = chain.deploy_wallet(owner.address()).await;
     let signature = sign(&owner, &message(&api, &page, wallet).await);
-    chain.primary.set(Behavior::Delay(HELD_READ));
+    let gate = Gate::new();
+    chain
+        .primary
+        .hold_calls(&gate, |method, _| method == "eth_call");
     chain.primary.forget_calls();
     let held = proof(&api, &page.app_id, &page.token, wallet, &signature);
     let expire_during = async {
@@ -694,6 +695,7 @@ async fn a_page_expiring_during_its_chain_read_changes_nothing() {
         })
         .await;
         expire(&api, &page.token).await;
+        gate.open();
     };
     let (reply, ()) = tokio::join!(held, expire_during);
     assert_eq!(reply.code(404), "page_unavailable");
@@ -702,8 +704,9 @@ async fn a_page_expiring_during_its_chain_read_changes_nothing() {
     assert_eq!(message_count(&api).await, 0);
 }
 
-/// While the providers hold a proof's chain read, no `honist_http` backend is inside a
-/// transaction: the chain read holds no database connection.
+/// While the primary provider holds a proof's chain read, no `honist_http` backend is inside a
+/// transaction: the chain read holds no database connection. The provider holds the read until
+/// the test has counted the backends.
 #[tokio::test]
 async fn a_proof_reads_the_chain_with_no_transaction_open() {
     let chain = Chain::start().await;
@@ -713,7 +716,10 @@ async fn a_proof_reads_the_chain_with_no_transaction_open() {
     let owner = PrivateKeySigner::random();
     let wallet = chain.deploy_wallet(owner.address()).await;
     let signature = sign(&owner, &message(&api, &page, wallet).await);
-    chain.primary.set(Behavior::Delay(HELD_READ));
+    let gate = Gate::new();
+    chain
+        .primary
+        .hold_calls(&gate, |method, _| method == "eth_call");
     chain.primary.forget_calls();
     let held = proof(&api, &page.app_id, &page.token, wallet, &signature);
     let during_the_read = async {
@@ -721,7 +727,9 @@ async fn a_proof_reads_the_chain_with_no_transaction_open() {
             !chain.primary.calls("eth_call").is_empty()
         })
         .await;
-        api.http_backends_in_a_transaction().await
+        let in_a_transaction = api.http_backends_in_a_transaction().await;
+        gate.open();
+        in_a_transaction
     };
     let (reply, in_a_transaction) = tokio::join!(held, during_the_read);
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -1449,4 +1457,79 @@ fn the_stalled_body_lies_between_the_two_limits() {
     const { assert!(STALLED_BODY_SENT > MAX_MESSAGE_BODY_BYTES) };
     const { assert!(STALLED_BODY_ANNOUNCED <= MAX_PROOF_BODY_BYTES) };
     assert_eq!(MAX_PROOF_BODY_BYTES, payout_page::MAX_PROOF_BODY_BYTES);
+}
+
+/// A page lifetime is its whole seconds: 1.999 seconds is a lifetime of 1 second, and a day less a
+/// millisecond is one of 86399 seconds.
+#[test]
+fn a_page_lifetime_counts_whole_seconds_only() {
+    for (lifetime, seconds) in [
+        (Duration::from_millis(1_999), 1),
+        (Duration::from_millis(86_399_999), 86_399),
+    ] {
+        let lifetime = PageLifetime::new(lifetime).expect("a lifetime within the bounds");
+        assert_eq!(lifetime.seconds(), seconds);
+    }
+}
+
+/// The `wallet_linked` message names the user id as the app wrote it, in its own case.
+#[tokio::test]
+async fn the_wallet_linked_message_keeps_the_case_of_the_user_id() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    for user in ["Bob-ÅÉİ", "BOB"] {
+        link(&api, &app, user).await;
+    }
+    let users: Vec<String> = linked_messages(&api, app.id)
+        .await
+        .iter()
+        .map(|text| {
+            let message: Value = serde_json::from_str(text).expect("JSON");
+            message["data"]["user_id"]
+                .as_str()
+                .expect("user_id")
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(users, ["Bob-ÅÉİ", "BOB"]);
+}
+
+/// A proof's signature is `0x` and pairs of hex digits, nothing else: with no prefix, a capital
+/// `X`, an odd digit count, nothing, or a space inside, the proof is refused as a bad body; `0x`
+/// alone is no proof; and none of them links a wallet or writes a message.
+#[tokio::test]
+async fn a_link_proof_takes_only_the_0x_form_of_a_signature() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let page = open(&api, &app, USER).await;
+    let key = PrivateKeySigner::random();
+    let signature = sign(&key, &message(&api, &page, key.address()).await);
+    let digits = hex::encode(&signature);
+    let with_text = |text: String| {
+        json!({
+            "app_id": page.app_id,
+            "page": page.token,
+            "address": key.address().to_checksum(None),
+            "signature": text,
+        })
+    };
+    for (case, text) in [
+        ("no prefix", digits.clone()),
+        ("capital X", format!("0X{digits}")),
+        ("odd digits", format!("0x{}", &digits[1..])),
+        ("empty", String::new()),
+        (
+            "a space inside",
+            format!("0x{} {}", &digits[..4], &digits[4..]),
+        ),
+    ] {
+        let reply = post_json(&api, PROOF_PATH, &with_text(text)).await;
+        assert_eq!(reply.code(400), "invalid_body", "{case}");
+    }
+    let reply = post_json(&api, PROOF_PATH, &with_text("0x".to_owned())).await;
+    assert_ne!(reply.status, 200, "{}", reply.text());
+    assert_eq!(link_count(&api).await, 0);
+    assert_eq!(message_count(&api).await, 0);
+    let reply = proof(&api, &page.app_id, &page.token, key.address(), &signature).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
 }

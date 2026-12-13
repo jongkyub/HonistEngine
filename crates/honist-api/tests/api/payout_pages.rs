@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use tracing::Level;
 
 use crate::chain::{Chain, sign, wrap_erc6492};
-use crate::proxy::Behavior;
+use crate::proxy::{Behavior, Gate};
 use crate::support::{
     CHAIN, CONTRACT, ONE_USDC, OTHER_CHAIN, Reply, SIGNER, TestApi, ThreadLogs, insert_contract,
     insert_token, logs, set_contract_time,
@@ -33,9 +33,6 @@ const WEBHOOK_URL: &str = "https://shop.example/hook";
 const APP_NAME: &str = "Shop";
 /// Proofs of one page sent at once.
 const SIMULTANEOUS_PROOFS: usize = 20;
-/// How long the providers hold a proof's chain read while a test expires its page: shorter than
-/// `PROVIDER_CALL_TIMEOUT`.
-const HELD_READ: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(10);
 /// Longer than a proof takes to reach its chain read.
 const READ_WAIT: Duration = Duration::from_secs(10);
@@ -482,14 +479,17 @@ async fn an_expired_page_changes_nothing() {
     assert!(!used(&api, &page).await);
     assert_eq!(payout(&api, registration.app_id).await, None);
 
-    // A wallet contract's proof reads the chain; the providers hold that read while the page
-    // expires.
+    // A wallet contract's proof reads the chain; the primary provider holds that read until the
+    // test has expired the page.
     let registration = register(&api).await;
     let page = token(&registration.page);
     let wallet = chain.deploy_wallet(key.address()).await;
     let text = message(&api, &page, wallet).await;
     let signature = sign(&key, &text);
-    chain.primary.set(Behavior::Delay(HELD_READ));
+    let gate = Gate::new();
+    chain
+        .primary
+        .hold_calls(&gate, |method, _| method == "eth_call");
     chain.primary.forget_calls();
     let held = proof(&api, &page, wallet, &signature);
     let expire_during = async {
@@ -501,6 +501,7 @@ async fn an_expired_page_changes_nothing() {
         .await
         .expect("the proof never read the chain");
         expire(&api, &page).await;
+        gate.open();
     };
     let (reply, ()) = tokio::join!(held, expire_during);
     assert_eq!(reply.code(404), "page_unavailable");
@@ -1186,9 +1187,9 @@ async fn a_proof_the_providers_cannot_settle_is_refused_and_leaves_the_page_unus
     assert_eq!(reply.status, 200, "{reply:?}");
 }
 
-/// The same proof of a wallet contract sent many times at once, while a provider holds the chain
-/// read so every copy reads the chain together, changes the rows once: one copy succeeds and every
-/// other gets the reply of a missing page.
+/// The same proof of a wallet contract sent many times at once, while the primary provider holds
+/// each copy's chain read until every copy has reached it, changes the rows once: one copy
+/// succeeds and every other gets the reply of a missing page.
 #[tokio::test]
 async fn the_same_proof_sent_at_once_changes_the_rows_once() {
     let chain = Chain::start().await;
@@ -1198,9 +1199,21 @@ async fn the_same_proof_sent_at_once_changes_the_rows_once() {
     let registration = register(&api).await;
     let page = token(&registration.page);
     let signature = sign(&owner, &message(&api, &page, wallet).await);
-    chain.primary.set(Behavior::Delay(HELD_READ));
-    let replies =
-        join_all((0..SIMULTANEOUS_PROOFS).map(|_| proof(&api, &page, wallet, &signature))).await;
+    let gate = Gate::new();
+    chain
+        .primary
+        .hold_calls(&gate, |method, _| method == "eth_call");
+    let sent = join_all((0..SIMULTANEOUS_PROOFS).map(|_| proof(&api, &page, wallet, &signature)));
+    tokio::pin!(sent);
+    // The gate opens once every copy's chain read is at it. Replies that all come back before that
+    // end the wait too, so the assertions below judge a copy that never reads the chain.
+    let replies = tokio::select! {
+        replies = &mut sent => replies,
+        () = gate.arrived(SIMULTANEOUS_PROOFS) => {
+            gate.open();
+            sent.await
+        }
+    };
     chain.primary.pass();
     let (won, lost): (Vec<&Reply>, Vec<&Reply>) =
         replies.iter().partition(|reply| reply.status == 200);

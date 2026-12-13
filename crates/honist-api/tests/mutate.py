@@ -32,7 +32,8 @@ One wrong version. The script checks that the file has the sha256 of the reposit
 writes the edited text (the old text must occur exactly once), builds the API test binary, which
 must succeed, runs it against the Postgres at HONIST_TEST_DATABASE_URL (the server of `just
 db-up`), writes the original bytes back, and checks the sha256 again. A wrong version is caught
-when at least one test fails.
+when at least one test fails; a wrong version that names its tests is caught only when one of them
+fails, so the catch comes from an assertion about what it breaks.
 
 Before the first wrong version, the unchanged copy must build and pass. The exit status is 0 only
 when every wrong version builds and is caught and every file is restored. Logs and results.tsv go
@@ -86,6 +87,7 @@ PROVIDERS = "src/wallet_proof/providers.rs"
 PAGE = "src/payout_page/mod.rs"
 OPERATOR = "src/payout_page/operator.rs"
 LINK = "src/link_page/mod.rs"
+TRANSACTION = "src/transaction.rs"
 
 # The proof route's body and its wallet proof, from the end of `ProofBody` to the proof's check.
 PROOF_ROUTE_START = "    signature: String,\n}\n\n#[derive(Serialize)]\nstruct ProofReply {"
@@ -166,11 +168,11 @@ USE_LINK_PAGE = ("WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND 
                  "         RETURNING user_id")
 OPEN_LINK_PAGE = "WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now()\","
 # The link proof's transaction, which begins once the wallet proof has passed.
-LINK_WRITE = "    let mut tx = api.pool.begin(app).await?;\n    // The link commits"
+LINK_WRITE = "    let mut tx = api.pool.begin(app).await?;\n    let linked = link("
 # The message route's read of its page.
 LINK_MESSAGE_READ = ("    let mut tx = api.pool.begin(app).await?;\n"
-                     "    let page = open_page(&mut tx, app, &body.page).await?;\n"
-                     "    tx.rollback().await?;\n"
+                     "    let page = open_page(&mut tx, app, &body.page).await;\n"
+                     "    let page = roll_back(tx, page).await?;\n"
                      "    let message = sign_in_message(&api, app, &body.page, &page, address)?;\n"
                      "    Ok(Json(MessageReply {")
 
@@ -232,9 +234,10 @@ CHAIN_READ_THEN_WRITE = ("    let message = sign_in_message(&api, app, &body.pag
 
 
 # The read-back of the order a request id names, right after the insert.
-READ_BACK = ("    let stored = store::order_by_request_id(&mut insert, app, &request_id)\n"
-             "        .await?\n"
-             "        .ok_or_else(|| internal(\"no order after the insert\", &request_id.as_str()))?;\n")
+READ_BACK = ("    let stored = match insert_and_read_back(&mut insert, &new_order, order.chain_id).await {\n"
+             "        Ok(stored) => stored,\n"
+             "        Err(refusal) => return roll_back(insert, Err(refusal)).await,\n"
+             "    };\n")
 
 
 def read_back_then(line: str) -> str:
@@ -247,76 +250,194 @@ COMMIT = ("    insert\n"
           "        .commit()\n"
           "        .await\n"
           "        .map_err(|error| insert_refusal(&order.kind, error))?;\n")
-# The order's insert, from its transaction's begin to the answer to the database's refusal.
-INSERT_BEGIN = "    let mut insert = api.pool.begin(app).await?;\n    store::insert_order(\n"
-INSERT_REFUSED = "    .await\n    .map_err(|error| insert_refusal(&order.kind, error))?;\n"
+# The answer to the database's refusal of the order's insert.
+INSERT_REFUSED = "        .await\n        .map_err(|error| insert_refusal(order.kind, error))?;\n"
 # A send's read of its receiving user's link.
-LINK_READ = ("            store::wallet_link(&mut reads, app, receiving_user_id)\n"
-             "                .await?\n")
+LINK_READ = ("        OrderKind::Send { receiving_user_id } => store::wallet_link(reads, app, receiving_user_id)\n"
+             "            .await?\n")
 
 
-def order_insert() -> str:
-    text = (REPO / CRATE / LIB).read_text()
-    start = text.index(INSERT_BEGIN)
-    return text[start:text.index(INSERT_REFUSED, start) + len(INSERT_REFUSED)]
+# The answer to an insert's refusal, in the read-back's match.
+INSERT_ANSWER = "        Err(refusal) => return roll_back(insert, Err(refusal)).await,\n"
 
 
 def signed_reply_after_refusal() -> tuple[str, str]:
     """A send the database refused for a changed link replies with its signed terms as if the
     order were stored: the insert's refusal is ignored, and the signature leaves."""
-    old = order_insert()
-    new = old.replace("    store::insert_order(\n", "    let inserted = store::insert_order(\n", 1).replace(
-        INSERT_REFUSED,
-        "    .await;\n"
-        "    if let Err(error) = inserted {\n"
-        "        let refusal = insert_refusal(&order.kind, error);\n"
-        "        if !matches!(refusal, Refusal::WalletLinkChanged) {\n"
-        "            return Err(refusal);\n"
-        "        }\n"
-        "        let terms = signed.terms();\n"
-        "        let stored = StoredOrder {\n"
-        "            id: terms.order_id,\n"
-        "            kind: order.kind.label().to_owned(),\n"
-        "            user_id: order.user_id.as_str().to_owned(),\n"
-        "            receiving_user_id: order.kind.receiving_user_id().map(|u| u.as_str().to_owned()),\n"
-        "            token_chain_id: order.chain_id,\n"
-        "            token: terms.token.get(),\n"
-        "            amount: terms.amount,\n"
-        "            receiver: terms.receiver.get(),\n"
-        "            deadline: terms.deadline,\n"
-        "            status: \"waiting\".to_owned(),\n"
-        "            request_id: request_id.as_str().to_owned(),\n"
-        "            request_hash,\n"
-        "            contract_chain_id: contract.deployment.chain_id,\n"
-        "            contract: contract.deployment.contract,\n"
-        "            signature: signed.signature().to_vec(),\n"
-        "            payer: None,\n"
-        "            created_at: 0,\n"
-        "        };\n"
-        "        return created(&api, app, stored, request_hash);\n"
-        "    }\n", 1)
-    return old, new
+    new = READ_BACK.replace(INSERT_ANSWER, (
+        "        Err(Refusal::WalletLinkChanged) => {\n"
+        "            let terms = signed.terms();\n"
+        "            let stored = StoredOrder {\n"
+        "                id: terms.order_id,\n"
+        "                kind: order.kind.label().to_owned(),\n"
+        "                user_id: order.user_id.as_str().to_owned(),\n"
+        "                receiving_user_id: order.kind.receiving_user_id().map(|u| u.as_str().to_owned()),\n"
+        "                token_chain_id: order.chain_id,\n"
+        "                token: terms.token.get(),\n"
+        "                amount: terms.amount,\n"
+        "                receiver: terms.receiver.get(),\n"
+        "                deadline: terms.deadline,\n"
+        "                status: \"waiting\".to_owned(),\n"
+        "                request_id: request_id.as_str().to_owned(),\n"
+        "                request_hash,\n"
+        "                contract_chain_id: contract.deployment.chain_id,\n"
+        "                contract: contract.deployment.contract,\n"
+        "                signature: signed.signature().to_vec(),\n"
+        "                payer: None,\n"
+        "                created_at: 0,\n"
+        "            };\n"
+        "            return created(&api, app, stored, request_hash);\n"
+        "        }\n" + INSERT_ANSWER), 1)
+    return READ_BACK, new
 
 
 def refused_request_id_kept() -> tuple[str, str]:
     """A send the database refused for a changed link keeps its request id: every later request
     of the app with that id is refused as a reused id."""
-    old = order_insert()
     new = ("    static REFUSED: std::sync::Mutex<Vec<(Uuid, String)>> = std::sync::Mutex::new(Vec::new());\n"
            "    let refused_key = (app.as_uuid(), request_id.as_str().to_owned());\n"
            "    if REFUSED.lock().unwrap().contains(&refused_key) {\n"
            "        return Err(Refusal::RequestIdReused);\n"
            "    }\n"
-           + old.replace(INSERT_REFUSED,
-                         "    .await\n"
-                         "    .map_err(|error| {\n"
-                         "        let refusal = insert_refusal(&order.kind, error);\n"
-                         "        if matches!(refusal, Refusal::WalletLinkChanged) {\n"
-                         "            REFUSED.lock().unwrap().push(refused_key.clone());\n"
-                         "        }\n"
-                         "        refusal\n"
-                         "    })?;\n", 1))
-    return old, new
+           + READ_BACK.replace(INSERT_ANSWER, (
+               "        Err(refusal) => {\n"
+               "            if matches!(refusal, Refusal::WalletLinkChanged) {\n"
+               "                REFUSED.lock().unwrap().push(refused_key.clone());\n"
+               "            }\n"
+               "            return roll_back(insert, Err(refusal)).await;\n"
+               "        }\n"), 1))
+    return READ_BACK, new
+
+
+# The tests that end every transaction before the reply, with the pools' release gate shut.
+API_KEY_ROUTES = "transactions::every_api_key_route_ends_its_transactions_before_it_replies"
+INSERT_AFTER_SIGNING = "transactions::an_insert_refused_after_signing_ends_its_transaction_before_the_reply"
+PAGE_ROUTES = "transactions::every_page_route_ends_its_transactions_before_it_replies"
+OPERATOR_FUNCTIONS = "transactions::an_operator_function_ends_its_transaction_before_it_returns"
+# A read of a page and its end, in each page route, and the line after it.
+PAYOUT_READ = "    let page = open_page(&mut tx, &body.page).await;\n    let page = roll_back(tx, page).await?;\n"
+PAYOUT_READ_DROPPED = "    let page = open_page(&mut tx, &body.page).await?;\n    tx.rollback().await?;\n"
+LINK_READ_ENDED = "    let page = open_page(&mut tx, app, &body.page).await;\n    let page = roll_back(tx, page).await?;\n"
+LINK_READ_DROPPED = "    let page = open_page(&mut tx, app, &body.page).await?;\n    tx.rollback().await?;\n"
+MESSAGE_REPLY = "    Ok(Json(MessageReply {"
+PROOF_CALL = "    prove(&api.providers, &message, &signature)"
+PAYOUT_SIGN_IN = "    let message = sign_in_message(&api, &body.page, &page, address)?;\n"
+LINK_SIGN_IN = "    let message = sign_in_message(&api, app, &body.page, &page, address)?;\n"
+
+# The bounds written out in tests/api/bounds.rs.
+BODY_BOUNDS = "bounds::a_payout_page_route_reads_exactly_1024_or_65536_bytes"
+DAY_BOUND = "bounds::a_payout_page_lives_at_most_86400_seconds"
+SHOWN_ANSWER = "bounds::a_disagreement_shows_the_length_and_the_first_256_bytes_of_each_answer"
+NO_DISAGREEMENT = "bounds::providers_that_agree_write_no_disagreement_warning"
+WARN_CALL = ("        if primary != secondary {\n"
+             "            tracing::warn!(\n"
+             "                primary = %primary.logged(),\n"
+             "                secondary = %secondary.logged(),\n"
+             "                \"the node providers gave two answers to one wallet proof call\"\n"
+             "            );\n")
+WARN_ONLY = WARN_CALL.split("        if primary != secondary {\n", 1)[1]
+# The warning written before the comparison, for every call.
+WARN_ALWAYS = ("        tracing::warn!(\n"
+               "            primary = %primary.logged(),\n"
+               "            secondary = %secondary.logged(),\n"
+               "            \"the node providers gave two answers to one wallet proof call\"\n"
+               "        );\n"
+               "        if primary != secondary {\n")
+
+# The newest block's age and its bound, in the reads of a new order.
+STALE_BOUND = ("    if block.age > MAX_NEWEST_BLOCK_AGE {\n"
+               "        return Err(Refusal::ChainReaderBehind);\n"
+               "    }\n")
+MAX_AGE = "const MAX_NEWEST_BLOCK_AGE: Duration = Duration::from_secs(30);"
+AGE_SQL = "greatest(extract(epoch FROM clock_timestamp()) - block_time, 0)::float8"
+FRESH_BLOCK = "chain_reader::a_purchase_and_a_send_are_signed_while_the_newest_block_is_20_seconds_old"
+STALE_BLOCK = "chain_reader::a_purchase_and_a_send_are_refused_unsigned_while_the_newest_block_is_31_seconds_old"
+STORED_ORDER = "chain_reader::a_stored_order_is_returned_while_the_newest_block_is_31_seconds_old"
+AHEAD_BLOCK = "chain_reader::a_block_ahead_of_the_databases_clock_is_no_time_old"
+SIGNING = "    let signed = api.signer.sign_order(terms).await.map_err(sign_refusal)?;\n"
+STORED_READ = ("    if let Some(stored) = store::order_by_request_id(reads, app, request_id).await? {\n"
+               "        return Ok(Read::Stored(stored));\n    }\n")
+
+
+def stale_refusal_after_signing() -> tuple[str, str]:
+    """The check of the newest block's age runs after the signer signed, not in the reads."""
+    text = (REPO / CRATE / LIB).read_text()
+    start = text.index(SIGNING)
+    end = text.index(STALE_BOUND, start) + len(STALE_BOUND)
+    old = text[start:end]
+    return old, old.replace(STALE_BOUND, "", 1).replace(SIGNING, SIGNING + STALE_BOUND, 1)
+
+
+# The second check of the newest block's age, in the insert's transaction after the read-back, and
+# the tests of that check.
+OWN_ROW = "    if stored.id == order.signed.terms().order_id {\n"
+SECOND_CHECK = (OWN_ROW
+                + "        let newest = store::newest_block(insert, chain_id)\n"
+                  "            .await?\n"
+                  "            .ok_or(Refusal::NoBlock)?;\n"
+                  "        if newest.age > MAX_NEWEST_BLOCK_AGE {\n"
+                  "            return Err(Refusal::ChainReaderBehind);\n"
+                  "        }\n"
+                  "    }\n")
+INSERT_CALL = "    store::insert_order(insert, order)\n" + INSERT_REFUSED
+AGED_WHILE_SIGNED = "chain_reader::an_order_whose_newest_block_ages_past_30_seconds_while_it_is_signed_is_not_stored"
+FRESH_AT_INSERT = "chain_reader::an_order_whose_newest_block_is_20_seconds_old_at_its_insert_is_stored"
+STORED_BY_ANOTHER = ("chain_reader::a_request_gets_the_order_another_request_with_its_id_stored_while_it_was_"
+                     "signed")
+STALLED_READ = "chain_reader::a_block_read_that_waits_until_the_block_is_33_seconds_old_signs_nothing"
+STALLED_INSERT = "chain_reader::an_insert_that_waits_until_the_newest_block_is_33_seconds_old_stores_nothing"
+# The tests of the bound to the microsecond, through a database clock the test sets: at the first
+# read, and at the second check with the first read inside the bound.
+BOUND_AT_SIGNING = ("chain_reader::a_purchase_is_signed_at_a_newest_block_29_999999_or_30_000000_seconds_old_"
+                    "and_refused_unsigned_at_30_000001")
+BOUND_AT_INSERT = ("chain_reader::an_order_is_stored_when_its_newest_block_is_29_999999_or_30_000000_seconds_"
+                   "old_at_its_insert_and_not_at_30_000001")
+# The bind that ends the newest block's statement.
+NEWEST_BLOCK_BIND = "    .bind(Db(chain_id))\n"
+
+
+def second_check_after_commit() -> tuple[str, str]:
+    """The second check of the newest block's age runs in a transaction of its own after the
+    order's commit: it refuses while the row stays."""
+    text = (REPO / CRATE / LIB).read_text()
+    start = text.index(COMMIT)
+    end = text.index(SECOND_CHECK, start) + len(SECOND_CHECK)
+    old = text[start:end]
+    after = ("    if stored.id == signed.terms().order_id {\n"
+             "        let mut after = api.pool.begin(app).await?;\n"
+             "        let newest = store::newest_block(&mut after, order.chain_id)\n"
+             "            .await?\n"
+             "            .ok_or(Refusal::NoBlock)?;\n"
+             "        after.rollback().await?;\n"
+             "        if newest.age > MAX_NEWEST_BLOCK_AGE {\n"
+             "            return Err(Refusal::ChainReaderBehind);\n"
+             "        }\n"
+             "    }\n")
+    return old, old.replace(SECOND_CHECK, "", 1).replace(COMMIT, COMMIT + after, 1)
+
+
+def second_check_before_insert() -> tuple[str, str]:
+    """The second check of the newest block's age runs before the insert, while no order holds
+    the request id: an insert that then waits on a lock commits whatever the block's age."""
+    text = (REPO / CRATE / LIB).read_text()
+    start = text.index(INSERT_CALL)
+    end = text.index(SECOND_CHECK, start) + len(SECOND_CHECK)
+    old = text[start:end]
+    before = SECOND_CHECK.replace(
+        OWN_ROW, "    if store::order_by_request_id(insert, order.app, order.request_id).await?.is_none() {\n", 1)
+    return old, before + old.replace(SECOND_CHECK, "", 1)
+
+
+def host_clock_age() -> tuple[str, str]:
+    """The newest block's age counted from the host's clock, which the engine reads before it sends
+    the statement, in place of the database's."""
+    text = (REPO / CRATE / STORE).read_text()
+    start = text.index(AGE_SQL)
+    end = text.index(NEWEST_BLOCK_BIND, start) + len(NEWEST_BLOCK_BIND)
+    old = text[start:end]
+    host_now = ("    .bind(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)"
+                ".expect(\"a time after 1970\").as_secs_f64())\n")
+    return old, old.replace(AGE_SQL, "greatest($2::numeric - block_time, 0)::float8", 1) + host_now
 
 
 @dataclass
@@ -325,6 +446,8 @@ class Mutant:
     file: str
     old: str
     new: str
+    # The tests of which at least one must fail, when the wrong version names them.
+    caught_by: tuple[str, ...] = ()
 
 
 # (what the wrong version gets wrong, file under the crate, text, replacement). Each text appears
@@ -341,6 +464,10 @@ class Mutant:
 #   so a comment cannot reach the code, and this contract's code is the same at 200 and 201 runs.
 # - Row-level security turned on for payout_pages with no policy: crates/honist-db/tests/mutate.py
 #   lists it among its equivalent versions, with the reason.
+# - The newest block's age counted in whole seconds, rounded up (`ceil` of the database's clock).
+#   A block's time is whole seconds, and the age is only compared with the bound of 30 s, so the
+#   rounded-up age passes the bound exactly when the exact age does: ceil(clock) - time > 30 holds
+#   when clock - time > 30 holds, for every whole `time`.
 MUTANTS = [Mutant(*m) for m in [
     # A signature leaves before its order is committed.
     ("replies with the signature when the commit fails", LIB,
@@ -348,7 +475,7 @@ MUTANTS = [Mutant(*m) for m in [
     ("replies with the signature without committing", LIB,
      COMMIT, "    drop(insert);\n"),
     ("ignores a failed insert and goes on to read the order back", LIB,
-     INSERT_REFUSED, "    .await\n    .ok();\n"),
+     INSERT_REFUSED, "        .await\n        .ok();\n"),
     ("commits the order with the server's synchronous_commit", STORE,
      "    sqlx::query(\"SET LOCAL synchronous_commit = on\")\n        .execute(&mut *conn)\n        .await?;\n", ""),
     ("commits the order with synchronous_commit off", STORE,
@@ -372,12 +499,12 @@ MUTANTS = [Mutant(*m) for m in [
     ("gives every order the same order id", LIB,
      "order_id: OrderId::new_v7(),", "order_id: OrderId::from_uuid(Uuid::from_u128(1)),"),
     ("stores the token's row id as the contract's and the contract's as the token's", LIB,
-     "            token_id: token.id,\n            contract_id: contract.id,",
-     "            token_id: contract.id,\n            contract_id: token.id,"),
+     "        token_id: token.id,\n        contract_id: contract.id,",
+     "        token_id: contract.id,\n        contract_id: token.id,"),
     ("stores token row 1 whatever token was signed", LIB,
-     "            token_id: token.id,", "            token_id: 1,"),
+     "        token_id: token.id,", "        token_id: 1,"),
     ("stores checkout contract row 1 whatever contract was signed for", LIB,
-     "            contract_id: contract.id,", "            contract_id: 1,"),
+     "        contract_id: contract.id,", "        contract_id: 1,"),
     # The deadline and the created block.
     ("counts the deadline from the server clock", LIB,
      "let deadline = u64::try_from(block.time)",
@@ -446,8 +573,8 @@ MUTANTS = [Mutant(*m) for m in [
      ".bind(order.user_id.as_str())\n    .bind(Db(terms.receiver))",
      ".bind(order.user_id.as_str().to_lowercase())\n    .bind(Db(terms.receiver))"),
     ("skips the stored-order step and signs anew", LIB,
-     "store::order_by_request_id(&mut reads, app, &request_id).await? {",
-     "store::order_by_request_id(&mut reads, app, &request_id).await?.filter(|_| false) {"),
+     "store::order_by_request_id(reads, app, request_id).await? {",
+     "store::order_by_request_id(reads, app, request_id).await?.filter(|_| false) {"),
     ("inserts without ON CONFLICT DO NOTHING", STORE,
      " \\\n         ON CONFLICT (app_id, request_id) DO NOTHING\"", "\""),
     # The token, the checkout contract, and the signer.
@@ -623,7 +750,7 @@ MUTANTS = [Mutant(*m) for m in [
      "    }"),
     ("accepts a key of an app that does not exist", KEY,
      "let Some(Db(stored)) = stored else {\n        return Err(Refusal::Unauthorized);",
-     "let Some(Db(stored)) = stored else {\n        return Ok((app, tx));"),
+     "let Some(Db(stored)) = stored else {\n        return Ok(());"),
     ("tells an unknown app apart from a wrong secret", KEY,
      "let Some(Db(stored)) = stored else {\n        return Err(Refusal::Unauthorized);",
      "let Some(Db(stored)) = stored else {\n        return Err(Refusal::OrderNotFound);"),
@@ -782,9 +909,10 @@ MUTANTS = [Mutant(*m) for m in [
      "                ?primary,\n                ?secondary,\n"),
     # A page works once, before its expiry by the database's clock, and in one transaction.
     ("the used mark outside the proof's transaction", PAGE,
-     "        return Err(Refusal::PageUnavailable);\n    };\n    if contract_address(&mut tx, address).await? {",
-     "        return Err(Refusal::PageUnavailable);\n    };\n    tx.commit().await?;\n"
-     "    let mut tx = api.worker.begin().await?;\n    if contract_address(&mut tx, address).await? {"),
+     "        return Err(Refusal::PageUnavailable);\n    };\n    if contract_address(tx, address).await? {",
+     "        return Err(Refusal::PageUnavailable);\n    };\n"
+     "    sqlx::query(\"COMMIT\").execute(&mut **tx).await?;\n"
+     "    sqlx::query(\"BEGIN\").execute(&mut **tx).await?;\n    if contract_address(tx, address).await? {"),
     ("expiry by the engine's read before the chain read, not the database's clock at the use", PAGE,
      USE_PAGE, USE_PAGE.replace(" AND expires_at > now()", "")),
     ("a page that works twice", PAGE,
@@ -802,8 +930,14 @@ MUTANTS = [Mutant(*m) for m in [
     ("the page mark ignores which page", PAGE, USE_PAGE, USE_PAGE.replace("WHERE token_hash = $1 AND", "WHERE (token_hash = $1 OR true) AND")),
     ("the page lookup ignores which page", PAGE, OPEN_PAGE, OPEN_PAGE.replace("WHERE token_hash = $1 AND", "WHERE (token_hash = $1 OR true) AND")),
     ("a refused wallet leaves the page used", PAGE,
-     "    if contract_address(&mut tx, address).await? {\n        return Err(Refusal::PayoutWalletRefused);",
-     "    if contract_address(&mut tx, address).await? {\n        tx.commit().await?;\n        return Err(Refusal::PayoutWalletRefused);"),
+     "    let (app, registration) = commit_or_roll_back(tx, used).await?;",
+     "    let (app, registration) = match used {\n"
+     "        Err(Refusal::PayoutWalletRefused) => {\n"
+     "            tx.commit().await?;\n"
+     "            return Err(Refusal::PayoutWalletRefused);\n"
+     "        }\n"
+     "        used => commit_or_roll_back(tx, used).await?,\n"
+     "    };"),
     ("a refusal of two disagreeing providers is wallet_not_proven", PAGE, REFUSAL_OF_PROVIDERS,
      "        ProofError::ProvidersDisagree => Refusal::WalletNotProven,\n"
      "        ProofError::ProviderUnavailable(_) => Refusal::ProvidersUnavailable,\n"),
@@ -812,7 +946,8 @@ MUTANTS = [Mutant(*m) for m in [
      "        ProofError::ProviderUnavailable(_) => Refusal::WalletNotProven,\n"),
     # The payout wallet and the app's row.
     ("a token accepted as a payout wallet", PAGE,
-     "    if contract_address(&mut tx, address).await? {", "    if false && contract_address(&mut tx, address).await? {"),
+     "    if contract_address(tx, address).await? {\n        return Err(Refusal::PayoutWalletRefused);",
+     "    if false && contract_address(tx, address).await? {\n        return Err(Refusal::PayoutWalletRefused);"),
     ("a checkout contract accepted as a payout wallet", PAGE,
      "\"SELECT EXISTS (SELECT 1 FROM checkout_contracts WHERE address = $1) \\",
      "\"SELECT EXISTS (SELECT 1 FROM checkout_contracts WHERE address = $1 AND false) \\"),
@@ -821,9 +956,9 @@ MUTANTS = [Mutant(*m) for m in [
      "\"UPDATE apps SET payout_wallet = $2 WHERE id = $1\","),
     ("the app row inserted before the proof", OPERATOR, REGISTRATION_INSERT, EARLY_APP),
     ("the order route writes the payout wallet", LIB,
-     "        OrderKind::Purchase => store::payout_wallet(&mut reads, app).await?,\n",
+     "        OrderKind::Purchase => store::payout_wallet(reads, app).await?,\n",
      "        OrderKind::Purchase => {\n"
-     "            let payout_wallet = store::payout_wallet(&mut reads, app).await?;\n"
+     "            let payout_wallet = store::payout_wallet(reads, app).await?;\n"
      "            sqlx::query(\"UPDATE apps SET payout_wallet = payout_wallet WHERE id = $1\")\n"
      "                .bind(honist_db::Db(app))\n                .execute(&mut *reads)\n                .await?;\n"
      "            payout_wallet\n"
@@ -905,7 +1040,10 @@ MUTANTS = [Mutant(*m) for m in [
     ("a link page's used mark commits before the link is written", LINK,
      "    let Some(user_id) = user_id else {\n        return Err(Refusal::LinkPageUnavailable);\n    };\n",
      "    let Some(user_id) = user_id else {\n        return Err(Refusal::LinkPageUnavailable);\n    };\n"
-     "    tx.commit().await?;\n    let mut tx = api.pool.begin(app).await?;\n"),
+     "    sqlx::query(\"COMMIT\").execute(&mut **tx).await?;\n"
+     "    sqlx::query(\"BEGIN\").execute(&mut **tx).await?;\n"
+     "    sqlx::query(\"SELECT set_config('app.app_id', $1, true)\")\n"
+     "        .bind(app.as_uuid().to_string())\n        .execute(&mut **tx)\n        .await?;\n"),
     ("a used link page accepted by the proof's write", LINK,
      USE_LINK_PAGE, USE_LINK_PAGE.replace("used_at IS NULL AND ", "")),
     ("a used link page gives its message", LINK,
@@ -933,7 +1071,7 @@ MUTANTS = [Mutant(*m) for m in [
      "    .bind(Uuid::now_v7())\n"
      "    .bind(Db(app))\n"
      "    .bind(&message_body)\n"
-     "    .execute(&mut *tx)\n"
+     "    .execute(&mut **tx)\n"
      "    .await?;\n",
      "    let _ = &message_body;\n"),
     ("the message written without the link", LINK, *message_without_link()),
@@ -956,13 +1094,14 @@ MUTANTS = [Mutant(*m) for m in [
     ("the message's new address in lower case", LINK,
      "            new_address: address.to_checksum(None),", "            new_address: format!(\"{address:#x}\"),"),
     ("the link commits with the server's synchronous_commit", LINK,
-     "    sqlx::query(\"SET LOCAL synchronous_commit = on\")\n        .execute(&mut *tx)\n        .await?;\n", ""),
+     "    sqlx::query(\"SET LOCAL synchronous_commit = on\")\n        .execute(&mut **tx)\n        .await?;\n", ""),
     ("a checkout contract or a token address linked", LINK,
-     "    if contract_address(&mut tx, address).await? {\n"
+     "    if contract_address(tx, address).await? {\n"
      "        return Err(Refusal::LinkedWalletRefused);\n    }\n", ""),
     ("a refused contract address still uses the page", LINK,
      "        return Err(Refusal::LinkedWalletRefused);\n",
-     "        tx.commit().await?;\n        return Err(Refusal::LinkedWalletRefused);\n"),
+     "        sqlx::query(\"COMMIT\").execute(&mut **tx).await?;\n"
+     "        return Err(Refusal::LinkedWalletRefused);\n"),
     # The link routes run as honist_http for the app the request names.
     ("the link's transaction runs for another app than the page's", LINK,
      LINK_WRITE, LINK_WRITE.replace("begin(app)", "begin(AppId::from_uuid(Uuid::nil()))")),
@@ -1036,24 +1175,30 @@ MUTANTS = [Mutant(*m) for m in [
     # Sends: signed for the receiving user's link, read with no transaction open while the signer
     # signs, and refused with a code of their own when the database finds the link changed.
     ("a send signed for the paying user's linked wallet", LIB,
-     "store::wallet_link(&mut reads, app, receiving_user_id)",
-     "store::wallet_link(&mut reads, app, &order.user_id)"),
+     "store::wallet_link(reads, app, receiving_user_id)",
+     "store::wallet_link(reads, app, &order.user_id)"),
     ("a send signed for the app's payout wallet", LIB,
-     LINK_READ + "                .ok_or(Refusal::NoWalletLink)?\n",
-     "            let _ = receiving_user_id;\n            store::payout_wallet(&mut reads, app).await?\n"),
+     LINK_READ + "            .ok_or(Refusal::NoWalletLink)?,\n",
+     "        OrderKind::Send { receiving_user_id } => {\n"
+     "            let _ = receiving_user_id;\n            store::payout_wallet(reads, app).await?\n        }\n"),
     ("a send to a user without a link signed for the payout wallet", LIB,
-     "                .ok_or(Refusal::NoWalletLink)?\n",
-     "                .unwrap_or(store::payout_wallet(&mut reads, app).await?)\n"),
+     "            .ok_or(Refusal::NoWalletLink)?,\n",
+     "            .unwrap_or(store::payout_wallet(reads, app).await?),\n"),
     ("a send pays the address its receiving user id spells, read from the request, not the link", LIB,
      LINK_READ,
-     "            match crate::request::parse_address(receiving_user_id.as_str())\n"
-     "                .and_then(|address| honist_checkout::WalletAddress::new(address).ok())\n"
-     "            {\n"
-     "                Some(address) => Some(address),\n"
-     "                None => store::wallet_link(&mut reads, app, receiving_user_id).await?,\n"
-     "            }\n"),
+     "        OrderKind::Send { receiving_user_id } => match crate::request::parse_address(receiving_user_id.as_str())\n"
+     "            .and_then(|address| honist_checkout::WalletAddress::new(address).ok())\n"
+     "        {\n"
+     "            Some(address) => Some(address),\n"
+     "            None => store::wallet_link(reads, app, receiving_user_id).await?,\n"
+     "        }\n"),
     ("the reads' transaction held open while the signer signs", LIB,
-     "    reads.rollback().await?;\n", "    let _reads = reads;\n"),
+     "    let read = read_terms(&mut reads, app, &request_id, &order).await;\n"
+     "    let Terms {\n        token,\n        contract,\n        receiver,\n        block,\n"
+     "    } = match roll_back(reads, read).await? {\n",
+     "    let read = read_terms(&mut reads, app, &request_id, &order).await;\n    let _reads = reads;\n"
+     "    let Terms {\n        token,\n        contract,\n        receiver,\n        block,\n"
+     "    } = match read? {\n"),
     ("a send's stale-link refusal answered as an internal error", LIB,
      "OrderKind::Send { .. } => Refusal::WalletLinkChanged,",
      "OrderKind::Send { .. } => internal(\"the order was not stored\", &error),"),
@@ -1114,6 +1259,214 @@ MUTANTS = [Mutant(*m) for m in [
      "                ));\n"
      "            }\n",
      "            (Some(KindBody::Send), None) => OrderKind::Purchase,\n"),
+    # Every route ends its transactions before it replies, on every path.
+    ("a payout page message refused before its read's transaction ends", PAGE,
+     PAYOUT_READ + PAYOUT_SIGN_IN + MESSAGE_REPLY, PAYOUT_READ_DROPPED + PAYOUT_SIGN_IN + MESSAGE_REPLY,
+     (PAGE_ROUTES,)),
+    ("a payout page proof refused before its read's transaction ends", PAGE,
+     PAYOUT_READ + PAYOUT_SIGN_IN + PROOF_CALL, PAYOUT_READ_DROPPED + PAYOUT_SIGN_IN + PROOF_CALL,
+     (PAGE_ROUTES,)),
+    ("a payout page proof refused before its write's transaction ends", PAGE,
+     "    let (app, registration) = commit_or_roll_back(tx, used).await?;\n",
+     "    let (app, registration) = used?;\n    tx.commit().await?;\n", (PAGE_ROUTES,)),
+    ("a link page message refused before its read's transaction ends", LINK,
+     LINK_READ_ENDED + LINK_SIGN_IN + MESSAGE_REPLY, LINK_READ_DROPPED + LINK_SIGN_IN + MESSAGE_REPLY,
+     (PAGE_ROUTES,)),
+    ("a link page proof refused before its read's transaction ends", LINK,
+     LINK_READ_ENDED + LINK_SIGN_IN + PROOF_CALL, LINK_READ_DROPPED + LINK_SIGN_IN + PROOF_CALL,
+     (PAGE_ROUTES,)),
+    ("a link page proof refused before its write's transaction ends", LINK,
+     "    commit_or_roll_back(tx, linked).await?;\n", "    linked?;\n    tx.commit().await?;\n",
+     (PAGE_ROUTES,)),
+    ("a link page open refused before its transaction ends", LINK,
+     "    let (token, expires_at) = commit_or_roll_back(tx, opened).await?;\n",
+     "    let (token, expires_at) = opened?;\n    tx.commit().await?;\n", (API_KEY_ROUTES,)),
+    ("a refused key returns before its transaction ends", KEY,
+     "        Err(refusal) => roll_back(tx, Err(refusal)).await,", "        Err(refusal) => Err(refusal),",
+     (API_KEY_ROUTES,)),
+    ("an order refused in its reads returns before the reads' transaction ends", LIB,
+     "    let read = read_terms(&mut reads, app, &request_id, &order).await;\n",
+     "    let read = read_terms(&mut reads, app, &request_id, &order).await;\n"
+     "    if let Err(refusal) = read {\n        return Err(refusal);\n    }\n", (API_KEY_ROUTES,)),
+    ("an insert refused after signing returns before its transaction ends", LIB,
+     "        Err(refusal) => return roll_back(insert, Err(refusal)).await,",
+     "        Err(refusal) => return Err(refusal),", (INSERT_AFTER_SIGNING,)),
+    ("an order lookup replies before its transaction ends", LIB,
+     "    let order = roll_back(tx, found).await?.ok_or(Refusal::OrderNotFound)?;",
+     "    let order = found?.ok_or(Refusal::OrderNotFound)?;", (API_KEY_ROUTES,)),
+    ("a user's order list replies before its transaction ends", LIB,
+     "    let mut orders = roll_back(tx, read).await?;", "    let mut orders = read?;", (API_KEY_ROUTES,)),
+    ("every refusal returns before its rollback", TRANSACTION,
+     "    let ended = tx.rollback().await;\n    let value = result?;\n    ended?;\n",
+     "    let value = result?;\n    tx.rollback().await?;\n", (API_KEY_ROUTES, PAGE_ROUTES)),
+    ("a refusal in a write returns before its rollback", TRANSACTION,
+     "        Err(error) => roll_back(tx, Err(error)).await,", "        Err(error) => Err(error),",
+     (PAGE_ROUTES, OPERATOR_FUNCTIONS)),
+    ("a payout change for no app returns before its transaction ends", OPERATOR,
+     "    commit_or_roll_back(tx, inserted).await?;\n    Ok(PageAddress::new(origin, &token))",
+     "    inserted?;\n    tx.commit().await?;\n    Ok(PageAddress::new(origin, &token))", (OPERATOR_FUNCTIONS,)),
+    # The payout page's bounds, written out in the tests.
+    ("the message route's bound is 2048 bytes", PAGE,
+     "pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;", "pub const MAX_MESSAGE_BODY_BYTES: usize = 2048;",
+     (BODY_BOUNDS,)),
+    ("the message route's bound is 1023 bytes", PAGE,
+     "pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;", "pub const MAX_MESSAGE_BODY_BYTES: usize = 1023;",
+     (BODY_BOUNDS,)),
+    ("the proof route's bound is 128 KiB", PAGE,
+     "pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024;", "pub const MAX_PROOF_BODY_BYTES: usize = 128 * 1024;",
+     (BODY_BOUNDS,)),
+    ("the proof route's bound is 64 KiB less a byte", PAGE,
+     "pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024;",
+     "pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024 - 1;", (BODY_BOUNDS,)),
+    ("the proof route's bound is 32 KiB", PAGE,
+     "pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024;", "pub const MAX_PROOF_BODY_BYTES: usize = 32 * 1024;",
+     (BODY_BOUNDS,)),
+    ("both payout page routes name the proof route's bound in their 413", PAGE,
+     "Refusal::BodyTooLarge(limit)", "Refusal::BodyTooLarge(MAX_PROOF_BODY_BYTES)", (BODY_BOUNDS,)),
+    ("a payout page body over its bound is invalid_body", PAGE,
+     "if error.into_inner().is::<LengthLimitError>() {", "if !error.into_inner().is::<LengthLimitError>() {",
+     (BODY_BOUNDS,)),
+    ("the longest page lifetime is 25 hours", OPERATOR,
+     "pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);",
+     "pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(25 * 60 * 60);", (DAY_BOUND,)),
+    ("the longest page lifetime is 48 hours", OPERATOR,
+     "pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);",
+     "pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(48 * 60 * 60);", (DAY_BOUND,)),
+    ("the longest page lifetime is a day less a second", OPERATOR,
+     "pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);",
+     "pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60 - 1);", (DAY_BOUND,)),
+    ("a registration page lives a second longer than asked", OPERATOR,
+     ".bind(seconds)\n    .bind(name)", ".bind(seconds + 1)\n    .bind(name)", (DAY_BOUND,)),
+    ("the lifetime refusal names a longest lifetime of one second", OPERATOR,
+     "#[error(\"the page lifetime must be from 1 to {} whole seconds\", MAX_PAGE_LIFETIME.as_secs())]",
+     "#[error(\"the page lifetime must be from 1 to {} whole seconds\", 1)]", (DAY_BOUND,)),
+    ("a disagreement shows 300 bytes of each answer", PROVIDERS,
+     "const LOGGED_ANSWER_BYTES: usize = 256;", "const LOGGED_ANSWER_BYTES: usize = 300;", (SHOWN_ANSWER,)),
+    ("a disagreement shows 400 bytes of each answer", PROVIDERS,
+     "const LOGGED_ANSWER_BYTES: usize = 256;", "const LOGGED_ANSWER_BYTES: usize = 400;", (SHOWN_ANSWER,)),
+    ("a disagreement shows no byte of an answer", PROVIDERS,
+     "const LOGGED_ANSWER_BYTES: usize = 256;", "const LOGGED_ANSWER_BYTES: usize = 0;", (SHOWN_ANSWER,)),
+    ("a disagreement shows 16 bytes of each answer", PROVIDERS,
+     "const LOGGED_ANSWER_BYTES: usize = 256;", "const LOGGED_ANSWER_BYTES: usize = 16;", (SHOWN_ANSWER,)),
+    ("a disagreement shows an answer's last bytes, not its first", PROVIDERS,
+     "let shown = &bytes[..bytes.len().min(LOGGED_ANSWER_BYTES)];",
+     "let shown = &bytes[bytes.len().saturating_sub(LOGGED_ANSWER_BYTES)..];", (SHOWN_ANSWER,)),
+    ("a disagreement leaves out each answer's length", PROVIDERS,
+     'format!("{} bytes, {}", bytes.len(), hex::encode_prefixed(shown))',
+     'format!("{}", hex::encode_prefixed(shown))', (SHOWN_ANSWER,)),
+    ("a disagreement shows the primary's answer twice", PROVIDERS,
+     "secondary = %secondary.logged(),", "secondary = %primary.logged(),", (SHOWN_ANSWER,)),
+    ("a disagreement is logged at error level", PROVIDERS,
+     WARN_CALL, WARN_CALL.replace("tracing::warn!", "tracing::error!"), (SHOWN_ANSWER,)),
+    ("a disagreement is logged at debug level", PROVIDERS,
+     WARN_CALL, WARN_CALL.replace("tracing::warn!", "tracing::debug!"), (SHOWN_ANSWER,)),
+    ("every call is logged as a disagreement, equal answers too", PROVIDERS,
+     "        if primary != secondary {\n            tracing::warn!(",
+     WARN_ALWAYS + "            tracing::warn!(", (NO_DISAGREEMENT,)),
+    ("an answer shorter than the shown bytes is cut with a panic", PROVIDERS,
+     "let shown = &bytes[..bytes.len().min(LOGGED_ANSWER_BYTES)];", "let shown = &bytes[..LOGGED_ANSWER_BYTES];",
+     (SHOWN_ANSWER,)),
+    ("a disagreement is logged twice", PROVIDERS, WARN_CALL, WARN_CALL + WARN_ONLY, (SHOWN_ANSWER,)),
+    ("a disagreement's answer hex has no 0x prefix", PROVIDERS,
+     "hex::encode_prefixed(shown)", "hex::encode(shown)", (SHOWN_ANSWER,)),
+    # No order is signed while the newest stored block of the token's chain is older than 30 s.
+    ("an order signed whatever the newest block's age", LIB, STALE_BOUND, "", (STALE_BLOCK,)),
+    ("an order refused once the newest block is 15 s old", LIB,
+     MAX_AGE, MAX_AGE.replace("from_secs(30)", "from_secs(15)"), (FRESH_BLOCK,)),
+    ("an order signed until the newest block is 60 s old", LIB,
+     MAX_AGE, MAX_AGE.replace("from_secs(30)", "from_secs(60)"), (STALE_BLOCK,)),
+    ("the newest block's age taken from the newest block of any chain", STORE,
+     AGE_SQL, "greatest(extract(epoch FROM clock_timestamp()) - (SELECT max(block_time) FROM block_fingerprints), 0)::float8",
+     (STALE_BLOCK,)),
+    ("the newest block's age checked after the signer signed", LIB, *stale_refusal_after_signing(),
+     (STALE_BLOCK,)),
+    ("a send signed whatever the newest block's age", LIB,
+     "    if block.age > MAX_NEWEST_BLOCK_AGE {",
+     "    if matches!(order.kind, OrderKind::Purchase) && block.age > MAX_NEWEST_BLOCK_AGE {", (STALE_BLOCK,)),
+    ("a stored order refused while the newest block is old", LIB, STORED_READ,
+     "    if let Some(stored) = store::order_by_request_id(reads, app, request_id).await? {\n"
+     "        let block = store::newest_block(reads, order.chain_id).await?.ok_or(Refusal::NoBlock)?;\n"
+     "        if block.age > MAX_NEWEST_BLOCK_AGE {\n            return Err(Refusal::ChainReaderBehind);\n        }\n"
+     "        return Ok(Read::Stored(stored));\n    }\n", (STORED_ORDER,)),
+    ("a block ahead of the database's clock counted as a negative age", STORE,
+     AGE_SQL, "(extract(epoch FROM clock_timestamp()) - block_time)::float8", (AHEAD_BLOCK,)),
+    # No order row is committed unless the newest stored block was at most 30 s old by the
+    # database's clock at the statement that read it, after the row's insert.
+    ("the newest block's age counted from its transaction's start", STORE,
+     AGE_SQL, AGE_SQL.replace("clock_timestamp()", "now()"), (STALLED_READ, STALLED_INSERT)),
+    ("no second check of the newest block's age after the insert", LIB, SECOND_CHECK, "",
+     (AGED_WHILE_SIGNED, STALLED_INSERT)),
+    ("the second check tells its own row by the request hash and refuses another request's order", LIB,
+     OWN_ROW, "    if stored.request_hash == order.request_hash {\n", (STORED_BY_ANOTHER,)),
+    ("the second check runs after the commit", LIB, *second_check_after_commit(), (AGED_WHILE_SIGNED,)),
+    ("the second check runs before the insert and its lock waits", LIB, *second_check_before_insert(),
+     (STALLED_INSERT,)),
+    ("the second check reads another chain's newest block", LIB,
+     "insert_and_read_back(&mut insert, &new_order, order.chain_id)",
+     "insert_and_read_back(&mut insert, &new_order, ChainId::new(84532))",
+     (AGED_WHILE_SIGNED, FRESH_AT_INSERT)),
+    ("the second check refuses a block older than 15 s", LIB,
+     "        if newest.age > MAX_NEWEST_BLOCK_AGE {", "        if newest.age > MAX_NEWEST_BLOCK_AGE / 2 {",
+     (FRESH_AT_INSERT,)),
+    # The bound is 30 s to the microsecond, by the database's clock, at both reads.
+    ("an order refused once the newest block is 25 s old", LIB,
+     MAX_AGE, MAX_AGE.replace("from_secs(30)", "from_secs(25)"), (BOUND_AT_SIGNING, BOUND_AT_INSERT)),
+    ("an order signed until the newest block is 31 s old", LIB,
+     MAX_AGE, MAX_AGE.replace("from_secs(30)", "from_secs(31)"), (BOUND_AT_SIGNING, BOUND_AT_INSERT)),
+    ("the first read refuses a newest block exactly 30 s old", LIB,
+     "    if block.age > MAX_NEWEST_BLOCK_AGE {", "    if block.age >= MAX_NEWEST_BLOCK_AGE {", (BOUND_AT_SIGNING,)),
+    ("the second check refuses a newest block exactly 30 s old", LIB,
+     "        if newest.age > MAX_NEWEST_BLOCK_AGE {", "        if newest.age >= MAX_NEWEST_BLOCK_AGE {",
+     (BOUND_AT_INSERT,)),
+    ("the newest block's age counted in whole seconds, rounded down", STORE,
+     AGE_SQL, AGE_SQL.replace("extract(epoch FROM clock_timestamp())", "floor(extract(epoch FROM clock_timestamp()))"),
+     (BOUND_AT_SIGNING, BOUND_AT_INSERT)),
+    ("the newest block's age taken from the host's clock", STORE, *host_clock_age(),
+     (BOUND_AT_SIGNING, BOUND_AT_INSERT)),
+    # Sends and link pages, from the second check of wallet links (X03 to X35).
+    ("a send whose link became a token refused as wallet_link_changed (X03)", LIB,
+     "        Some(\"orders_receiver_is_wallet\") => Refusal::ReceiverRefused,",
+     "        Some(\"orders_receiver_is_wallet\") => match kind {\n"
+     "            OrderKind::Purchase => Refusal::ReceiverRefused,\n"
+     "            OrderKind::Send { .. } => Refusal::WalletLinkChanged,\n        },",
+     ("sends::a_send_to_a_link_that_became_a_token_is_refused_as_no_wallet",)),
+    ("a send to oneself found after trimming spaces (X08)", REQUEST,
+     "                if receiving_user_id == user_id {",
+     "                if receiving_user_id.as_str().trim() == user_id.as_str().trim() {",
+     ("sends::a_send_between_user_ids_that_differ_by_a_space_is_not_a_send_to_oneself",)),
+    ("a send's request hash covers the receiving user id in lower case (X10)", REQUEST,
+     "                let receiving = receiving_user_id.as_str().as_bytes();",
+     "                let lower = receiving_user_id.as_str().to_lowercase();\n"
+     "                let receiving = lower.as_bytes();",
+     ("sends::a_sends_request_hash_covers_the_receiving_user_id_whole",)),
+    ("a send's request hash covers the first 64 bytes of the receiving user id (X11)", REQUEST,
+     "                hash.update(receiving);", "                hash.update(&receiving[..receiving.len().min(64)]);",
+     ("sends::a_sends_request_hash_covers_the_receiving_user_id_whole",)),
+    ("a send's receiving user id trimmed (X12)", REQUEST,
+     "                let receiving_user_id = UserId::parse(receiving_user_id)?;",
+     "                let receiving_user_id = UserId::parse(receiving_user_id.trim().to_owned())?;",
+     ("sends::a_sends_request_hash_covers_the_receiving_user_id_whole",)),
+    ("a send under a stored request id read and signed again (X14)", LIB, STORED_READ,
+     "    if let Some(stored) = store::order_by_request_id(reads, app, request_id).await? {\n"
+     "        if matches!(order.kind, OrderKind::Purchase) {\n"
+     "            return Ok(Read::Stored(stored));\n        }\n    }\n",
+     ("sends::a_stored_send_comes_back_with_nothing_read_or_signed_again",)),
+    ("the user id limit counts characters, not bytes (X17)", REQUEST,
+     "!id.is_empty() && id.len() <= MAX_ID_LEN", "!id.is_empty() && id.chars().count() <= MAX_ID_LEN",
+     ("sends::a_receiving_user_id_is_at_most_255_bytes",)),
+    ("the wallet_linked message carries the user id in lower case (X21)", LINK,
+     "            user_id: &user_id,\n            old_address:",
+     "            user_id: &user_id.to_lowercase(),\n            old_address:",
+     ("link_pages::the_wallet_linked_message_keeps_the_case_of_the_user_id",)),
+    ("a link proof takes a signature without its 0x prefix (X24)", LINK,
+     "        .strip_prefix(\"0x\")\n        .and_then(|digits| hex::decode(digits).ok())",
+     "        .strip_prefix(\"0x\")\n        .or(Some(body.signature.as_str()))\n"
+     "        .and_then(|digits| hex::decode(digits).ok())",
+     ("link_pages::a_link_proof_takes_only_the_0x_form_of_a_signature",)),
+    ("a page lifetime keeps its milliseconds as one more second (X35)", OPERATOR,
+     "let seconds = i64::try_from(lifetime.as_secs()).ok()?;",
+     "let seconds = i64::try_from(lifetime.as_secs() + u64::from(lifetime.subsec_nanos() > 0)).ok()?;",
+     ("link_pages::a_page_lifetime_counts_whole_seconds_only",)),
 ]]
 
 
@@ -1247,6 +1600,9 @@ def main():
                 if tests.problem:
                     status = f"PROBLEM: {tests.problem}"
                     problems.append(mutant.name)
+                elif mutant.caught_by and not set(mutant.caught_by) & set(failed):
+                    status = "NOT CAUGHT"
+                    survivors.append(mutant.name)
                 elif failed:
                     status = "CAUGHT"
                 else:

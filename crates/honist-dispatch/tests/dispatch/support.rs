@@ -134,6 +134,47 @@ impl TestDb {
         Dispatcher::new(pool, key.key()).expect("dispatcher")
     }
 
+    /// A dispatcher whose sessions read a database clock `ahead` of the server's, so the host's
+    /// clock is `ahead` behind the database's as that dispatcher sees it. Its sessions find the
+    /// function `test_clock.now()`, which returns `pg_catalog.now()` plus `ahead`, before the
+    /// built-in `now()`, because their search_path names the schema `test_clock` first.
+    pub async fn dispatcher_with_clock_ahead(&self, key: &TestKey, ahead: Duration) -> Dispatcher {
+        for statement in [
+            "CREATE SCHEMA test_clock".to_owned(),
+            format!(
+                "CREATE FUNCTION test_clock.now() RETURNS timestamptz LANGUAGE sql STABLE \
+                 AS $$ SELECT pg_catalog.now() + make_interval(secs => {}) $$",
+                ahead.as_secs()
+            ),
+            format!(
+                "GRANT USAGE ON SCHEMA test_clock TO {}",
+                honist_db::WORKER_ROLE
+            ),
+            format!(
+                "GRANT EXECUTE ON FUNCTION test_clock.now() TO {}",
+                honist_db::WORKER_ROLE
+            ),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .execute(&self.superuser)
+                .await
+                .expect("the clock ahead");
+        }
+        let options = self
+            .admin
+            .clone()
+            .username(honist_db::WORKER_ROLE)
+            .database(&self.name)
+            .options([("search_path", "test_clock,pg_catalog,public")]);
+        let pool = PgPoolOptions::new()
+            .max_connections(WORKER_CONNECTIONS)
+            .connect_with(options)
+            .await
+            .expect("connect with the clock ahead");
+        let pool = WorkerPool::new(pool).await.expect("WorkerPool");
+        Dispatcher::new(pool, key.key()).expect("dispatcher")
+    }
+
     /// The database's name, for a child process to open with `dispatcher_on`.
     pub fn name(&self) -> &str {
         &self.name

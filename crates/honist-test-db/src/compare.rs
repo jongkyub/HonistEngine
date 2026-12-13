@@ -8,6 +8,9 @@ use std::process::Command;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
+#[cfg(test)]
+mod tests;
+
 /// The key of the `\restrict` line pg_dump writes, fixed so that two dumps can be compared:
 /// pg_dump picks a random key otherwise.
 const RESTRICT_KEY: &str = "honisttestdb";

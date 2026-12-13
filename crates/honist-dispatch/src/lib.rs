@@ -7,6 +7,7 @@
 //! attempt and leases the row for `CLAIM_LEASE`, and the record marks it delivered or due again.
 //! A dispatcher that stops between the two leaves the row due again when the lease ends.
 
+#![forbid(unsafe_code)]
 // A test cannot see a secret printed to the terminal, so this crate prints nothing.
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
 

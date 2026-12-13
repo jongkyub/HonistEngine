@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::{PageAddress, PageToken};
 use crate::key::{ApiKey, RandomSourceError, new_api_key};
 use crate::origin::{PublicOrigin, https_or_loopback};
+use crate::transaction::commit_or_roll_back;
 
 /// How long a page waits for its proof unless the operator names another time.
 pub const DEFAULT_PAGE_LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -93,7 +94,7 @@ pub async fn start_registration(
     let (webhook_secret, sealed) = new_webhook_secret(secret_key, app_id)?;
     let token = PageToken::new()?;
     let mut tx = pool.begin().await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT INTO payout_pages (token_hash, app_id, created_at, expires_at, name, webhook_url, \
              api_key_hash, webhook_secret, webhook_secret_nonce) \
          SELECT $1, $2, created_at, created_at + $3 * interval '1 second', $4, $5, $6, $7, $8 \
@@ -108,8 +109,9 @@ pub async fn start_registration(
     .bind(&sealed.ciphertext)
     .bind(&sealed.nonce)
     .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    .await
+    .map_err(StartError::from);
+    commit_or_roll_back(tx, inserted).await?;
     Ok(Registration {
         app_id,
         page: PageAddress::new(origin, &token),
@@ -138,11 +140,16 @@ pub async fn start_payout_change(
     .bind(Db(app))
     .bind(seconds)
     .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() == 0 {
-        return Err(StartError::NoSuchApp);
-    }
-    tx.commit().await?;
+    .await
+    .map_err(StartError::from)
+    .and_then(|inserted| {
+        if inserted.rows_affected() == 0 {
+            Err(StartError::NoSuchApp)
+        } else {
+            Ok(())
+        }
+    });
+    commit_or_roll_back(tx, inserted).await?;
     Ok(PageAddress::new(origin, &token))
 }
 

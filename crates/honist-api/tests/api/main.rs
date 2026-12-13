@@ -7,7 +7,9 @@
 #[allow(dead_code)]
 #[path = "../../../honist-chain/tests/chain/support/anvil.rs"]
 mod anvil;
+mod bounds;
 mod chain;
+mod chain_reader;
 mod create;
 mod keys;
 mod link_pages;
@@ -19,4 +21,5 @@ mod reads;
 mod refusals;
 mod sends;
 mod support;
+mod transactions;
 mod wallet_proof;

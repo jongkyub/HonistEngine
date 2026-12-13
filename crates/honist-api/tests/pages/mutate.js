@@ -8,7 +8,8 @@
 // The script copies the two pages and this folder into target/page-mutants, in the crate's
 // layout, and edits only the copy. One wrong version replaces one text of a page (the text must
 // occur exactly once), runs the tests of the copy, and writes the page back. A wrong version is
-// caught when at least one test fails. Before the first one, the unchanged copy must pass. The
+// caught when at least one test fails; a wrong version that names a test is caught only when that
+// test fails. Before the first one, the unchanged copy must pass. The
 // exit status is 0 only when every wrong version is caught. Logs and results.tsv go to
 // target/page-mutants.
 
@@ -61,7 +62,8 @@ const ON_BOTH_PAGES = [
   ["a refusal leaves the button disabled", "      button.disabled = false;\n    }\n  });", "    }\n  });"],
 ];
 
-// (what the wrong version gets wrong, page, text, replacement) for one page.
+// (what the wrong version gets wrong, page, text, replacement, and the test that must fail for it,
+// when one is named) for one page.
 const ON_ONE_PAGE = [
   ["the message route gets the page's whole address as the page token", "link",
     "        page: token,\n        address: address\n      });",
@@ -71,12 +73,19 @@ const ON_ONE_PAGE = [
   ["the posts name another app than the page address's", "link",
     "        app_id: appId,\n        page: token,\n        address: address\n      });",
     "        app_id: appId.toUpperCase(),\n        page: token,\n        address: address\n      });"],
+  ["the button stays on while the click's posts wait for the engine (P01)", "link",
+    "    button.disabled = true;\n    try {", "    try {",
+    "the button is off from the click until the engine has answered each post"],
+  ["a wallet that throws something other than an Error shows no reason (P14)", "link",
+    "(error && error.message ? error.message : String(error))", "(error.message)",
+    "a wallet that throws a string, an object, null, or a number shows a refusal"],
 ];
 
 const MUTANTS = [
   ...ON_BOTH_PAGES.flatMap(([what, old, replacement]) =>
     Object.keys(PAGES).map((page) => ({ name: `${page} page: ${what}`, page, old, replacement }))),
-  ...ON_ONE_PAGE.map(([what, page, old, replacement]) => ({ name: `${page} page: ${what}`, page, old, replacement })),
+  ...ON_ONE_PAGE.map(([what, page, old, replacement, caughtBy]) =>
+    ({ name: `${page} page: ${what}`, page, old, replacement, caughtBy })),
 ];
 
 function copyCrate() {
@@ -152,7 +161,7 @@ function main() {
     if (result.error || (result.status !== 0 && result.failed.length === 0)) {
       outcome = "PROBLEM";
       problems.push(mutant.name);
-    } else if (result.failed.length > 0) {
+    } else if (mutant.caughtBy ? result.failed.includes(mutant.caughtBy) : result.failed.length > 0) {
       outcome = "CAUGHT";
     } else {
       outcome = "NOT CAUGHT";

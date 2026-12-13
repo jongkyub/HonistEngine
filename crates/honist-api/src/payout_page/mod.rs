@@ -38,6 +38,7 @@ use crate::Api;
 use crate::key::RandomSourceError;
 use crate::refusal::{Refusal, internal};
 use crate::request::parse_address;
+use crate::transaction::{commit_or_roll_back, roll_back};
 use crate::wallet_proof::{Nonce, ProofError, SignInMessage, SignInTime, Statement, prove};
 
 /// The page. Its address ends with `#` and the page token.
@@ -167,8 +168,8 @@ async fn message(
     .await?;
     let address = wallet_address(&body.address)?;
     let mut tx = api.worker.begin().await?;
-    let page = open_page(&mut tx, &body.page).await?;
-    tx.rollback().await?;
+    let page = open_page(&mut tx, &body.page).await;
+    let page = roll_back(tx, page).await?;
     let message = sign_in_message(&api, &body.page, &page, address)?;
     Ok(Json(MessageReply {
         message: message.text(),
@@ -211,34 +212,16 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
             Refusal::InvalidBody("signature must be 0x followed by pairs of hex digits".to_owned())
         })?;
     let mut tx = api.worker.begin().await?;
-    let page = open_page(&mut tx, &body.page).await?;
-    tx.rollback().await?;
+    let page = open_page(&mut tx, &body.page).await;
+    let page = roll_back(tx, page).await?;
     let message = sign_in_message(&api, &body.page, &page, address)?;
     prove(&api.providers, &message, &signature)
         .await
         .map_err(proof_refusal)?;
 
     let mut tx = api.worker.begin().await?;
-    let used: Option<(Db<AppId>, bool)> = sqlx::query_as(
-        "UPDATE payout_pages SET used_at = now() \
-         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \
-         RETURNING app_id, name IS NOT NULL",
-    )
-    .bind(Db(sha256(body.page.as_bytes())))
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((Db(app), registration)) = used else {
-        return Err(Refusal::PageUnavailable);
-    };
-    if contract_address(&mut tx, address).await? {
-        return Err(Refusal::PayoutWalletRefused);
-    }
-    if registration {
-        insert_app(&mut tx, &body.page, address).await?;
-    } else {
-        set_payout_wallet(&mut tx, app, address).await?;
-    }
-    tx.commit().await?;
+    let used = use_page(&mut tx, &body.page, address).await;
+    let (app, registration) = commit_or_roll_back(tx, used).await?;
     tracing::info!(
         app = %app.as_uuid(),
         payout_wallet = %address,
@@ -249,6 +232,36 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
         app_id: app.as_uuid(),
         payout_wallet: address.to_checksum(None),
     }))
+}
+
+/// Marks the page of `token` used, while it is unused and unexpired, and makes `address` its app's
+/// payout wallet: the new app's row for a registration page, the app's payout wallet for a change
+/// page. Returns the app and whether the page was a registration page.
+async fn use_page(
+    tx: &mut Transaction<'static, Postgres>,
+    token: &str,
+    address: Address,
+) -> Result<(AppId, bool), Refusal> {
+    let used: Option<(Db<AppId>, bool)> = sqlx::query_as(
+        "UPDATE payout_pages SET used_at = now() \
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \
+         RETURNING app_id, name IS NOT NULL",
+    )
+    .bind(Db(sha256(token.as_bytes())))
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((Db(app), registration)) = used else {
+        return Err(Refusal::PageUnavailable);
+    };
+    if contract_address(tx, address).await? {
+        return Err(Refusal::PayoutWalletRefused);
+    }
+    if registration {
+        insert_app(tx, token, address).await?;
+    } else {
+        set_payout_wallet(tx, app, address).await?;
+    }
+    Ok((app, registration))
 }
 
 pub(crate) fn proof_refusal(error: ProofError) -> Refusal {

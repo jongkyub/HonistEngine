@@ -2,6 +2,8 @@
 //! app, so row-level security shows it that app's rows only, and every app-owned query names the
 //! app as well.
 
+use std::time::Duration;
+
 use alloy_primitives::{Address, B256, U256};
 use honist_checkout::{
     Amount, ChainId, CheckoutDeployment, Deadline, OrderId, SignedOrder, TokenAddress,
@@ -224,23 +226,34 @@ pub struct Block {
     pub number: i64,
     /// Unix seconds.
     pub time: U256,
+    /// How long before the database's clock the block's time lies, with the clock read as this
+    /// statement runs (`clock_timestamp()`), after any lock wait, and not at its transaction's
+    /// start (`now()`). A block time ahead of the database's clock counts as no time at all.
+    pub age: Duration,
 }
 
 pub async fn newest_block(
     conn: &mut PgConnection,
     chain_id: ChainId,
 ) -> Result<Option<Block>, sqlx::Error> {
-    let row: Option<(i64, Db<U256>)> = sqlx::query_as(
-        "SELECT number, block_time FROM block_fingerprints WHERE chain_id = $1 \
+    let row: Option<(i64, Db<U256>, f64)> = sqlx::query_as(
+        "SELECT number, block_time, \
+             greatest(extract(epoch FROM clock_timestamp()) - block_time, 0)::float8 \
+         FROM block_fingerprints WHERE chain_id = $1 \
          ORDER BY number DESC LIMIT 1",
     )
     .bind(Db(chain_id))
     .fetch_optional(conn)
     .await?;
-    Ok(row.map(|(number, time)| Block {
-        number,
-        time: time.0,
-    }))
+    row.map(|(number, time, age)| {
+        Ok(Block {
+            number,
+            time: time.0,
+            age: Duration::try_from_secs_f64(age)
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?,
+        })
+    })
+    .transpose()
 }
 
 pub struct NewOrder<'a> {

@@ -254,7 +254,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 const LOCK_POLL: Duration = Duration::from_millis(10);
 
 /// The `honist_http` backend that waits for a lock on `table`, once one does.
-async fn waiting_on(api: &TestApi, table: &str) -> i32 {
+pub async fn waiting_on(api: &TestApi, table: &str) -> i32 {
     let waiting = async {
         loop {
             let pid: Option<i32> = sqlx::query_scalar(

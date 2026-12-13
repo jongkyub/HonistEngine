@@ -29,7 +29,7 @@ const DUPLICATE_DATABASE: &str = "42P04";
 /// object_not_in_prerequisite_state, the error of a connection to a database that accepts none.
 const NOT_ACCEPTING_CONNECTIONS: &str = "55000";
 
-fn admin() -> PgConnectOptions {
+pub(crate) fn admin() -> PgConnectOptions {
     env::var(DATABASE_URL_VAR)
         .unwrap_or_else(|_| {
             panic!("{DATABASE_URL_VAR} is not set: run `just check-rust`, or `just db-up` and export it")
@@ -46,7 +46,7 @@ async fn pool(admin: &PgConnectOptions, database: &str, role: &str) -> PgPool {
         .unwrap_or_else(|e| panic!("connect as {role}: {e}"))
 }
 
-async fn drop_database(admin: &PgConnectOptions, database: &str) {
+pub(crate) async fn drop_database(admin: &PgConnectOptions, database: &str) {
     let mut conn = connect(admin).await;
     execute(&mut conn, format!("DROP DATABASE {database} WITH (FORCE)")).await;
 }
@@ -219,6 +219,16 @@ fn a_change_to_the_roles_file_or_to_any_migration_changes_the_template_name() {
             "a change to {change} keeps the template's name"
         );
     }
+}
+
+#[test]
+fn text_moved_between_a_migrations_description_and_its_sql_changes_the_template_name() {
+    let one = template_name(ROLES_SQL, &in_memory(&[(1, "ab", "c", false)]));
+    let other = template_name(ROLES_SQL, &in_memory(&[(1, "a", "bc", false)]));
+    assert_ne!(
+        one, other,
+        "a character moved from a migration's description to its SQL keeps the template's name"
+    );
 }
 
 #[test]
@@ -401,11 +411,22 @@ async fn a_template_accepts_no_session_and_both_copy_methods_copy_it() {
         );
     }
     for method in [CopyMethod::Clone, CopyMethod::WalLog] {
-        let copy = new_name(DATABASE_PREFIX);
-        create_copy(&admin, &template, &copy, method)
-            .await
-            .unwrap_or_else(|e| panic!("a {method:?} copy of {template}: {e}"));
-        assert_eq!(marker(&admin, &copy).await, value);
+        let name = new_name(DATABASE_PREFIX);
+        let copy = match create_copy(&admin, &template, &name, method).await {
+            Ok(()) => name,
+            // A file system that cannot clone a file, or a server built without a clone call:
+            // Postgres refuses the clone, and the public path makes the copy another way.
+            Err(e) if method == CopyMethod::Clone && e.as_database_error().is_some() => {
+                let refusal = sqlstate::<()>(Err(e));
+                assert!(
+                    REFUSALS.contains(&refusal.as_str()),
+                    "a clone of {template} failed with {refusal}, which is no refusal of a clone"
+                );
+                migrated_database(&admin, DATABASE_PREFIX, &migrations).await
+            }
+            Err(e) => panic!("a {method:?} copy of {template}: {e}"),
+        };
+        assert_eq!(marker(&admin, &copy).await, value, "a {method:?} copy");
         drop_database(&admin, &copy).await;
     }
     drop_database(&admin, &template).await;
@@ -419,6 +440,8 @@ async fn a_build_drops_a_building_database_that_a_dead_build_closed_to_sessions(
     let dir = marker_migrations(&value);
     let migrations = migrator(&dir).await;
     let mut conn = connect(&admin).await;
+    // The building database below is owned by honist_owner, which roles.sql makes.
+    run_roles_sql(&mut conn, ROLES_SQL).await;
     // The lock keeps every other build out until this test's build is done. A session may take
     // an advisory lock it holds again, as `template` does.
     sqlx::query("SELECT pg_advisory_lock($1)")
@@ -439,6 +462,50 @@ async fn a_build_drops_a_building_database_that_a_dead_build_closed_to_sessions(
         format!("ALTER DATABASE {BUILDING} ALLOW_CONNECTIONS false"),
     )
     .await;
+    let name = template(&mut conn, &admin, ROLES_SQL, &migrations).await;
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(TEMPLATE_LOCK)
+        .execute(&mut conn)
+        .await
+        .expect("unlock the template build");
+    let copy = migrated_database(&admin, DATABASE_PREFIX, &migrations).await;
+    assert_eq!(marker(&admin, &copy).await, value);
+    for database in [&copy, &name] {
+        drop_database(&admin, database).await;
+    }
+    std::fs::remove_dir_all(dir).expect("remove the migrations folder");
+}
+
+#[tokio::test]
+async fn a_build_drops_a_building_database_that_a_dead_build_left_with_a_session_open() {
+    let admin = admin();
+    let value = Uuid::now_v7().simple().to_string();
+    let dir = marker_migrations(&value);
+    let migrations = migrator(&dir).await;
+    let mut conn = connect(&admin).await;
+    // The building database below is owned by honist_owner, which roles.sql makes.
+    run_roles_sql(&mut conn, ROLES_SQL).await;
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(TEMPLATE_LOCK)
+        .execute(&mut conn)
+        .await
+        .expect("lock the template build");
+    // What a build leaves when its migration session outlives it: a building database with a
+    // session open on it.
+    if !exists(&mut conn, BUILDING).await {
+        execute(
+            &mut conn,
+            format!("CREATE DATABASE {BUILDING} OWNER {OWNER_ROLE}"),
+        )
+        .await;
+    }
+    let mut held = PgConnection::connect_with(&admin.clone().database(BUILDING))
+        .await
+        .expect("a session on the building database");
+    sqlx::query("SELECT 1")
+        .execute(&mut held)
+        .await
+        .expect("the session on the building database works");
     let name = template(&mut conn, &admin, ROLES_SQL, &migrations).await;
     sqlx::query("SELECT pg_advisory_unlock($1)")
         .bind(TEMPLATE_LOCK)

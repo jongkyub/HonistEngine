@@ -42,5 +42,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 
-[lints]
-workspace = true
+# The workspace's lints, except that `unsafe_code` is `deny` here and not `forbid`, so that the
+# test binary `freed_memory` can allow it for its global allocator. `src/lib.rs` forbids unsafe
+# code itself.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+wildcard_enum_match_arm = "deny"
+match_wildcard_for_single_variants = "deny"

@@ -98,3 +98,35 @@ test("a browser with no wallet shows a refusal and offers no click", () => {
   assert.equal(page.button.disabled, true);
   assert.match(page.status.textContent, /No wallet/);
 });
+
+test("the button is off from the click until the engine has answered each post", async () => {
+  const seen = [];
+  let page;
+  page = open({
+    answer: (path) => {
+      seen.push([path, page.button.disabled]);
+      return engine(path);
+    },
+  });
+  await page.click();
+
+  assert.deepEqual(seen, [[MESSAGE_PATH, true], [PROOF_PATH, true]], "a second click could post again");
+  assert.equal(page.button.disabled, true, "a linked page offers no second click");
+});
+
+test("a wallet that throws a string, an object, null, or a number shows a refusal", async () => {
+  for (const thrown of ["denied by the user", { code: 4001 }, null, 42]) {
+    const wallet = {
+      get accounts() {
+        throw thrown;
+      },
+      signature: SIGNATURE,
+    };
+    const page = load("link", { search: `?app_id=${APP_ID}`, hash: `#${TOKEN}`, wallet });
+    await page.click();
+
+    assert.equal(page.status.textContent, `Not done: ${String(thrown)}`, JSON.stringify(thrown));
+    assert.equal(page.button.disabled, false, JSON.stringify(thrown));
+    assert.deepEqual(page.calls.filter((call) => call.to === "engine"), []);
+  }
+});
