@@ -4,6 +4,7 @@ pragma solidity 0.8.28;
 import {Vm} from "forge-std/Vm.sol";
 import {IERC5267} from "@openzeppelin/contracts/interfaces/IERC5267.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {Checkout} from "../src/Checkout.sol";
 import {ICheckout} from "../src/ICheckout.sol";
 import {CheckoutSpec} from "./utils/CheckoutSpec.sol";
@@ -28,7 +29,9 @@ contract CheckoutTest is CheckoutTestBase {
     uint256 private constant CALLER_IS_RECEIVER = 4;
     uint256 private constant RECEIVER_IS_CHECKOUT = 5;
     uint256 private constant BAD_SIGNATURE = 6;
-    uint256 private constant REFUSAL_COUNT = 7;
+    uint256 private constant RECEIVER_CHECK_OUTSIDE_WINDOW = 7;
+    uint256 private constant BAD_RECEIVER_CHECK = 8;
+    uint256 private constant REFUSAL_COUNT = 9;
 
     // secp256k1 group order. s and n - s are the two encodings of one signature.
     uint256 private constant SECP256K1_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141;
@@ -37,7 +40,7 @@ contract CheckoutTest is CheckoutTestBase {
     uint256 private constant SELECTOR_LENGTH = 4;
 
     // The ICheckout functions plus EIP-5267's eip712Domain, which OpenZeppelin's EIP712 adds.
-    uint256 private constant EXTERNAL_FUNCTION_COUNT = 9;
+    uint256 private constant EXTERNAL_FUNCTION_COUNT = 12;
     string private constant CHECKOUT_ARTIFACT_PATH = "/out/Checkout.sol/Checkout.json";
 
     bytes32 private constant TRANSFER_TOPIC = keccak256("Transfer(address,address,uint256)");
@@ -46,6 +49,12 @@ contract CheckoutTest is CheckoutTestBase {
     // the amount to it can overflow.
     uint256 private constant RECEIVER_HOLDS = AMOUNT;
 
+    // The receiver check of the window tests, the example of docs/checkout-contract.md. The order of those tests ends
+    // an hour after it, so its deadline never refuses inside the window.
+    uint64 private constant CHECKED_AT = 1_700_000_000;
+    uint64 private constant LIFETIME = CheckoutSpec.RECEIVER_CHECK_LIFETIME;
+    uint64 private constant LATE_DEADLINE = CHECKED_AT + 1 hours;
+
     UntouchableToken private untouchable;
     address private priorPayer;
 
@@ -53,6 +62,8 @@ contract CheckoutTest is CheckoutTestBase {
         ICheckout.OrderTerms terms;
         bytes signature;
         address caller;
+        uint64 checkedAt;
+        bytes receiverCheck;
     }
 
     function setUp() public override {
@@ -95,7 +106,49 @@ contract CheckoutTest is CheckoutTestBase {
         _assertRefusal(1 << BAD_SIGNATURE);
     }
 
-    /// Every one of the 128 combinations of the seven refusals, on both pay calls. The order names a token
+    function test_RevertWhen_ReceiverCheckOutsideWindow() public {
+        _assertRefusal(1 << RECEIVER_CHECK_OUTSIDE_WINDOW);
+    }
+
+    function test_RevertWhen_BadReceiverCheck() public {
+        _assertRefusal(1 << BAD_RECEIVER_CHECK);
+    }
+
+    // Each neighbouring pair of the nine checks, on both pay calls: with both refusals holding, the earlier one wins.
+
+    function test_RefusalOrder_RetiredBeforeAlreadyPaid() public {
+        _assertRefusal(1 << RETIRED | 1 << ALREADY_PAID);
+    }
+
+    function test_RefusalOrder_AlreadyPaidBeforeExpired() public {
+        _assertRefusal(1 << ALREADY_PAID | 1 << EXPIRED);
+    }
+
+    function test_RefusalOrder_ExpiredBeforeZeroAmount() public {
+        _assertRefusal(1 << EXPIRED | 1 << ZERO_AMOUNT);
+    }
+
+    function test_RefusalOrder_ZeroAmountBeforeCallerIsReceiver() public {
+        _assertRefusal(1 << ZERO_AMOUNT | 1 << CALLER_IS_RECEIVER);
+    }
+
+    function test_RefusalOrder_CallerIsReceiverBeforeReceiverIsCheckout() public {
+        _assertRefusal(1 << CALLER_IS_RECEIVER | 1 << RECEIVER_IS_CHECKOUT);
+    }
+
+    function test_RefusalOrder_ReceiverIsCheckoutBeforeBadSignature() public {
+        _assertRefusal(1 << RECEIVER_IS_CHECKOUT | 1 << BAD_SIGNATURE);
+    }
+
+    function test_RefusalOrder_BadSignatureBeforeReceiverCheckOutsideWindow() public {
+        _assertRefusal(1 << BAD_SIGNATURE | 1 << RECEIVER_CHECK_OUTSIDE_WINDOW);
+    }
+
+    function test_RefusalOrder_ReceiverCheckOutsideWindowBeforeBadReceiverCheck() public {
+        _assertRefusal(1 << RECEIVER_CHECK_OUTSIDE_WINDOW | 1 << BAD_RECEIVER_CHECK);
+    }
+
+    /// Every one of the 512 combinations of the nine refusals, on both pay calls. The order names a token
     /// that reverts on any call, so getting the refusal back also shows no token call (permit included)
     /// ran before the checks. The empty combination shows the token is reached when nothing refuses.
     function test_RefusalOrder_EveryCombinationOnBothPaths() public {
@@ -112,7 +165,7 @@ contract CheckoutTest is CheckoutTestBase {
             bytes memory err = _payAndCatch(attempt, viaPermit);
             assertEq(
                 err,
-                _expectedError(refusals),
+                _expectedError(refusals, attempt),
                 string.concat("refusals=", vm.toString(refusals), " viaPermit=", vm.toString(viaPermit))
             );
             vm.revertToState(snapshot);
@@ -139,9 +192,18 @@ contract CheckoutTest is CheckoutTestBase {
         uint256 key = _has(refusals, BAD_SIGNATURE) ? WRONG_KEY : SIGNER_KEY;
         attempt.signature =
             CheckoutSpec.sign(key, CheckoutSpec.orderDigest(attempt.terms, vm.getChainId(), address(checkout)));
+        // Signed one second too early for the block time, after any move of the clock above.
+        attempt.checkedAt = _has(refusals, RECEIVER_CHECK_OUTSIDE_WINDOW) ? _checkedAt() - LIFETIME - 1 : _checkedAt();
+        uint256 checkKey = _has(refusals, BAD_RECEIVER_CHECK) ? WRONG_KEY : SIGNER_KEY;
+        attempt.receiverCheck = CheckoutSpec.sign(
+            checkKey,
+            CheckoutSpec.receiverCheckDigest(
+                attempt.terms.orderId, attempt.terms.receiver, attempt.checkedAt, vm.getChainId(), address(checkout)
+            )
+        );
     }
 
-    function _expectedError(uint256 refusals) private view returns (bytes memory) {
+    function _expectedError(uint256 refusals, Attempt memory attempt) private view returns (bytes memory) {
         if (_has(refusals, RETIRED)) return abi.encodeWithSelector(ICheckout.ContractRetired.selector);
         if (_has(refusals, ALREADY_PAID)) {
             return abi.encodeWithSelector(ICheckout.OrderAlreadyPaid.selector, ORDER_ID, priorPayer);
@@ -159,24 +221,38 @@ contract CheckoutTest is CheckoutTestBase {
         if (_has(refusals, BAD_SIGNATURE)) {
             return abi.encodeWithSelector(ICheckout.InvalidSignature.selector, ORDER_ID);
         }
+        if (_has(refusals, RECEIVER_CHECK_OUTSIDE_WINDOW)) {
+            return abi.encodeWithSelector(
+                ICheckout.ReceiverCheckOutsideWindow.selector, ORDER_ID, attempt.checkedAt, vm.getBlockTimestamp()
+            );
+        }
+        if (_has(refusals, BAD_RECEIVER_CHECK)) {
+            return abi.encodeWithSelector(ICheckout.InvalidReceiverCheckSignature.selector, ORDER_ID);
+        }
         return abi.encodeWithSelector(UntouchableToken.TokenTouched.selector);
     }
 
     function _payAndCatch(Attempt memory attempt, bool viaPermit) private returns (bytes memory) {
+        // A permit nobody signed. Any token call would revert TokenTouched anyway.
+        bytes memory callData = viaPermit
+            ? abi.encodeCall(
+                ICheckout.payWithPermit,
+                (
+                    attempt.terms,
+                    attempt.signature,
+                    attempt.checkedAt,
+                    attempt.receiverCheck,
+                    27,
+                    bytes32(uint256(1)),
+                    bytes32(uint256(1))
+                )
+            )
+            : abi.encodeCall(
+                ICheckout.pay, (attempt.terms, attempt.signature, attempt.checkedAt, attempt.receiverCheck)
+            );
         vm.prank(attempt.caller);
-        if (viaPermit) {
-            // A permit nobody signed. Any token call would revert TokenTouched anyway.
-            try checkout.payWithPermit(attempt.terms, attempt.signature, 27, bytes32(uint256(1)), bytes32(uint256(1))) {
-                return "";
-            } catch (bytes memory err) {
-                return err;
-            }
-        }
-        try checkout.pay(attempt.terms, attempt.signature) {
-            return "";
-        } catch (bytes memory err) {
-            return err;
-        }
+        (bool ok, bytes memory err) = address(checkout).call(callData);
+        return ok ? bytes("") : err;
     }
 
     function _has(uint256 refusals, uint256 refusal) private pure returns (bool) {
@@ -287,6 +363,269 @@ contract CheckoutTest is CheckoutTestBase {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // Receiver check: its window, its signer, what it names, and malformed bytes
+    // ---------------------------------------------------------------------------------------------
+
+    /// The doc's example on both pay calls: a check made at CHECKED_AT pays in a block at CHECKED_AT and at
+    /// CHECKED_AT + 120, and reverts one second before the first and one second after the second.
+    function test_ReceiverCheck_WindowEndsOnBothPaths() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        terms.deadline = LATE_DEADLINE;
+        bytes memory check = _signReceiverCheck(terms, CHECKED_AT);
+        uint256[4] memory blockTimes =
+            [uint256(CHECKED_AT) - 1, CHECKED_AT, uint256(CHECKED_AT) + LIFETIME, uint256(CHECKED_AT) + LIFETIME + 1];
+        bool[4] memory pays = [false, true, true, false];
+        for (uint256 path = 0; path < 2; path++) {
+            for (uint256 i = 0; i < blockTimes.length; i++) {
+                uint256 snapshot = vm.snapshotState();
+                vm.warp(blockTimes[i]);
+                (bool ok, bytes memory err, uint256 orderPaidLogs) =
+                    _payFromPayerWith(terms, _signOrder(terms), path == 1, CHECKED_AT, check);
+                string memory label =
+                    string.concat("block time ", vm.toString(blockTimes[i]), " path ", vm.toString(path));
+                assertEq(ok, pays[i], label);
+                if (pays[i]) {
+                    assertEq(orderPaidLogs, 1, label);
+                    assertEq(checkout.paidBy(ORDER_ID), payer, label);
+                    assertEq(token.balanceOf(receiver), AMOUNT, label);
+                } else {
+                    assertEq(
+                        err,
+                        abi.encodeWithSelector(
+                            ICheckout.ReceiverCheckOutsideWindow.selector, ORDER_ID, CHECKED_AT, blockTimes[i]
+                        ),
+                        label
+                    );
+                    _assertNothingPaid(terms, orderPaidLogs);
+                }
+                vm.revertToState(snapshot);
+            }
+        }
+    }
+
+    /// Only the engine's key signs a receiver check: not another key, the payer's own, or the receiver's.
+    function test_ReceiverCheck_RevertWhen_SignedByAnotherKey() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        uint256[3] memory keys = [WRONG_KEY, payerKey, receiverKey];
+        for (uint256 i = 0; i < keys.length; i++) {
+            _assertBadReceiverCheck(
+                terms,
+                checkedAt,
+                CheckoutSpec.sign(
+                    keys[i], CheckoutSpec.receiverCheckDigest(ORDER_ID, receiver, checkedAt, CHAIN_ID, CHECKOUT_ADDRESS)
+                )
+            );
+        }
+    }
+
+    /// The terms signature, the receiver check, and the retire signature come from one key in one domain, over three
+    /// types. None of them stands in for another.
+    function test_ReceiverCheck_RevertWhen_SignaturesSwapped() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        bytes memory signature = _signOrder(terms);
+        bytes memory check = _signReceiverCheck(terms, checkedAt);
+
+        _assertBadReceiverCheck(terms, checkedAt, signature);
+        _assertBadReceiverCheck(terms, checkedAt, _retireSignature());
+
+        bytes memory invalid = abi.encodeWithSelector(ICheckout.InvalidSignature.selector, ORDER_ID);
+        for (uint256 path = 0; path < 2; path++) {
+            uint256 snapshot = vm.snapshotState();
+            // The check as the terms signature, beside the good check, and then the two swapped.
+            (bool ok, bytes memory err, uint256 orderPaidLogs) =
+                _payFromPayerWith(terms, check, path == 1, checkedAt, check);
+            assertFalse(ok);
+            assertEq(err, invalid);
+            _assertNothingPaid(terms, orderPaidLogs);
+            vm.revertToState(snapshot);
+            (ok, err, orderPaidLogs) = _payFromPayerWith(terms, check, path == 1, checkedAt, signature);
+            assertFalse(ok);
+            assertEq(err, invalid);
+            _assertNothingPaid(terms, orderPaidLogs);
+            vm.revertToState(snapshot);
+        }
+    }
+
+    /// The contract takes the order id and the receiver from the terms it pays and checkedAt from the call. A check
+    /// that names another order, another receiver, or another time is refused. The other time is one second earlier,
+    /// inside the window too, so only the name in the check refuses it.
+    function test_ReceiverCheck_RevertWhen_ItNamesAnotherOrderReceiverOrTime() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        bytes16 otherOrder = bytes16(uint128(ORDER_ID) + 1);
+        address replaced = makeAddr("replaced receiver");
+
+        _assertBadReceiverCheck(
+            terms, checkedAt, _engineCheck(otherOrder, receiver, checkedAt, CHAIN_ID, CHECKOUT_ADDRESS)
+        );
+        _assertBadReceiverCheck(
+            terms, checkedAt, _engineCheck(ORDER_ID, replaced, checkedAt, CHAIN_ID, CHECKOUT_ADDRESS)
+        );
+        _assertBadReceiverCheck(
+            terms, checkedAt, _engineCheck(ORDER_ID, receiver, checkedAt - 1, CHAIN_ID, CHECKOUT_ADDRESS)
+        );
+
+        // The earlier check pays with the time it names, so each refusal above came from what the check names.
+        (bool ok,, uint256 orderPaidLogs) = _payFromPayerWith(
+            terms,
+            _signOrder(terms),
+            false,
+            checkedAt - 1,
+            _engineCheck(ORDER_ID, receiver, checkedAt - 1, CHAIN_ID, CHECKOUT_ADDRESS)
+        );
+        assertTrue(ok);
+        assertEq(orderPaidLogs, 1);
+    }
+
+    function test_ReceiverCheck_RevertWhen_MadeForAnotherChain() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        uint256 mainnet = 1;
+        _assertBadReceiverCheck(
+            terms, checkedAt, _engineCheck(ORDER_ID, receiver, checkedAt, mainnet, CHECKOUT_ADDRESS)
+        );
+    }
+
+    function test_ReceiverCheck_RevertWhen_MadeForAnotherContract() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        address other = makeAddr("other checkout");
+        _assertBadReceiverCheck(terms, checkedAt, _engineCheck(ORDER_ID, receiver, checkedAt, CHAIN_ID, other));
+    }
+
+    /// OpenZeppelin's ECDSA.tryRecover takes only 65 bytes: 0, 64, and 66 bytes return InvalidSignatureLength. The
+    /// high-s twin returns InvalidSignatureS. It passes v to the ecrecover precompile unchanged, which returns address
+    /// zero for v of 0 and 1, so those return InvalidSignature. The contract refuses each one the same way.
+    function test_ReceiverCheck_RevertWhen_BytesMalformed() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        bytes32 digest = CheckoutSpec.receiverCheckDigest(ORDER_ID, receiver, checkedAt, CHAIN_ID, CHECKOUT_ADDRESS);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(SIGNER_KEY, digest);
+        bytes32 highS = bytes32(SECP256K1_N - uint256(s));
+        uint8 flippedV = v == 27 ? 28 : 27;
+        assertEq(ecrecover(digest, flippedV, r, highS), signer);
+
+        bytes[7] memory malformed = [
+            bytes(""),
+            abi.encodePacked(r, s),
+            abi.encodePacked(r, s, v, uint8(0)),
+            abi.encodePacked(r, highS, flippedV),
+            abi.encodePacked(r, s, uint8(0)),
+            abi.encodePacked(r, s, uint8(1)),
+            abi.encodePacked(bytes32(0), s, v)
+        ];
+        ECDSA.RecoverError[7] memory libraryErrors = [
+            ECDSA.RecoverError.InvalidSignatureLength,
+            ECDSA.RecoverError.InvalidSignatureLength,
+            ECDSA.RecoverError.InvalidSignatureLength,
+            ECDSA.RecoverError.InvalidSignatureS,
+            ECDSA.RecoverError.InvalidSignature,
+            ECDSA.RecoverError.InvalidSignature,
+            ECDSA.RecoverError.InvalidSignature
+        ];
+        for (uint256 i = 0; i < malformed.length; i++) {
+            (, ECDSA.RecoverError libraryError,) = ECDSA.tryRecover(digest, malformed[i]);
+            assertEq(uint256(libraryError), uint256(libraryErrors[i]), string.concat("malformed #", vm.toString(i)));
+            _assertBadReceiverCheck(terms, checkedAt, malformed[i]);
+        }
+
+        // The well-formed check pays, so each refusal above came from its bytes.
+        (bool ok,,) = _payFromPayerWith(terms, _signOrder(terms), false, checkedAt, abi.encodePacked(r, s, v));
+        assertTrue(ok);
+        assertEq(abi.encodePacked(r, s, v).length, SIGNATURE_LENGTH);
+        assertEq(abi.encodePacked(r, s).length, R_AND_S_LENGTH);
+    }
+
+    /// A receiver check names no nonce, and the contract keeps no record of it. After a first try that fails for want
+    /// of an allowance, the payer pays with the same check at the last second of its window, and a third try with it
+    /// reverts OrderAlreadyPaid: the order is paid once.
+    function test_ReceiverCheck_ReusedAfterAFailedTryPaysOnce() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        bytes memory signature = _signOrder(terms);
+        bytes memory check = _signReceiverCheck(terms, checkedAt);
+        for (uint256 path = 0; path < 2; path++) {
+            bool viaPermit = path == 1;
+            uint256 snapshot = vm.snapshotState();
+            // No allowance, and on the permit path a permit nobody signed.
+            bytes memory first = viaPermit
+                ? abi.encodeCall(
+                    ICheckout.payWithPermit,
+                    (terms, signature, checkedAt, check, 27, bytes32(uint256(1)), bytes32(uint256(1)))
+                )
+                : abi.encodeCall(ICheckout.pay, (terms, signature, checkedAt, check));
+            (bool ok, bytes memory err) = _sendAs(payer, first);
+            assertFalse(ok);
+            if (viaPermit) assertEq(err, abi.encodeWithSelector(ICheckout.PermitFailed.selector, ORDER_ID));
+            assertEq(checkout.paidBy(ORDER_ID), address(0));
+
+            vm.warp(uint256(checkedAt) + LIFETIME);
+            uint256 orderPaidLogs;
+            (ok,, orderPaidLogs) = _payFromPayerWith(terms, signature, viaPermit, checkedAt, check);
+            assertTrue(ok);
+            assertEq(orderPaidLogs, 1);
+            assertEq(checkout.paidBy(ORDER_ID), payer);
+
+            (ok, err, orderPaidLogs) = _payFromPayerWith(terms, signature, viaPermit, checkedAt, check);
+            assertFalse(ok);
+            assertEq(err, abi.encodeWithSelector(ICheckout.OrderAlreadyPaid.selector, ORDER_ID, payer));
+            assertEq(orderPaidLogs, 0);
+            assertEq(token.balanceOf(receiver), AMOUNT);
+            vm.revertToState(snapshot);
+        }
+    }
+
+    /// The contract's digest of a receiver check is EIP-712's, in the terms' domain, for any three values.
+    function testFuzz_HashReceiverCheck_IsTheTypedDataDigest(bytes16 orderId, address checkedReceiver, uint64 checkedAt)
+        public
+        view
+    {
+        assertEq(
+            checkout.hashReceiverCheck(orderId, checkedReceiver, checkedAt),
+            CheckoutSpec.receiverCheckDigest(orderId, checkedReceiver, checkedAt, CHAIN_ID, CHECKOUT_ADDRESS)
+        );
+    }
+
+    /// On both pay calls, the payer has the funds, the allowance or a permit, and the engine's terms signature, so
+    /// only `receiverCheck` can stop the payment, and it reverts InvalidReceiverCheckSignature with nothing paid.
+    function _assertBadReceiverCheck(ICheckout.OrderTerms memory terms, uint64 checkedAt, bytes memory receiverCheck)
+        private
+    {
+        for (uint256 path = 0; path < 2; path++) {
+            uint256 snapshot = vm.snapshotState();
+            (bool ok, bytes memory err, uint256 orderPaidLogs) =
+                _payFromPayerWith(terms, _signOrder(terms), path == 1, checkedAt, receiverCheck);
+            assertFalse(ok);
+            assertEq(err, abi.encodeWithSelector(ICheckout.InvalidReceiverCheckSignature.selector, terms.orderId));
+            _assertNothingPaid(terms, orderPaidLogs);
+            vm.revertToState(snapshot);
+        }
+    }
+
+    /// No payment happened: no payer on record, no OrderPaid log, and every token still with the payer.
+    function _assertNothingPaid(ICheckout.OrderTerms memory terms, uint256 orderPaidLogs) private view {
+        assertEq(orderPaidLogs, 0);
+        assertEq(checkout.paidBy(terms.orderId), address(0));
+        assertEq(token.balanceOf(payer), PAYER_FUNDS);
+        assertEq(token.balanceOf(receiver), 0);
+    }
+
+    function _engineCheck(
+        bytes16 orderId,
+        address checkedReceiver,
+        uint64 checkedAt,
+        uint256 chainId,
+        address verifyingContract
+    ) private pure returns (bytes memory) {
+        return CheckoutSpec.sign(
+            SIGNER_KEY,
+            CheckoutSpec.receiverCheckDigest(orderId, checkedReceiver, checkedAt, chainId, verifyingContract)
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // pay
     // ---------------------------------------------------------------------------------------------
 
@@ -357,7 +696,14 @@ contract CheckoutTest is CheckoutTestBase {
             orderId: ORDER_ID, token: address(reentrant), amount: AMOUNT, receiver: receiver, deadline: DEADLINE
         });
         bytes memory signature = _signOrder(terms);
-        reentrant.arm(checkout, terms, signature, ReentrantToken.Hook.TransferFrom);
+        reentrant.arm(
+            checkout,
+            terms,
+            signature,
+            _checkedAt(),
+            _signReceiverCheck(terms, _checkedAt()),
+            ReentrantToken.Hook.TransferFrom
+        );
 
         vm.recordLogs();
         _pay(payer, terms, signature);
@@ -384,9 +730,11 @@ contract CheckoutTest is CheckoutTestBase {
         _pay(payer, terms, signature);
 
         // A permit nobody signed reverts, and the allowance already covers the amount.
+        uint64 checkedAt = _checkedAt();
+        bytes memory receiverCheck = _signReceiverCheck(terms, checkedAt);
         vm.expectRevert(failed);
         vm.prank(payer);
-        checkout.payWithPermit(terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1)));
+        checkout.payWithPermit(terms, signature, checkedAt, receiverCheck, 27, bytes32(uint256(1)), bytes32(uint256(1)));
 
         assertEq(checkout.paidBy(ORDER_ID), address(0));
     }
@@ -405,10 +753,12 @@ contract CheckoutTest is CheckoutTestBase {
         ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
         (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, terms);
 
+        bytes memory callData = _payWithPermitCall(terms, _signOrder(terms), v, r, s);
+
         vm.expectEmit(address(checkout));
         emit ICheckout.OrderPaid(ORDER_ID, payer, receiver, address(token), AMOUNT, DEADLINE);
-        vm.prank(payer);
-        checkout.payWithPermit(terms, _signOrder(terms), v, r, s);
+        (bool ok,) = _sendAs(payer, callData);
+        assertTrue(ok);
 
         assertEq(token.balanceOf(payer), PAYER_FUNDS - AMOUNT);
         assertEq(token.balanceOf(receiver), AMOUNT);
@@ -427,8 +777,8 @@ contract CheckoutTest is CheckoutTestBase {
         token.permit(payer, address(checkout), AMOUNT, DEADLINE, v, r, s);
         assertEq(token.allowance(payer, address(checkout)), AMOUNT);
 
-        vm.prank(payer);
-        checkout.payWithPermit(terms, _signOrder(terms), v, r, s);
+        (bool ok,) = _sendAs(payer, _payWithPermitCall(terms, _signOrder(terms), v, r, s));
+        assertTrue(ok);
 
         assertEq(token.balanceOf(payer), PAYER_FUNDS - AMOUNT);
         assertEq(token.balanceOf(receiver), AMOUNT);
@@ -444,9 +794,9 @@ contract CheckoutTest is CheckoutTestBase {
         (uint8 v, bytes32 r, bytes32 s) = _signPermit(otherKey, terms);
         bytes memory signature = _signOrder(terms);
 
-        vm.expectRevert(abi.encodeWithSelector(ICheckout.PermitFailed.selector, ORDER_ID));
-        vm.prank(payer);
-        checkout.payWithPermit(terms, signature, v, r, s);
+        (bool ok, bytes memory err) = _sendAs(payer, _payWithPermitCall(terms, signature, v, r, s));
+        assertFalse(ok);
+        assertEq(err, abi.encodeWithSelector(ICheckout.PermitFailed.selector, ORDER_ID));
 
         assertEq(token.balanceOf(other), AMOUNT);
         assertEq(token.allowance(other, address(checkout)), 0);
@@ -457,17 +807,19 @@ contract CheckoutTest is CheckoutTestBase {
         _approve(payer, AMOUNT - 1);
         bytes memory signature = _signOrder(terms);
 
-        vm.expectRevert(abi.encodeWithSelector(ICheckout.PermitFailed.selector, ORDER_ID));
-        vm.prank(payer);
-        checkout.payWithPermit(terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1)));
+        (bool ok, bytes memory err) =
+            _sendAs(payer, _payWithPermitCall(terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1))));
+        assertFalse(ok);
+        assertEq(err, abi.encodeWithSelector(ICheckout.PermitFailed.selector, ORDER_ID));
     }
 
     function test_PayWithPermit_PaysWhen_PermitFailsAndAllowanceIsExact() public {
         ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
         _approve(payer, AMOUNT);
 
-        vm.prank(payer);
-        checkout.payWithPermit(terms, _signOrder(terms), 27, bytes32(uint256(1)), bytes32(uint256(1)));
+        (bool ok,) =
+            _sendAs(payer, _payWithPermitCall(terms, _signOrder(terms), 27, bytes32(uint256(1)), bytes32(uint256(1))));
+        assertTrue(ok);
 
         assertEq(token.balanceOf(receiver), AMOUNT);
         assertEq(checkout.paidBy(ORDER_ID), payer);
@@ -488,11 +840,18 @@ contract CheckoutTest is CheckoutTestBase {
                 reentrant.DOMAIN_SEPARATOR(), payer, address(checkout), terms, reentrant.nonces(payer)
             )
         );
-        reentrant.arm(checkout, terms, signature, ReentrantToken.Hook.Permit);
+        reentrant.arm(
+            checkout,
+            terms,
+            signature,
+            _checkedAt(),
+            _signReceiverCheck(terms, _checkedAt()),
+            ReentrantToken.Hook.Permit
+        );
 
         vm.recordLogs();
-        vm.prank(payer);
-        checkout.payWithPermit(terms, signature, v, r, s);
+        (bool ok,) = _sendAs(payer, _payWithPermitCall(terms, signature, v, r, s));
+        assertTrue(ok);
 
         assertFalse(reentrant.reentrySucceeded());
         assertEq(reentrant.reentryError(), abi.encodeWithSelector(ICheckout.OrderAlreadyPaid.selector, ORDER_ID, payer));
@@ -507,11 +866,11 @@ contract CheckoutTest is CheckoutTestBase {
         bytes memory signature = _signOrder(terms);
         vm.warp(uint256(DEADLINE) + 1);
 
-        vm.expectRevert(
-            abi.encodeWithSelector(ICheckout.OrderExpired.selector, ORDER_ID, DEADLINE, uint256(DEADLINE) + 1)
+        (bool ok, bytes memory err) = _sendAs(payer, _payWithPermitCall(terms, signature, v, r, s));
+        assertFalse(ok);
+        assertEq(
+            err, abi.encodeWithSelector(ICheckout.OrderExpired.selector, ORDER_ID, DEADLINE, uint256(DEADLINE) + 1)
         );
-        vm.prank(payer);
-        checkout.payWithPermit(terms, signature, v, r, s);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -589,8 +948,8 @@ contract CheckoutTest is CheckoutTestBase {
         ICheckout.OrderTerms memory terms = _termsIn(address(accepting), AMOUNT);
         bytes memory signature = _signOrder(terms);
         bytes[2] memory calls = [
-            abi.encodeCall(ICheckout.pay, (terms, signature)),
-            abi.encodeCall(ICheckout.payWithPermit, (terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1))))
+            _payCall(terms, signature),
+            _payWithPermitCall(terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1)))
         ];
         for (uint256 path = 0; path < calls.length; path++) {
             vm.recordLogs();
@@ -653,20 +1012,37 @@ contract CheckoutTest is CheckoutTestBase {
         private
         returns (bool ok, bytes memory err, uint256 orderPaidLogs)
     {
-        bytes memory signature = _signOrder(terms);
+        return _payFromPayerWith(
+            terms, _signOrder(terms), viaPermit, _checkedAt(), _signReceiverCheck(terms, _checkedAt())
+        );
+    }
+
+    /// `_payFromPayer` with `signature`, `checkedAt`, and `receiverCheck` instead of the engine's terms signature and
+    /// its receiver check at the current block time.
+    function _payFromPayerWith(
+        ICheckout.OrderTerms memory terms,
+        bytes memory signature,
+        bool viaPermit,
+        uint64 checkedAt,
+        bytes memory receiverCheck
+    ) private returns (bool ok, bytes memory err, uint256 orderPaidLogs) {
         bytes memory callData;
         if (viaPermit) {
             (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, terms);
-            callData = abi.encodeCall(ICheckout.payWithPermit, (terms, signature, v, r, s));
+            callData = abi.encodeCall(ICheckout.payWithPermit, (terms, signature, checkedAt, receiverCheck, v, r, s));
         } else {
             vm.prank(payer);
             MockERC20Permit(terms.token).approve(address(checkout), terms.amount);
-            callData = abi.encodeCall(ICheckout.pay, (terms, signature));
+            callData = abi.encodeCall(ICheckout.pay, (terms, signature, checkedAt, receiverCheck));
         }
         vm.recordLogs();
-        vm.prank(payer);
-        (ok, err) = address(checkout).call(callData);
+        (ok, err) = _sendAs(payer, callData);
         orderPaidLogs = _countOrderPaidLogs(vm.getRecordedLogs());
+    }
+
+    function _sendAs(address caller, bytes memory callData) private returns (bool ok, bytes memory err) {
+        vm.prank(caller);
+        (ok, err) = address(checkout).call(callData);
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -713,6 +1089,8 @@ contract CheckoutTest is CheckoutTestBase {
     function test_Getters_ReturnDeploymentValues() public view {
         assertEq(checkout.SIGNER(), signer);
         assertEq(checkout.ORDER_TERMS_TYPEHASH(), CheckoutSpec.ORDER_TERMS_TYPEHASH);
+        assertEq(checkout.RECEIVER_CHECK_TYPEHASH(), CheckoutSpec.RECEIVER_CHECK_TYPEHASH);
+        assertEq(checkout.RECEIVER_CHECK_LIFETIME(), CheckoutSpec.RECEIVER_CHECK_LIFETIME);
         assertFalse(checkout.retired());
         assertEq(checkout.paidBy(ORDER_ID), address(0));
     }
@@ -757,6 +1135,9 @@ contract CheckoutTest is CheckoutTestBase {
             ICheckout.SIGNER.selector,
             ICheckout.ORDER_TERMS_TYPEHASH.selector,
             ICheckout.hashOrderTerms.selector,
+            ICheckout.RECEIVER_CHECK_TYPEHASH.selector,
+            ICheckout.RECEIVER_CHECK_LIFETIME.selector,
+            ICheckout.hashReceiverCheck.selector,
             IERC5267.eip712Domain.selector
         ];
         for (uint256 i = 0; i < selectors.length; i++) {

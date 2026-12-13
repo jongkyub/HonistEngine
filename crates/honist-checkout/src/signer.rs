@@ -3,13 +3,13 @@ use std::sync::Arc;
 use alloy_primitives::{Address, B256};
 use alloy_signer::Signer;
 
-use crate::{CheckoutDeployment, OrderTerms};
+use crate::{CheckedAt, CheckoutDeployment, OrderTerms};
 
 /// Length of a signature the contract accepts: r, then s, then v as 27 or 28.
 pub const SIGNATURE_LEN: usize = 65;
 
-/// The signing key for one checkout contract. It signs only the two things the contract checks:
-/// order terms and the retire data. The key sits behind `alloy_signer::Signer`, so a cloud key
+/// The signing key for one checkout contract. It signs only the three things the contract checks:
+/// order terms, receiver checks, and the retire data. The key sits behind `alloy_signer::Signer`, so a cloud key
 /// service or a key file backend plugs in without changing this type.
 pub struct OrderSigner {
     deployment: CheckoutDeployment,
@@ -37,6 +37,13 @@ impl OrderSigner {
         &self.deployment
     }
 
+    /// The signer for `deployment` with this signer's key: the key of a checkout contract that was
+    /// replaced while the key was kept, whose orders still settle on it. Refuses, as `new` does, a
+    /// deployment whose signing address is not the key's.
+    pub fn for_deployment(&self, deployment: CheckoutDeployment) -> Result<Self, SignerMismatch> {
+        Self::new(deployment, Arc::clone(&self.key))
+    }
+
     /// Signs the terms digest of `terms`, the same value `CheckoutDeployment::terms_digest`
     /// gives the order row. Refuses, before the key is asked, terms whose receiver is the checkout
     /// contract or the order's token contract: a payment to either succeeds and the tokens can
@@ -57,6 +64,19 @@ impl OrderSigner {
             terms_digest,
             signature,
         })
+    }
+
+    /// The receiver check that `pay` and `payWithPermit` take beside `terms`: the engine's signature
+    /// that the order's receiver was current at `checked_at`, over the value
+    /// `CheckoutDeployment::receiver_check_digest` gives. The contract takes it only in a block from
+    /// `checked_at` to `RECEIVER_CHECK_LIFETIME_SECONDS` after it.
+    pub async fn sign_receiver_check(
+        &self,
+        terms: &OrderTerms,
+        checked_at: CheckedAt,
+    ) -> Result<[u8; SIGNATURE_LEN], SignError> {
+        self.sign(self.deployment.receiver_check_digest(terms, checked_at))
+            .await
     }
 
     /// The signature the contract's `retire` call takes.
@@ -142,4 +162,87 @@ pub enum SignError {
         expected: Address,
         recovered: Option<Address>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Signature, U256, address};
+    use alloy_signer_local::PrivateKeySigner;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{Amount, ChainId, Deadline, OrderId, TokenAddress, WalletAddress};
+
+    /// Anvil's first development key, whose address is `KEY_ADDRESS`.
+    const KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+    const KEY_ADDRESS: Address = address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+    /// Anvil's second development address, a signer the key is not.
+    const OTHER_SIGNER: Address = address!("70997970C51812dc3A010C7d01b50e0d17dc79C8");
+    const BASE_SEPOLIA: ChainId = ChainId::new(84_532);
+    const OLD_CONTRACT: Address = address!("00000000000000000000000000000000000c0de1");
+    const NEW_CONTRACT: Address = address!("00000000000000000000000000000000000c0de2");
+
+    fn deployment(contract: Address, signer: Address) -> CheckoutDeployment {
+        CheckoutDeployment {
+            chain_id: BASE_SEPOLIA,
+            contract,
+            signer,
+        }
+    }
+
+    /// A signer for the old contract made from the new contract's signer signs receiver checks
+    /// the old contract takes: over the old contract's digest, and not over the new one's.
+    #[tokio::test]
+    async fn a_signer_for_another_deployment_of_the_same_key_signs_for_that_deployment() {
+        let key: PrivateKeySigner = KEY.parse().expect("the test key");
+        assert_eq!(key.address(), KEY_ADDRESS);
+        let new = OrderSigner::new(deployment(NEW_CONTRACT, KEY_ADDRESS), Arc::new(key))
+            .expect("the key is the new contract's signer");
+        let old = new
+            .for_deployment(deployment(OLD_CONTRACT, KEY_ADDRESS))
+            .expect("the key is the old contract's signer too");
+        assert_eq!(*old.deployment(), deployment(OLD_CONTRACT, KEY_ADDRESS));
+        assert_eq!(*new.deployment(), deployment(NEW_CONTRACT, KEY_ADDRESS));
+
+        let terms = OrderTerms {
+            order_id: OrderId::from_uuid(Uuid::from_u128(
+                0x0193_0000_0000_7000_8000_0000_0000_0001,
+            )),
+            token: TokenAddress::new(address!("036CbD53842c5426634e7929541eC2318f3dCF7e"))
+                .expect("not zero"),
+            amount: Amount::new(U256::from(1_000_000_u64)).expect("not zero"),
+            receiver: WalletAddress::new(address!("00000000000000000000000000000000000000b0"))
+                .expect("not zero"),
+            deadline: Deadline::from_unix_seconds(1_700_000_900),
+        };
+        let checked_at = CheckedAt::from_unix_seconds(1_700_000_000);
+        let signature = old
+            .sign_receiver_check(&terms, checked_at)
+            .await
+            .expect("a receiver check");
+        let signature = Signature::from_raw(&signature).expect("65 bytes");
+        let recovered = |contract: Address| {
+            let digest =
+                deployment(contract, KEY_ADDRESS).receiver_check_digest(&terms, checked_at);
+            signature.recover_address_from_prehash(&digest).ok()
+        };
+        assert_eq!(recovered(OLD_CONTRACT), Some(KEY_ADDRESS));
+        assert_ne!(recovered(NEW_CONTRACT), Some(KEY_ADDRESS));
+    }
+
+    #[test]
+    fn a_signer_for_a_deployment_of_another_signer_is_refused() {
+        let key: PrivateKeySigner = KEY.parse().expect("the test key");
+        let signer = OrderSigner::new(deployment(NEW_CONTRACT, KEY_ADDRESS), Arc::new(key))
+            .expect("the key is the new contract's signer");
+        assert_eq!(
+            signer
+                .for_deployment(deployment(OLD_CONTRACT, OTHER_SIGNER))
+                .err(),
+            Some(SignerMismatch {
+                deployment_signer: OTHER_SIGNER,
+                key_address: KEY_ADDRESS,
+            })
+        );
+    }
 }

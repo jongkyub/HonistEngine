@@ -2,7 +2,7 @@
 // answered only when every call has a result; a call with an error, a missing or repeated answer,
 // a request that fails, or an answer that does not arrive within the time limit fails the whole
 // batch. The one exception is a call marked `mayRevert`, the page's run of a payment before the
-// wallet sends it: the node's revert answer to that call stands in its place as `REVERTED`.
+// wallet sends it: the node's revert answer to that call stands in its place as a `Reverted`.
 
 export class NodeError extends Error {}
 
@@ -19,8 +19,13 @@ export const answerTimeLimit = () => AbortSignal.timeout(ANSWER_TIME_LIMIT_MILLI
 /** The error code geth and anvil answer an `eth_call` with when the call reverted. */
 export const EXECUTION_REVERTED = 3;
 
-/** The result `nodeBatch` gives a `mayRevert` call that reverted. */
-export const REVERTED = Object.freeze({ reverted: true });
+/** The result `nodeBatch` gives a `mayRevert` call that reverted: the revert data the node
+ * answered with, hex text, or "0x" when it gave none. */
+export class Reverted {
+  constructor(data) {
+    this.data = data;
+  }
+}
 
 const JSON_RPC_VERSION = "2.0";
 
@@ -56,7 +61,7 @@ export async function nodeBatch(url, calls) {
     }
     answered.add(id);
     if (calls[id].mayRevert && answer.error?.code === EXECUTION_REVERTED) {
-      results[id] = REVERTED;
+      results[id] = new Reverted(typeof answer.error.data === "string" ? answer.error.data : "0x");
       continue;
     }
     if (answer.error !== undefined || !Object.hasOwn(answer, "result")) {

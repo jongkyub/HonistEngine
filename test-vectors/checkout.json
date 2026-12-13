@@ -95,6 +95,69 @@
     "signature": "0x5b4926147a5b4a26750401259ca598a4cd8bf1e049a819b59b11fbe5b4e1befb53e8701ce1b7261342b32141a908e4c6ddfc87eaa71e4268bf6a0284084cd64b1b",
     "retired_topic0": "0xc15f68f0a72806ff3f8bf2435385a67c4c22413f1c7931ef7bcea718e6ffcf03"
   },
+  "receiver_check": {
+    "type": "ReceiverCheck(bytes16 orderId,address receiver,uint64 checkedAt)",
+    "type_hash": "0x90fb58dac433509a9a6c75aed68f61c5b26dc9bfba646e67b9726d264a3d192c",
+    "lifetime": "120"
+  },
+  "receiver_checks": [
+    {
+      "name": "amount_one_at_deadline",
+      "order": "amount_one",
+      "order_id": "0x018f3a2c7b1e70008000000000000001",
+      "receiver": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "checked_at": "1700000000",
+      "struct_hash": "0xbc121479f8df3df1e5ff07eda64365189f2c4e15fc87df98c53389b18d062583",
+      "digest": "0x5b74eb852de180bd44f608025d06c2cf6c6954f3217770c52a14cfdd3b27de5a",
+      "signature": "0xb03e0818b54a2419abbf64768ddf0ac643717684d581665e2df3fee8fdae917d59df88359115922b3036b11ebb72734d355222a5697e1cb3e55f6fd69b2020b51b"
+    },
+    {
+      "name": "amount_max_at_1700000000",
+      "order": "amount_max",
+      "order_id": "0xf1e2d3c4b5a67987a65b4c3d2e1f0a9b",
+      "receiver": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "checked_at": "1700000000",
+      "struct_hash": "0xeb8f95e554616f4c1c58f1d2e81e180a7d2b26cfa0aef37d1af2576f88335ff4",
+      "digest": "0x44577c16f974ddcfad6771ca2d62608093558da2db655992c9d06cc59242272e",
+      "signature": "0x8d9492684902c5636296310f87f746e77d53b46f111543ec3ae4d765cc964b7921b95ddf762d25f2e1da9d59dad461a433922d9888ba210c6e2dfaaf2259ca561c"
+    },
+    {
+      "name": "amount_max_at_max",
+      "order": "amount_max",
+      "order_id": "0xf1e2d3c4b5a67987a65b4c3d2e1f0a9b",
+      "receiver": "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC",
+      "checked_at": "18446744073709551615",
+      "struct_hash": "0xc94596a8b4a4d9e8c59d3d9922d76aaaf61c9b3e876a4a0e4885c38464a9783a",
+      "digest": "0x9469cbd2304d89108efcb46993523c96c82cc9f54a42712a72d78c8684dcd862",
+      "signature": "0x8957fe39ec8140dc5481a391c3366565c25c3ef5684e269379ed7bc71a8e083a1de4ad7d117d14242e22a8b30ad8a1fa227313a0e86c24bc8ec024b75659bb691b"
+    }
+  ],
+  "receiver_check_window_cases": [
+    {
+      "check": "amount_max_at_1700000000",
+      "checked_at": "1700000000",
+      "block_time": "1699999999",
+      "pays": false
+    },
+    {
+      "check": "amount_max_at_1700000000",
+      "checked_at": "1700000000",
+      "block_time": "1700000000",
+      "pays": true
+    },
+    {
+      "check": "amount_max_at_1700000000",
+      "checked_at": "1700000000",
+      "block_time": "1700000120",
+      "pays": true
+    },
+    {
+      "check": "amount_max_at_1700000000",
+      "checked_at": "1700000000",
+      "block_time": "1700000121",
+      "pays": false
+    }
+  ],
   "negative_cases": [
     {
       "name": "other_chain",

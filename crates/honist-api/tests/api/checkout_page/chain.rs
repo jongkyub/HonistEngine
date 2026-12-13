@@ -1,6 +1,8 @@
 //! anvil with the real checkout contract (`contracts/src/Checkout.sol`, signer `SIGNER`, at
 //! `CONTRACT`) and the test token (`tests/contracts/TestUsdc.sol`), both compiled by forge once
-//! per test process into a folder of that process's own.
+//! per test process into a folder of that process's own. Each mined block is one second after the
+//! one before, whatever the host's clock says, so a receiver check's age on the chain depends only
+//! on the blocks a test mines.
 
 use std::path::Path;
 use std::process::Command;
@@ -8,11 +10,16 @@ use std::sync::OnceLock;
 
 use alloy_primitives::{Address, B256, Bytes, U256, hex};
 use alloy_sol_types::{SolCall, SolEvent, SolValue, sol};
+use honist_checkout::{
+    Amount, CheckedAt, Deadline, OrderId, OrderTerms, TokenAddress, WalletAddress,
+};
+use honist_keys::{KeySource, Secret, open_order_signer};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::anvil::{Anvil, quantity};
 use crate::chain::forge_build;
-use crate::support::{CHAIN, CONTRACT, SIGNER};
+use crate::support::{CHAIN, CONTRACT, DEPLOYMENT, SIGNER, SIGNER_KEY};
 
 pub mod abi {
     // The path is relative to this crate's manifest directory.
@@ -46,6 +53,32 @@ pub const TOKEN_VERSION: &str = "2";
 /// The gas limit of a transaction sent with no estimate: about three times the 170,278 gas of
 /// the costliest pay call (docs/checkout-contract.md, appendix).
 const GAS_LIMIT: u64 = 500_000;
+/// The seconds between two mined blocks' times: Base's block time is 2 seconds, and one keeps
+/// the chain time a test spends small.
+const BLOCK_INTERVAL_SECONDS: u64 = 1;
+
+/// The receiver check of `terms` dated `checked_at`, signed with `SIGNER_KEY` for `DEPLOYMENT` as
+/// the engine signs it.
+pub async fn sign_receiver_check(terms: &abi::ICheckout::OrderTerms, checked_at: u64) -> Bytes {
+    let signer = open_order_signer(
+        KeySource::PlainKey(Secret::new(SIGNER_KEY.to_owned())),
+        DEPLOYMENT,
+    )
+    .await
+    .expect("open the test signer");
+    let terms = OrderTerms {
+        order_id: OrderId::from_uuid(Uuid::from_bytes(terms.orderId.0)),
+        token: TokenAddress::new(terms.token).expect("token"),
+        amount: Amount::new(terms.amount).expect("amount"),
+        receiver: WalletAddress::new(terms.receiver).expect("receiver"),
+        deadline: Deadline::from_unix_seconds(terms.deadline),
+    };
+    let signature = signer
+        .sign_receiver_check(&terms, CheckedAt::from_unix_seconds(checked_at))
+        .await
+        .expect("receiver check");
+    Bytes::from(signature.to_vec())
+}
 
 struct InitCode {
     checkout: Vec<u8>,
@@ -116,11 +149,24 @@ impl Chain {
         ]
         .concat();
         let (token, _) = anvil.deploy(&token_init).await;
+        anvil
+            .rpc(
+                "anvil_setBlockTimestampInterval",
+                json!([BLOCK_INTERVAL_SECONDS]),
+            )
+            .await;
         Self {
             anvil,
             token,
             payer: accounts[PAYER],
         }
+    }
+
+    /// Deploys another checkout contract, whose signer is `signer`, from anvil's first account,
+    /// and returns its address.
+    pub async fn deploy_checkout(&self, signer: Address) -> Address {
+        let init = [init_code().checkout.as_slice(), &signer.abi_encode()].concat();
+        self.anvil.deploy(&init).await.0
     }
 
     /// Sends `data` to `to` from anvil's first account and waits until it is mined.
@@ -244,7 +290,8 @@ impl Chain {
     }
 
     /// Pays the order of `terms` and `signature` from anvil's first account, which is not the
-    /// page's payer: it mints the amount to that account, approves it, and calls `pay`.
+    /// page's payer: it mints the amount to that account, approves it, and calls `pay` with a
+    /// receiver check dated at the newest block's time.
     pub async fn pay_from_another_account(
         &self,
         terms: abi::ICheckout::OrderTerms,
@@ -286,6 +333,8 @@ impl Chain {
         terms: abi::ICheckout::OrderTerms,
         signature: Bytes,
     ) -> [(Address, Vec<u8>); 3] {
+        let checked_at = self.time().await;
+        let receiver_check = sign_receiver_check(&terms, checked_at).await;
         let accounts = self.anvil.accounts().await;
         let amount = terms.amount;
         let mint = mintCall {
@@ -301,7 +350,13 @@ impl Chain {
             (self.token, approve.abi_encode()),
             (
                 CONTRACT,
-                abi::ICheckout::payCall { terms, signature }.abi_encode(),
+                abi::ICheckout::payCall {
+                    terms,
+                    signature,
+                    checkedAt: checked_at,
+                    receiverCheck: receiver_check,
+                }
+                .abi_encode(),
             ),
         ]
     }

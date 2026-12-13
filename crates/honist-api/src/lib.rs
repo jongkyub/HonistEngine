@@ -60,7 +60,8 @@ pub const ORDERS_PAGE_SIZE: u16 = 50;
 pub struct ApiState {
     pub pool: HttpPool,
     /// The key of the checkout contract in use. An order is created only when this signer's
-    /// deployment is that contract's row: chain, address, and signer all equal.
+    /// deployment is that contract's row: chain, address, and signer all equal. The checkout
+    /// page's receiver route signs with this key for each order's own contract.
     pub signer: OrderSigner,
     /// A new order's deadline is the newest stored block's time plus this, in whole seconds.
     pub order_lifetime: Duration,
@@ -292,7 +293,11 @@ async fn create_order(
 }
 
 /// The oldest the newest stored block of the token's chain may be, by the database's clock, when
-/// an order is signed and when it is stored. The chain reader stores a block about every second.
+/// an order is signed and when it is stored. Each poll of the chain reader (`honist_chain`) stores
+/// every block after its stored tip up to the head both providers agree on, at most
+/// `MAX_BLOCKS_PER_POLL` (100), and after a poll that reached that head the reader waits
+/// `POLL_INTERVAL`, one second, before the next. Base makes five blocks a second, so a poll stores
+/// about five, and the newest stored block trails that head by about that second and one poll.
 /// One restart of the reader after a database statement's time-out takes up to about 18 seconds:
 /// the 10-second statement time-out, the 5-second pause before the restart, and one poll with its
 /// 2-second provider limit and its write (an estimate, not a measurement). So one such restart

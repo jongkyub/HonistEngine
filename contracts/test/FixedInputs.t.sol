@@ -23,6 +23,13 @@ contract CheckoutFixedInputTest is CheckoutTestBase {
     // The ecrecover precompile, the only account `retire` may call.
     address private constant ECRECOVER_PRECOMPILE = address(1);
 
+    // A refused receiver check: made one second after the block time, made one second before its window starts, or
+    // signed by another key.
+    uint256 private constant CHECK_FROM_THE_FUTURE = 0;
+    uint256 private constant CHECK_TOO_OLD = 1;
+    uint256 private constant CHECK_BY_ANOTHER_KEY = 2;
+    uint256 private constant BAD_CHECK_COUNT = 3;
+
     // The smallest ether amount, in wei. Calls that carry ether use this and one ether.
     uint256 private constant ONE_WEI = 1;
 
@@ -108,10 +115,15 @@ contract CheckoutFixedInputTest is CheckoutTestBase {
             uint256 receiverBefore = token.balanceOf(receiver);
 
             string memory label = _pathName(path);
+            uint64 checkedAt = _checkedAt();
+            bytes memory receiverCheck = _signReceiverCheck(terms, checkedAt);
             vm.recordLogs();
             vm.prank(origin, origin);
-            if (path == PERMIT_PATH) wallet.approveAndPayWithPermit(token, checkout, terms, signature);
-            else wallet.approveAndPay(token, checkout, terms, signature);
+            if (path == PERMIT_PATH) {
+                wallet.approveAndPayWithPermit(token, checkout, terms, signature, checkedAt, receiverCheck);
+            } else {
+                wallet.approveAndPay(token, checkout, terms, signature, checkedAt, receiverCheck);
+            }
 
             _assertOrderPaid(terms, address(wallet), label);
             assertEq(checkout.paidBy(ORDER_ID), address(wallet), label);
@@ -410,6 +422,96 @@ contract CheckoutFixedInputTest is CheckoutTestBase {
     }
 
     // ---------------------------------------------------------------------------------------------
+    // What a refused receiver check leaves behind
+    // ---------------------------------------------------------------------------------------------
+
+    /// A pay call whose receiver check is refused writes no storage slot, not even one the revert then undoes, calls
+    /// no token (permit included), and emits nothing. Balances, the allowance, and the permit nonce stay as they were.
+    /// The payer has the funds, an exact allowance or its own permit, and the engine's terms signature, so only the
+    /// check stops it. For a wrong version that checks the receiver check after it records the payer, or that calls
+    /// permit before it checks the receiver check.
+    function test_RevertWhen_ReceiverCheckRefused_NoWriteNoTokenCallNoLog() public {
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        for (uint256 path = 0; path < PATH_COUNT; path++) {
+            for (uint256 bad = 0; bad < BAD_CHECK_COUNT; bad++) {
+                uint256 snapshot = vm.snapshotState();
+                _assertCheckRefusedUntouched(terms, path, bad);
+                vm.revertToState(snapshot);
+            }
+        }
+    }
+
+    function _assertCheckRefusedUntouched(ICheckout.OrderTerms memory terms, uint256 path, uint256 bad) private {
+        string memory label = string.concat("path ", vm.toString(path), " bad check ", vm.toString(bad));
+        uint64 now_ = _checkedAt();
+        uint64 checkedAt = now_;
+        if (bad == CHECK_FROM_THE_FUTURE) checkedAt = now_ + 1;
+        if (bad == CHECK_TOO_OLD) checkedAt = now_ - CheckoutSpec.RECEIVER_CHECK_LIFETIME - 1;
+        bytes memory check = CheckoutSpec.sign(
+            bad == CHECK_BY_ANOTHER_KEY ? WRONG_KEY : SIGNER_KEY,
+            CheckoutSpec.receiverCheckDigest(ORDER_ID, receiver, checkedAt, CHAIN_ID, address(checkout))
+        );
+        bytes memory callData = _callWithCheck(path, terms, checkedAt, check);
+        uint256 nonce = token.nonces(payer);
+        uint256 allowance = token.allowance(payer, address(checkout));
+
+        vm.recordLogs();
+        vm.startStateDiffRecording();
+        vm.prank(payer);
+        (bool ok, bytes memory err) = address(checkout).call(callData);
+        Vm.AccountAccess[] memory accesses = vm.stopAndReturnStateDiff();
+
+        assertFalse(ok, label);
+        assertEq(
+            err,
+            bad == CHECK_BY_ANOTHER_KEY
+                ? abi.encodeWithSelector(ICheckout.InvalidReceiverCheckSignature.selector, ORDER_ID)
+                : abi.encodeWithSelector(ICheckout.ReceiverCheckOutsideWindow.selector, ORDER_ID, checkedAt, now_),
+            label
+        );
+        uint256 callsToEcrecover;
+        for (uint256 i = 0; i < accesses.length; i++) {
+            Vm.AccountAccess memory access = accesses[i];
+            string memory at = string.concat(label, " access #", vm.toString(i));
+            if (_isCallLike(access.kind)) {
+                if (_isStaticCall(access, address(checkout), ECRECOVER_PRECOMPILE)) {
+                    callsToEcrecover++;
+                } else {
+                    assertTrue(
+                        _isCall(access, payer, address(checkout)), string.concat("a call it must not make: ", at)
+                    );
+                }
+            }
+            for (uint256 j = 0; j < access.storageAccesses.length; j++) {
+                assertFalse(access.storageAccesses[j].isWrite, string.concat("a storage write: ", at));
+            }
+        }
+        // Recovery of the terms signature, and of the check only once its window holds.
+        assertEq(callsToEcrecover, bad == CHECK_BY_ANOTHER_KEY ? 2 : 1, label);
+        assertEq(vm.getRecordedLogs().length, 0, label);
+        assertEq(checkout.paidBy(ORDER_ID), address(0), label);
+        assertEq(token.balanceOf(payer), PAYER_FUNDS, label);
+        assertEq(token.balanceOf(receiver), 0, label);
+        assertEq(token.allowance(payer, address(checkout)), allowance, label);
+        assertEq(token.nonces(payer), nonce, label);
+    }
+
+    /// The payer's pay call of `terms` with everything but the receiver check in order: for `pay` an exact approval,
+    /// for `payWithPermit` the payer's own permit at its current nonce.
+    function _callWithCheck(uint256 path, ICheckout.OrderTerms memory terms, uint64 checkedAt, bytes memory check)
+        private
+        returns (bytes memory)
+    {
+        bytes memory signature = _signOrder(terms);
+        if (path == PERMIT_PATH) {
+            (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, terms);
+            return abi.encodeCall(ICheckout.payWithPermit, (terms, signature, checkedAt, check, v, r, s));
+        }
+        _approve(payer, terms.amount);
+        return abi.encodeCall(ICheckout.pay, (terms, signature, checkedAt, check));
+    }
+
+    // ---------------------------------------------------------------------------------------------
     // Calls that match no function
     // ---------------------------------------------------------------------------------------------
 
@@ -585,7 +687,8 @@ contract CheckoutFixedInputTest is CheckoutTestBase {
     }
 
     /// The call data of one pay call by `owner`, with what the call needs to succeed: for `pay` an approval of exactly
-    /// the amount, for `payWithPermit` a permit that `owner`'s key signs at its current nonce.
+    /// the amount, for `payWithPermit` a permit that `owner`'s key signs at its current nonce. Both carry the engine's
+    /// receiver check signed at the current block time.
     function _callData(
         uint256 path,
         address owner,
@@ -595,27 +698,24 @@ contract CheckoutFixedInputTest is CheckoutTestBase {
     ) private returns (bytes memory) {
         if (path == PERMIT_PATH) {
             (uint8 v, bytes32 r, bytes32 s) = _signPermit(ownerKey, terms);
-            return abi.encodeCall(ICheckout.payWithPermit, (terms, signature, v, r, s));
+            return _payWithPermitCall(terms, signature, v, r, s);
         }
         vm.prank(owner);
         MockERC20Permit(terms.token).approve(address(checkout), terms.amount);
-        return abi.encodeCall(ICheckout.pay, (terms, signature));
+        return _payCall(terms, signature);
     }
 
     /// The call data of one pay call for a token that grants every allowance and has no `permit`. The permit values are
     /// ones nobody signed.
     function _callWithoutAllowance(uint256 path, ICheckout.OrderTerms memory terms, bytes memory signature)
         private
-        pure
+        view
         returns (bytes memory)
     {
         if (path == PERMIT_PATH) {
-            return
-                abi.encodeCall(
-                    ICheckout.payWithPermit, (terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1)))
-                );
+            return _payWithPermitCall(terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1)));
         }
-        return abi.encodeCall(ICheckout.pay, (terms, signature));
+        return _payCall(terms, signature);
     }
 
     function _payAsPayer(uint256 path, ICheckout.OrderTerms memory terms, bytes memory signature)

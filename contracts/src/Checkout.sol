@@ -37,12 +37,21 @@ import {ICheckout} from "./ICheckout.sol";
 /// I7 Exact receipt. A pay call succeeds only when `token.balanceOf(terms.receiver)` after the transfer equals
 ///    its value before the transfer plus `terms.amount`. A token that keeps a fee, moves nothing, or moves a
 ///    different amount makes the call revert, and nothing is recorded.
+/// I8 Fresh receiver check. A pay call succeeds only with `SIGNER`'s signature over
+///    `ReceiverCheck{orderId: terms.orderId, receiver: terms.receiver, checkedAt}` on this chain and contract, and
+///    only when `checkedAt <= block.timestamp <= checkedAt + RECEIVER_CHECK_LIFETIME`.
 contract Checkout is ICheckout, EIP712 {
     using SafeERC20 for IERC20;
 
     bytes32 public constant ORDER_TERMS_TYPEHASH =
         keccak256("OrderTerms(bytes16 orderId,address token,uint256 amount,address receiver,uint64 deadline)");
     bytes32 private constant RETIRE_TYPEHASH = keccak256("Retire(address checkout)");
+    bytes32 public constant RECEIVER_CHECK_TYPEHASH =
+        keccak256("ReceiverCheck(bytes16 orderId,address receiver,uint64 checkedAt)");
+
+    /// @notice How many seconds after its `checkedAt` a receiver check still pays. About two minutes: long enough
+    /// to read and confirm a wallet request, short enough to bound how long a replaced receiver can still be paid.
+    uint64 public constant RECEIVER_CHECK_LIFETIME = 120 seconds;
 
     /// @notice The engine's signing address. Set in the constructor, never changeable.
     address public immutable SIGNER;
@@ -61,15 +70,23 @@ contract Checkout is ICheckout, EIP712 {
         SIGNER = signer;
     }
 
-    function pay(OrderTerms calldata terms, bytes calldata signature) external {
-        _accept(terms, signature);
+    function pay(OrderTerms calldata terms, bytes calldata signature, uint64 checkedAt, bytes calldata receiverCheck)
+        external
+    {
+        _accept(terms, signature, checkedAt, receiverCheck);
         _settle(terms);
     }
 
-    function payWithPermit(OrderTerms calldata terms, bytes calldata signature, uint8 v, bytes32 r, bytes32 s)
-        external
-    {
-        _accept(terms, signature);
+    function payWithPermit(
+        OrderTerms calldata terms,
+        bytes calldata signature,
+        uint64 checkedAt,
+        bytes calldata receiverCheck,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external {
+        _accept(terms, signature, checkedAt, receiverCheck);
         try IERC20Permit(terms.token).permit(msg.sender, address(this), terms.amount, terms.deadline, v, r, s) {}
         catch {
             // A reverted permit is fine when its effect is already there. The common cause is someone
@@ -94,11 +111,24 @@ contract Checkout is ICheckout, EIP712 {
         return _digest(terms);
     }
 
-    /// @dev The seven checks, then the one storage write, before any external call. A token that calls back
+    function hashReceiverCheck(bytes16 orderId, address receiver, uint64 checkedAt)
+        external
+        view
+        returns (bytes32 digest)
+    {
+        return _receiverCheckDigest(orderId, receiver, checkedAt);
+    }
+
+    /// @dev The nine checks, then the one storage write, before any external call. A token that calls back
     /// into this contract finds the order already marked paid, so I1 holds without a reentrancy guard. The
     /// check order is fixed so a page simulating the call shows the most useful error first: an already-paid
     /// order reports OrderAlreadyPaid even after its deadline.
-    function _accept(OrderTerms calldata terms, bytes calldata signature) private {
+    function _accept(
+        OrderTerms calldata terms,
+        bytes calldata signature,
+        uint64 checkedAt,
+        bytes calldata receiverCheck
+    ) private {
         if (retired) revert ContractRetired();
         address prior = paidBy[terms.orderId];
         if (prior != address(0)) revert OrderAlreadyPaid(terms.orderId, prior);
@@ -110,6 +140,16 @@ contract Checkout is ICheckout, EIP712 {
         if (terms.receiver == address(this)) revert ReceiverIsCheckout(terms.orderId);
         (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(_digest(terms), signature);
         if (err != ECDSA.RecoverError.NoError || recovered != SIGNER) revert InvalidSignature(terms.orderId);
+        // Block time is the receiver check's clock too, so the lint does not apply.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (checkedAt > block.timestamp || block.timestamp - checkedAt > RECEIVER_CHECK_LIFETIME) {
+            revert ReceiverCheckOutsideWindow(terms.orderId, checkedAt, block.timestamp);
+        }
+        (address checkRecovered, ECDSA.RecoverError checkErr,) =
+            ECDSA.tryRecover(_receiverCheckDigest(terms.orderId, terms.receiver, checkedAt), receiverCheck);
+        if (checkErr != ECDSA.RecoverError.NoError || checkRecovered != SIGNER) {
+            revert InvalidReceiverCheckSignature(terms.orderId);
+        }
         paidBy[terms.orderId] = msg.sender;
     }
 
@@ -141,5 +181,10 @@ contract Checkout is ICheckout, EIP712 {
                 )
             )
         );
+    }
+
+    /// @dev EIP-712 digest of ReceiverCheck{orderId, receiver, checkedAt} in the same domain as the terms.
+    function _receiverCheckDigest(bytes16 orderId, address receiver, uint64 checkedAt) private view returns (bytes32) {
+        return _hashTypedDataV4(keccak256(abi.encode(RECEIVER_CHECK_TYPEHASH, orderId, receiver, checkedAt)));
     }
 }

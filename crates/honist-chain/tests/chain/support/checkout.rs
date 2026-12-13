@@ -12,8 +12,8 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{SolCall, SolValue};
 use honist_checkout::{
-    Amount, ChainId, CheckoutDeployment, Deadline, OrderId, OrderSigner, OrderTerms, TokenAddress,
-    WalletAddress,
+    Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderSigner, OrderTerms,
+    TokenAddress, WalletAddress,
 };
 use serde_json::{Value, json};
 
@@ -217,9 +217,33 @@ impl Checkout {
         self.pay_terms(anvil, &terms).await
     }
 
-    /// The transaction that pays `terms` through `pay` from the payer, unsent.
-    pub async fn pay_transaction(&self, terms: &OrderTerms) -> Value {
+    /// The time of the newest block, which the engine signs into a receiver check just before a
+    /// payment.
+    pub async fn checked_at(anvil: &Anvil) -> CheckedAt {
+        CheckedAt::from_unix_seconds(anvil.block(anvil.head().await).await.time)
+    }
+
+    /// The transaction that pays `terms` through `pay` from the payer, unsent, with a receiver
+    /// check signed at the time of the newest block. anvil mines the payment's block at least one
+    /// second later, and within the check's window while the test sends it at once.
+    pub async fn pay_transaction(&self, anvil: &Anvil, terms: &OrderTerms) -> Value {
+        self.pay_transaction_checked_at(terms, Self::checked_at(anvil).await)
+            .await
+    }
+
+    /// The transaction that pays `terms` through `pay` from the payer, unsent, with a receiver
+    /// check signed at `checked_at`.
+    pub async fn pay_transaction_checked_at(
+        &self,
+        terms: &OrderTerms,
+        checked_at: CheckedAt,
+    ) -> Value {
         let signed = self.signer.sign_order(*terms).await.expect("sign");
+        let receiver_check = self
+            .signer
+            .sign_receiver_check(terms, checked_at)
+            .await
+            .expect("sign the receiver check");
         let pay = abi::ICheckout::payCall {
             terms: abi::ICheckout::OrderTerms {
                 orderId: terms.order_id.to_bytes16(),
@@ -229,6 +253,8 @@ impl Checkout {
                 deadline: terms.deadline.unix_seconds(),
             },
             signature: signed.signature().to_vec().into(),
+            checkedAt: checked_at.unix_seconds(),
+            receiverCheck: receiver_check.to_vec().into(),
         };
         json!({
             "from": self.payer,
@@ -240,7 +266,13 @@ impl Checkout {
 
     /// Pays `terms` through `pay` from the payer, which mines one block.
     pub async fn pay_terms(&self, anvil: &Anvil, terms: &OrderTerms) -> Payment {
-        let receipt = anvil.send(self.pay_transaction(terms).await).await;
+        let transaction = self.pay_transaction(anvil, terms).await;
+        Self::send_payment(anvil, terms, transaction).await
+    }
+
+    /// Sends `transaction`, which pays `terms`, and waits for its block.
+    pub async fn send_payment(anvil: &Anvil, terms: &OrderTerms, transaction: Value) -> Payment {
+        let receipt = anvil.send(transaction).await;
         Payment {
             block: quantity(&receipt["blockNumber"]),
             transaction: hash(&receipt["transactionHash"]),

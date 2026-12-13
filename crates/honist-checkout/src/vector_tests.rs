@@ -32,8 +32,18 @@ const VECTORS_PATH: &str = concat!(
 /// deadline, so every bit of `uint256 amount` and `uint64 deadline` reaches the digest.
 const ORDER_NAMES: [&str; 2] = ["amount_one", "amount_max"];
 
-/// What a test that signs every vector order and then the retire data asks of the key backend.
-const SIGNING_CALLS: usize = ORDER_NAMES.len() + 1;
+/// The receiver checks the vectors sign: the smallest order at its deadline, and the largest order
+/// at the window cases' check time and at the largest `uint64` time, so every bit of `uint64
+/// checkedAt` reaches the digest.
+const RECEIVER_CHECK_NAMES: [&str; 3] = [
+    "amount_one_at_deadline",
+    "amount_max_at_1700000000",
+    "amount_max_at_max",
+];
+
+/// What a test that signs every vector order, a receiver check of each, and then the retire data
+/// asks of the key backend.
+const SIGNING_CALLS: usize = 2 * ORDER_NAMES.len() + 1;
 
 /// Each negative case changes one input of a signed order's digest, the one its name says.
 const NEGATIVE_CASE_NAMES: [&str; 3] = ["other_chain", "other_contract", "other_amount"];
@@ -65,6 +75,9 @@ struct Vectors {
     order_paid_log: OrderPaidLogVector,
     deadline_cases: Vec<DeadlineCase>,
     retire: RetireVector,
+    receiver_check: ReceiverCheckTypeVector,
+    receiver_checks: Vec<ReceiverCheckVector>,
+    receiver_check_window_cases: Vec<WindowCase>,
     negative_cases: Vec<NegativeCase>,
 }
 
@@ -153,6 +166,37 @@ struct RetireVector {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ReceiverCheckTypeVector {
+    #[serde(rename = "type")]
+    type_string: String,
+    type_hash: String,
+    lifetime: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiverCheckVector {
+    name: String,
+    order: String,
+    order_id: String,
+    receiver: String,
+    checked_at: String,
+    struct_hash: String,
+    digest: String,
+    signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowCase {
+    check: String,
+    checked_at: String,
+    block_time: String,
+    pays: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct NegativeCase {
     name: String,
     signed_order: String,
@@ -198,6 +242,24 @@ impl Vectors {
             .unwrap_or_else(|| panic!("no order named {name}"));
         assert!(found.next().is_none(), "two orders named {name}");
         order
+    }
+
+    fn receiver_check(&self, name: &str) -> &ReceiverCheckVector {
+        let mut found = self
+            .receiver_checks
+            .iter()
+            .filter(|check| check.name == name);
+        let check = found
+            .next()
+            .unwrap_or_else(|| panic!("no receiver check named {name}"));
+        assert!(found.next().is_none(), "two receiver checks named {name}");
+        check
+    }
+}
+
+impl ReceiverCheckVector {
+    fn checked_at(&self) -> CheckedAt {
+        CheckedAt::from_unix_seconds(parse(&self.checked_at))
     }
 }
 
@@ -720,6 +782,199 @@ async fn retire_matches_vectors() {
         .expect("the contract's Retired log decodes");
 }
 
+/// The type string `sol!` reads from `ICheckout.sol` is the vector's, and so is the lifetime.
+#[test]
+fn receiver_check_type_from_sol_file_and_lifetime_match_vectors() {
+    let vectors = Vectors::load();
+    let check = &vectors.receiver_check;
+    let type_hash: B256 = parse(&check.type_hash);
+    assert_eq!(
+        abi::ICheckout::ReceiverCheck::eip712_encode_type(),
+        check.type_string
+    );
+    assert_eq!(keccak256(&check.type_string), type_hash);
+    let first = vectors.receiver_check(RECEIVER_CHECK_NAMES[0]);
+    let abi_check = abi::ICheckout::ReceiverCheck {
+        orderId: parse(&first.order_id),
+        receiver: parse(&first.receiver),
+        checkedAt: parse(&first.checked_at),
+    };
+    assert_eq!(abi_check.eip712_type_hash(), type_hash);
+    assert_eq!(
+        RECEIVER_CHECK_LIFETIME_SECONDS,
+        parse::<u64>(&check.lifetime)
+    );
+}
+
+/// Each receiver check names its order's id and receiver. Its struct hash and digest, and the
+/// signature `OrderSigner` makes with the vector key, are the vector's bytes, and the contract's
+/// signature rule recovers the signer from that signature.
+#[tokio::test]
+async fn receiver_checks_digest_and_signature_match_vectors() {
+    let vectors = Vectors::load();
+    let deployment = vectors.deployment();
+    let signer = vectors.order_signer();
+    let names: BTreeSet<&str> = vectors
+        .receiver_checks
+        .iter()
+        .map(|check| check.name.as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(RECEIVER_CHECK_NAMES));
+    for name in RECEIVER_CHECK_NAMES {
+        let check = vectors.receiver_check(name);
+        let terms = vectors.order(&check.order).terms();
+        let checked_at = check.checked_at();
+        let digest: B256 = parse(&check.digest);
+        assert_eq!(
+            terms.order_id.to_bytes16(),
+            parse::<FixedBytes<16>>(&check.order_id),
+            "{name}"
+        );
+        assert_eq!(
+            terms.receiver.get(),
+            parse::<Address>(&check.receiver),
+            "{name}"
+        );
+
+        let abi_check = abi::ICheckout::ReceiverCheck {
+            orderId: terms.order_id.to_bytes16(),
+            receiver: terms.receiver.get(),
+            checkedAt: checked_at.unix_seconds(),
+        };
+        assert_eq!(
+            abi_check.eip712_hash_struct(),
+            parse::<B256>(&check.struct_hash),
+            "{name}"
+        );
+        assert_eq!(
+            deployment.receiver_check_digest(&terms, checked_at),
+            digest,
+            "{name}"
+        );
+
+        let signature = signer
+            .sign_receiver_check(&terms, checked_at)
+            .await
+            .expect("local key signs");
+        assert_eq!(signature, signature_bytes(&check.signature), "{name}");
+        assert_eq!(
+            contract_recovers(&signature, digest),
+            Some(deployment.signer),
+            "{name}"
+        );
+    }
+}
+
+/// The cases sit one second before the check time, on it, on the last second of the window, and
+/// one second after it, so they pin both inclusive ends.
+#[test]
+fn receiver_check_window_cases_match_vectors() {
+    const ONE_SECOND: i128 = 1;
+    let vectors = Vectors::load();
+    let lifetime = i128::from(RECEIVER_CHECK_LIFETIME_SECONDS);
+    let mut offsets = BTreeSet::new();
+    for case in &vectors.receiver_check_window_cases {
+        let checked_at = vectors.receiver_check(&case.check).checked_at();
+        let block_time: u64 = parse(&case.block_time);
+        assert_eq!(checked_at.unix_seconds(), parse::<u64>(&case.checked_at));
+        assert_eq!(
+            checked_at.admits(block_time),
+            case.pays,
+            "block time {block_time}"
+        );
+        offsets.insert(i128::from(block_time) - i128::from(checked_at.unix_seconds()));
+    }
+    assert_eq!(
+        offsets,
+        BTreeSet::from([-ONE_SECOND, 0, lifetime, lifetime + ONE_SECOND])
+    );
+}
+
+/// The contract compares `uint64` check times with `uint256` block times and subtracts only once
+/// the block time is not below the check time, so nothing wraps at either end of `u64`.
+#[test]
+fn checked_at_admits_holds_at_both_ends_of_u64() {
+    const LIFETIME: u64 = RECEIVER_CHECK_LIFETIME_SECONDS;
+    // (checked_at, block_time, the contract takes the payment)
+    let cases = [
+        (0, 0, true),
+        (0, LIFETIME, true),
+        (0, LIFETIME + 1, false),
+        (1, 0, false),
+        (TWO_POW_63, TWO_POW_63 - 1, false),
+        (TWO_POW_63, TWO_POW_63 + LIFETIME, true),
+        (TWO_POW_63, TWO_POW_63 + LIFETIME + 1, false),
+        (u64::MAX - LIFETIME, u64::MAX, true),
+        (u64::MAX - LIFETIME - 1, u64::MAX, false),
+        (u64::MAX, u64::MAX - 1, false),
+        (u64::MAX, u64::MAX, true),
+        (u64::MAX, 0, false),
+    ];
+    for (checked_at, block_time, pays) in cases {
+        assert_eq!(
+            CheckedAt::from_unix_seconds(checked_at).admits(block_time),
+            pays,
+            "checked at {checked_at}, block time {block_time}"
+        );
+    }
+}
+
+/// The receiver check digest changes with each of its three values and with the chain and the
+/// contract, and it is never the terms digest of the same order: the contract takes one signature
+/// for neither the other's place nor another order's, receiver's, time's, chain's, or contract's.
+#[test]
+fn receiver_check_digest_changes_with_each_input() {
+    let vectors = Vectors::load();
+    let deployment = vectors.deployment();
+    let check = vectors.receiver_check(RECEIVER_CHECK_NAMES[0]);
+    let terms = vectors.order(&check.order).terms();
+    let checked_at = check.checked_at();
+    let digest = deployment.receiver_check_digest(&terms, checked_at);
+
+    let other_order = OrderTerms {
+        order_id: vectors.order(ORDER_NAMES[1]).terms().order_id,
+        ..terms
+    };
+    let other_receiver = OrderTerms {
+        receiver: WalletAddress::new(Address::repeat_byte(0x11)).expect("not zero"),
+        ..terms
+    };
+    let changed = [
+        deployment.receiver_check_digest(&other_order, checked_at),
+        deployment.receiver_check_digest(&other_receiver, checked_at),
+        deployment.receiver_check_digest(
+            &terms,
+            CheckedAt::from_unix_seconds(checked_at.unix_seconds() + 1),
+        ),
+        CheckoutDeployment {
+            chain_id: ChainId::new(BASE_MAINNET_CHAIN_ID),
+            ..deployment
+        }
+        .receiver_check_digest(&terms, checked_at),
+        CheckoutDeployment {
+            contract: Address::repeat_byte(0x11),
+            ..deployment
+        }
+        .receiver_check_digest(&terms, checked_at),
+        deployment.terms_digest(&terms),
+        deployment.retire_digest(),
+    ];
+    assert_ne!(other_order.order_id, terms.order_id);
+    for (index, other) in changed.into_iter().enumerate() {
+        assert_ne!(other, digest, "change #{index}");
+    }
+    // Only the order id and the receiver of the terms reach the digest.
+    let other_amount_and_deadline = OrderTerms {
+        amount: Amount::new(U256::MAX).expect("not zero"),
+        deadline: Deadline::from_unix_seconds(u64::MAX),
+        ..terms
+    };
+    assert_eq!(
+        deployment.receiver_check_digest(&other_amount_and_deadline, checked_at),
+        digest
+    );
+}
+
 /// Each case keeps a signed order's signature and changes the one input of the digest its name
 /// says. This crate computes the same changed digest, and the signature does not recover the
 /// signer over it.
@@ -1074,6 +1329,17 @@ async fn assert_no_signature_with(fault: Fault) {
             Err(SignOrderError::Sign(SignError::NotSigner { expected, .. })) if expected == deployment.signer
         ));
     }
+    for name in RECEIVER_CHECK_NAMES {
+        let check = vectors.receiver_check(name);
+        let terms = vectors.order(&check.order).terms();
+        assert!(
+            matches!(
+                signer.sign_receiver_check(&terms, check.checked_at()).await,
+                Err(SignError::NotSigner { expected, .. }) if expected == deployment.signer
+            ),
+            "{name}"
+        );
+    }
     assert!(matches!(
         signer.sign_retire().await,
         Err(SignError::NotSigner { expected, .. }) if expected == deployment.signer
@@ -1105,11 +1371,19 @@ async fn order_signer_returns_no_signature_that_recovers_no_address() {
     let signer =
         OrderSigner::new(deployment, key.clone()).expect("the backend reports the vector address");
     for name in ORDER_NAMES {
+        let terms = vectors.order(name).terms();
         assert!(
             matches!(
-                signer.sign_order(vectors.order(name).terms()).await,
+                signer.sign_order(terms).await,
                 Err(SignOrderError::Sign(SignError::NotSigner { expected, recovered: None }))
                     if expected == deployment.signer
+            ),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                signer.sign_receiver_check(&terms, CheckedAt::from_unix_seconds(terms.deadline.unix_seconds())).await,
+                Err(SignError::NotSigner { expected, recovered: None }) if expected == deployment.signer
             ),
             "{name}"
         );
@@ -1132,11 +1406,19 @@ async fn order_signer_passes_on_an_error_of_the_key_backend() {
     let signer =
         OrderSigner::new(deployment, key.clone()).expect("the backend reports the vector address");
     for name in ORDER_NAMES {
+        let terms = vectors.order(name).terms();
         assert!(
             matches!(
-                signer.sign_order(vectors.order(name).terms()).await,
+                signer.sign_order(terms).await,
                 Err(SignOrderError::Sign(SignError::Backend(ref error)))
                     if error.to_string().contains(BACKEND_DOWN)
+            ),
+            "{name}"
+        );
+        assert!(
+            matches!(
+                signer.sign_receiver_check(&terms, CheckedAt::from_unix_seconds(terms.deadline.unix_seconds())).await,
+                Err(SignError::Backend(ref error)) if error.to_string().contains(BACKEND_DOWN)
             ),
             "{name}"
         );
@@ -1177,6 +1459,15 @@ async fn order_signer_brings_a_high_s_signature_to_low_s() {
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(signed.signature(), &vector_signature, "{name}");
+    }
+    for name in RECEIVER_CHECK_NAMES {
+        let check = vectors.receiver_check(name);
+        let terms = vectors.order(&check.order).terms();
+        let signature = signer
+            .sign_receiver_check(&terms, check.checked_at())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(signature, signature_bytes(&check.signature), "{name}");
     }
     let retire = signer.sign_retire().await.expect("a valid signature");
     assert_eq!(retire, signature_bytes(&vectors.retire.signature));

@@ -59,6 +59,47 @@ abstract contract CheckoutTestBase is Test {
         return CheckoutSpec.sign(SIGNER_KEY, CheckoutSpec.orderDigest(terms, vm.getChainId(), address(checkout)));
     }
 
+    /// @dev The engine's receiver check of `terms` at `checkedAt` for the checkout under test on the current chain.
+    function _signReceiverCheck(ICheckout.OrderTerms memory terms, uint64 checkedAt)
+        internal
+        view
+        returns (bytes memory)
+    {
+        return CheckoutSpec.sign(
+            SIGNER_KEY,
+            CheckoutSpec.receiverCheckDigest(
+                terms.orderId, terms.receiver, checkedAt, vm.getChainId(), address(checkout)
+            )
+        );
+    }
+
+    /// @dev The checkedAt of a receiver check the engine signs just before a payment: the engine takes the time of the
+    /// newest block it stored, and a test pays in the current block, so this is the current block time.
+    function _checkedAt() internal view returns (uint64) {
+        // forge-lint: disable-next-line(unsafe-typecast)
+        return uint64(vm.getBlockTimestamp());
+    }
+
+    /// @dev The call data of `pay` with the engine's receiver check signed at the current block time.
+    function _payCall(ICheckout.OrderTerms memory terms, bytes memory signature) internal view returns (bytes memory) {
+        uint64 checkedAt = _checkedAt();
+        return abi.encodeCall(ICheckout.pay, (terms, signature, checkedAt, _signReceiverCheck(terms, checkedAt)));
+    }
+
+    /// @dev The call data of `payWithPermit` with the engine's receiver check signed at the current block time.
+    function _payWithPermitCall(
+        ICheckout.OrderTerms memory terms,
+        bytes memory signature,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) internal view returns (bytes memory) {
+        uint64 checkedAt = _checkedAt();
+        return abi.encodeCall(
+            ICheckout.payWithPermit, (terms, signature, checkedAt, _signReceiverCheck(terms, checkedAt), v, r, s)
+        );
+    }
+
     function _retireSignature() internal view returns (bytes memory) {
         return CheckoutSpec.sign(SIGNER_KEY, CheckoutSpec.retireDigest(vm.getChainId(), address(checkout)));
     }
@@ -83,8 +124,11 @@ abstract contract CheckoutTestBase is Test {
         token.approve(address(checkout), amount);
     }
 
+    /// @dev `caller` pays `terms` through `pay` with the engine's receiver check signed at the current block time.
     function _pay(address caller, ICheckout.OrderTerms memory terms, bytes memory signature) internal {
+        uint64 checkedAt = _checkedAt();
+        bytes memory receiverCheck = _signReceiverCheck(terms, checkedAt);
         vm.prank(caller);
-        checkout.pay(terms, signature);
+        checkout.pay(terms, signature, checkedAt, receiverCheck);
     }
 }

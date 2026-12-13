@@ -6,7 +6,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import {
+  CHECKOUT_ERRORS,
   approveData,
+  checkoutError,
   checksummed,
   decodeAddress,
   decodeBool,
@@ -54,6 +56,11 @@ const termsOf = (order) => ({
   deadline: BigInt(order.deadline),
 });
 
+const receiverCheckOf = (name) => {
+  const check = vectors.receiver_checks.find((entry) => entry.name === name);
+  return { checkedAt: BigInt(check.checked_at), signature: check.signature };
+};
+
 test("approve, pay, and payWithPermit call data equals cast's for every vector order", () => {
   const permit = {
     v: BigInt(page.permit_signature.v),
@@ -64,9 +71,10 @@ test("approve, pay, and payWithPermit call data equals cast's for every vector o
   for (const order of vectors.orders) {
     const expected = page.calls.find((call) => call.order === order.name);
     const terms = termsOf(order);
+    const check = receiverCheckOf(expected.receiver_check);
     assert.equal(approveData(page.checkout, terms.amount), expected.approve, order.name);
-    assert.equal(payData(terms, order.signature), expected.pay, order.name);
-    const withPermit = payWithPermitData(terms, order.signature, permit);
+    assert.equal(payData(terms, order.signature, check), expected.pay, order.name);
+    const withPermit = payWithPermitData(terms, order.signature, check, permit);
     assert.equal(withPermit, expected.pay_with_permit, order.name);
     assert.deepEqual(permitOfPayWithPermit(withPermit), permit, order.name);
     assert.equal(reads.paidBy(order.order_id), expected.paid_by, order.name);
@@ -92,7 +100,43 @@ test("an encoder refuses a value outside its type", () => {
   assert.throws(() => approveData(page.checkout, 1n << 256n));
   assert.throws(() => approveData(page.checkout, -1n));
   assert.throws(() => approveData("0x1234", 1n));
-  assert.throws(() => payData({ ...order, deadline: 1n << 64n }, vectors.orders[0].signature));
+  const check = receiverCheckOf("amount_one_at_deadline");
+  assert.throws(() => payData({ ...order, deadline: 1n << 64n }, vectors.orders[0].signature, check));
+  // 2^64, one above the largest `checkedAt` of uint64.
+  assert.throws(() => payData(order, vectors.orders[0].signature, { ...check, checkedAt: 18_446_744_073_709_551_616n }));
+});
+
+test("the page's checkout errors are the ones contracts/src/ICheckout.sol declares, by cast's selectors", () => {
+  const source = readFileSync(new URL("../../contracts/src/ICheckout.sol", import.meta.url), "utf8");
+  const declared = [...source.matchAll(/^\s*error (\w+)\(([^)]*)\);/gm)].map(
+    ([, name, params]) => `${name}(${params.split(",").map((param) => param.trim().split(/\s+/)[0]).filter(Boolean).join(",")})`,
+  );
+  assert.equal(declared.length, 13);
+  assert.deepEqual(CHECKOUT_ERRORS, declared);
+  // `cast sig` of each error.
+  const selectors = {
+    ZeroSigner: "0xe5c48ac5",
+    ContractRetired: "0x8766c344",
+    OrderAlreadyPaid: "0xfdea7cf0",
+    OrderExpired: "0xa117a847",
+    ZeroAmount: "0x9317f5ef",
+    CallerIsReceiver: "0x22fc681d",
+    ReceiverIsCheckout: "0x605b11dd",
+    InvalidSignature: "0xa210368e",
+    PermitFailed: "0x2b0847c8",
+    ReceivedAmountMismatch: "0x1257fd73",
+    InvalidRetireSignature: "0x81e60886",
+    ReceiverCheckOutsideWindow: "0xbf99e5d5",
+    InvalidReceiverCheckSignature: "0x5d8f5c92",
+  };
+  for (const [name, selector] of Object.entries(selectors)) {
+    assert.equal(checkoutError(`${selector}${"00".repeat(32)}`), name);
+    assert.equal(checkoutError(selector.toUpperCase().replace("0X", "0x")), name);
+  }
+  // Error(string), a revert of another contract, and no data name none of the checkout's errors.
+  assert.equal(checkoutError(`0x08c379a0${"00".repeat(32)}`), null);
+  assert.equal(checkoutError("0x"), null);
+  assert.equal(checkoutError(null), null);
 });
 
 test("answers decode, and malformed answers do not", () => {

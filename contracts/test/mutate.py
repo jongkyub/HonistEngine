@@ -2,8 +2,8 @@
 """Shows that the Foundry tests fail for a wrong checkout contract, one wrong version at a time.
 
 A wrong version is `contracts/src/Checkout.sol` with a change that breaks one rule of the contract: a check
-removed, swapped, or widened, the wrong account or amount in the transfer, a wrong or missing log, an extra
-function, a function that takes ether. WRONG_VERSIONS below lists them, each with a short description of what it
+removed, swapped, or widened, a receiver check with the wrong window or digest, the wrong account or amount in the
+transfer, a wrong or missing log, an extra function, a function that takes ether. WRONG_VERSIONS below lists them, each with a short description of what it
 gets wrong. This script applies one wrong version at a time, runs the tests, and fails when a wrong version that
 compiles passes them. `just check-contract-mutants` runs it.
 
@@ -151,7 +151,11 @@ WRITE_LINE = "        paidBy[terms.orderId] = msg.sender;"
 RETIRED_LINE = "        if (retired) revert ContractRetired();\n"
 TRANSFER = "        IERC20(terms.token).safeTransferFrom(msg.sender, terms.receiver, terms.amount);\n"
 TRANSFER_CALL = "IERC20(terms.token).safeTransferFrom(msg.sender, terms.receiver, terms.amount);"
-ACCEPT_START = "    function _accept(OrderTerms calldata terms, bytes calldata signature) private {"
+ACCEPT_PARAMETERS = (
+    "        OrderTerms calldata terms,\n        bytes calldata signature,\n        uint64 checkedAt,\n"
+    "        bytes calldata receiverCheck\n"
+)
+ACCEPT_START = "    function _accept(\n" + ACCEPT_PARAMETERS + "    ) private {"
 SETTLE_START = "    function _settle(OrderTerms calldata terms) private {\n"
 SETTLE_SIGNATURE = "    function _settle(OrderTerms calldata terms) private {"
 CONTRACT_END = "\n    /// @dev EIP-712 digest."
@@ -159,19 +163,50 @@ HASH_FUNCTION = "    function hashOrderTerms(OrderTerms calldata terms) external
 DIGEST_FIELDS = "                    ORDER_TERMS_TYPEHASH, terms.orderId, terms.token, terms.amount, terms.receiver, terms.deadline"
 RETIRED_VARIABLE = "    bool public retired;\n"
 RETIRE_TAIL = "        retired = true;\n        emit Retired();\n"
-FILE_END = "        );\n    }\n}\n"
+# The end of the last function and of the contract.
+FILE_END = "    }\n}\n"
 
 # The same function bodies, as the call sites of _accept and _settle have them.
-PAY_BODY = (
-    "    function pay(OrderTerms calldata terms, bytes calldata signature) external {\n"
-    "        _accept(terms, signature);\n        _settle(terms);\n    }"
+ACCEPT_CALL = "        _accept(terms, signature, checkedAt, receiverCheck);"
+PAY_HEAD = (
+    "    function pay(OrderTerms calldata terms, bytes calldata signature, uint64 checkedAt, bytes calldata receiverCheck)\n"
+    "        external\n    {\n"
 )
-PAY_HEAD = "    function pay(OrderTerms calldata terms, bytes calldata signature) external {\n"
-PAY_ACCEPT = PAY_HEAD + "        _accept(terms, signature);"
-PERMIT_ACCEPT = "        _accept(terms, signature);\n        try IERC20Permit"
-PAY_SETTLE = "        _accept(terms, signature);\n        _settle(terms);\n    }"
+PAY_BODY = PAY_HEAD + ACCEPT_CALL + "\n        _settle(terms);\n    }"
+PAY_ACCEPT = PAY_HEAD + ACCEPT_CALL
+PERMIT_ACCEPT = ACCEPT_CALL + "\n        try IERC20Permit"
+PAY_SETTLE = ACCEPT_CALL + "\n        _settle(terms);\n    }"
 PERMIT_SETTLE = "        }\n        _settle(terms);\n    }"
-PERMIT_PATH = "        _accept(terms, signature);\n        try IERC20Permit("
+PERMIT_PATH = ACCEPT_CALL + "\n        try IERC20Permit("
+
+# The receiver check of _accept: its window, then its signature (invariant I8), and what it is built from.
+WINDOW_TEST = "checkedAt > block.timestamp || block.timestamp - checkedAt > RECEIVER_CHECK_LIFETIME"
+WINDOW = (
+    "        // Block time is the receiver check's clock too, so the lint does not apply.\n"
+    "        // forge-lint: disable-next-line(block-timestamp)\n"
+    "        if (" + WINDOW_TEST + ") {\n"
+    "            revert ReceiverCheckOutsideWindow(terms.orderId, checkedAt, block.timestamp);\n"
+    "        }\n"
+)
+CHECK_DIGEST_CALL = "_receiverCheckDigest(terms.orderId, terms.receiver, checkedAt)"
+CHECK_SIGNER_TEST = "checkRecovered != SIGNER"
+CHECK_SIGNATURE_IF = "        if (checkErr != ECDSA.RecoverError.NoError || checkRecovered != SIGNER) {\n"
+CHECK_SIGNATURE = (
+    "        (address checkRecovered, ECDSA.RecoverError checkErr,) =\n"
+    "            ECDSA.tryRecover(" + CHECK_DIGEST_CALL + ", receiverCheck);\n"
+    + CHECK_SIGNATURE_IF
+    + "            revert InvalidReceiverCheckSignature(terms.orderId);\n"
+    "        }\n"
+)
+LIFETIME = "    uint64 public constant RECEIVER_CHECK_LIFETIME = 120 seconds;\n"
+CHECK_TYPE = "ReceiverCheck(bytes16 orderId,address receiver,uint64 checkedAt)"
+CHECK_FIELDS = "abi.encode(RECEIVER_CHECK_TYPEHASH, orderId, receiver, checkedAt)"
+# The two receiver checks as one private function that _accept or payWithPermit can call.
+CHECK_RECEIVER = (
+    "    function _checkReceiver(OrderTerms calldata terms, uint64 checkedAt, bytes calldata receiverCheck)"
+    " private view {\n" + WINDOW + CHECK_SIGNATURE + "    }\n"
+)
+CHECK_RECEIVER_CALL = "        _checkReceiver(terms, checkedAt, receiverCheck);\n"
 
 # Lines of _settle's exact-receipt check (invariant I7).
 READ_BEFORE = "        uint256 balanceBefore = IERC20(terms.token).balanceOf(terms.receiver);\n"
@@ -199,14 +234,16 @@ CONTRACT_CALLER = "msg.sender.code.length != 0"
 # The three function signatures a wrong version can make payable, with the same function in ICheckout.sol.
 PAY_SIGNATURE = PAY_HEAD
 PERMIT_SIGNATURE = (
-    "    function payWithPermit(OrderTerms calldata terms, bytes calldata signature, uint8 v, bytes32 r, bytes32 s)\n"
-    "        external\n    {\n"
+    "    function payWithPermit(\n" + ACCEPT_PARAMETERS.replace("receiverCheck\n", "receiverCheck,\n") + "        uint8 v,\n        bytes32 r,\n        bytes32 s\n"
+    "    ) external {\n"
 )
 RETIRE_SIGNATURE = "    function retire(bytes calldata signature) external {\n"
-I_PAY = "    function pay(OrderTerms calldata terms, bytes calldata signature) external;\n"
+I_PAY = (
+    "    function pay(OrderTerms calldata terms, bytes calldata signature, uint64 checkedAt, bytes calldata receiverCheck)\n"
+    "        external;\n"
+)
 I_PERMIT = (
-    "    function payWithPermit(OrderTerms calldata terms, bytes calldata signature, uint8 v, bytes32 r, bytes32 s)"
-    " external;\n"
+    "        uint8 v,\n        bytes32 r,\n        bytes32 s\n    ) external;\n"
 )
 I_RETIRE = "    function retire(bytes calldata signature) external;\n"
 FALLBACK_PAYABLE = (CONTRACT_END, "\n    fallback() external payable {}\n" + CONTRACT_END)
@@ -221,7 +258,10 @@ PAYABLE_CASTS: Edits = {
             "assertEq(Checkout(target).hashOrderTerms(terms), digest);",
             "assertEq(Checkout(payable(target)).hashOrderTerms(terms), digest);",
         ),
-        ("            Checkout(target).pay(terms, signature);\n", "            Checkout(payable(target)).pay(terms, signature);\n"),
+        (
+            "            _assertSignatureRefused(Checkout(target), vectorPayer, terms, signature);\n",
+            "            _assertSignatureRefused(Checkout(payable(target)), vectorPayer, terms, signature);\n",
+        ),
     ],
 }
 
@@ -247,9 +287,10 @@ def add_function(code: str) -> Edits:
 def path_flag() -> Edits:
     """_accept gets `bool isPermit`: false from pay, true from payWithPermit."""
     return checkout(
-        (ACCEPT_START, "    function _accept(OrderTerms calldata terms, bytes calldata signature, bool isPermit) private {"),
-        (PAY_ACCEPT, PAY_HEAD + "        _accept(terms, signature, false);"),
-        (PERMIT_ACCEPT, "        _accept(terms, signature, true);\n        try IERC20Permit"),
+        (ACCEPT_START, "    function _accept(\n" + ACCEPT_PARAMETERS.replace("receiverCheck\n", "receiverCheck,\n")
+         + "        bool isPermit\n    ) private {"),
+        (PAY_ACCEPT, PAY_HEAD + "        _accept(terms, signature, checkedAt, receiverCheck, false);"),
+        (PERMIT_ACCEPT, "        _accept(terms, signature, checkedAt, receiverCheck, true);\n        try IERC20Permit"),
     )
 
 
@@ -257,7 +298,7 @@ def settle_flag() -> Edits:
     """_settle gets `bool isPermit`: false from pay, true from payWithPermit."""
     return checkout(
         (SETTLE_SIGNATURE, "    function _settle(OrderTerms calldata terms, bool isPermit) private {"),
-        (PAY_SETTLE, "        _accept(terms, signature);\n        _settle(terms, false);\n    }"),
+        (PAY_SETTLE, ACCEPT_CALL + "\n        _settle(terms, false);\n    }"),
         (PERMIT_SETTLE, "        }\n        _settle(terms, true);\n    }"),
     )
 
@@ -267,7 +308,7 @@ def payer_parameter(pay_from: str, permit_from: str) -> Edits:
     return checkout(
         (SETTLE_SIGNATURE, "    function _settle(OrderTerms calldata terms, address from) private {"),
         (TRANSFER_CALL, "IERC20(terms.token).safeTransferFrom(from, terms.receiver, terms.amount);"),
-        (PAY_SETTLE, f"        _accept(terms, signature);\n        _settle(terms, {pay_from});\n    }}"),
+        (PAY_SETTLE, ACCEPT_CALL + f"\n        _settle(terms, {pay_from});\n    }}"),
         (PERMIT_SETTLE, f"        }}\n        _settle(terms, {permit_from});\n    }}"),
     )
 
@@ -304,11 +345,11 @@ def make_payable(signature: str, payable_signature: str, interface_line: str, gu
 
 
 def pay_payable(guard: str = "") -> Edits:
-    return make_payable(PAY_SIGNATURE, PAY_SIGNATURE.replace("external {", "external payable {"), I_PAY, guard)
+    return make_payable(PAY_SIGNATURE, PAY_SIGNATURE.replace("external\n", "external\n        payable\n"), I_PAY, guard)
 
 
 def permit_payable(guard: str = "") -> Edits:
-    return make_payable(PERMIT_SIGNATURE, PERMIT_SIGNATURE.replace("external\n", "external\n        payable\n"), I_PERMIT, guard)
+    return make_payable(PERMIT_SIGNATURE, PERMIT_SIGNATURE.replace(") external {", ") external payable {"), I_PERMIT, guard)
 
 
 def retire_payable(guard: str = "") -> Edits:
@@ -332,10 +373,10 @@ def payer_pays_again(first: int, second: int) -> Edits:
         (RETIRED_VARIABLE, RETIRED_VARIABLE + "    mapping(bytes16 => uint8) private _kind;\n"),
         (
             PAY_BODY,
-            PAY_HEAD + pay_clear + "        _accept(terms, signature);\n        _kind[terms.orderId] = 1;\n"
+            PAY_HEAD + pay_clear + ACCEPT_CALL + "\n        _kind[terms.orderId] = 1;\n"
             "        _settle(terms);\n    }",
         ),
-        (PERMIT_ACCEPT, permit_clear + "        _accept(terms, signature);\n        _kind[terms.orderId] = 2;\n"
+        (PERMIT_ACCEPT, permit_clear + ACCEPT_CALL + "\n        _kind[terms.orderId] = 2;\n"
          "        try IERC20Permit"),
     )
 
@@ -387,7 +428,7 @@ def entries(prefix: str, rows: list[tuple]) -> list[Wrong]:
 
 UNCOMPILABLE = True
 
-# The seven checks and the paidBy write of _accept.
+# The seven checks of _accept before the receiver check, and the paidBy write. RCHECK_GROUP covers the other two.
 ACCEPT_GROUP = entries("ACCEPT", [
     ("retired check removed", checkout((RETIRED, PRIOR))),
     ("already-paid check removed", checkout((PAID, ""))),
@@ -405,11 +446,12 @@ ACCEPT_GROUP = entries("ACCEPT", [
     ("receiver-is-checkout check moved after the signature check",
      checkout((CHECKOUT_RECEIVER + SIGNATURE, SIGNATURE + CHECKOUT_RECEIVER))),
     ("receiver-is-checkout check moved after the signature check and the paidBy write",
-     checkout((CHECKOUT_RECEIVER + SIGNATURE + WRITE, SIGNATURE + WRITE + CHECKOUT_RECEIVER))),
+     checkout((CHECKOUT_RECEIVER + SIGNATURE + WINDOW + CHECK_SIGNATURE + WRITE,
+               SIGNATURE + WINDOW + CHECK_SIGNATURE + WRITE + CHECKOUT_RECEIVER))),
     ("payWithPermit calls permit before the checks",
      checkout(
          (PERMIT_PATH, "        try IERC20Permit("),
-         (PERMIT_SETTLE_END, "        _accept(terms, signature);\n        _settle(terms);\n    }\n\n    function retire"),
+         (PERMIT_SETTLE_END, ACCEPT_CALL + "\n        _settle(terms);\n    }\n\n    function retire"),
      )),
     ("a receiver that is the checkout is accepted when the amount is 1", receiver_may_be_checkout("terms.amount == 1")),
     ("a receiver that is the checkout is accepted when the amount is 2", receiver_may_be_checkout("terms.amount == 2")),
@@ -456,7 +498,7 @@ DEADLINE_GROUP = entries("DEADLINE", [
     ("signed digest holds the deadline cut to 32 bits",
      checkout((DIGEST_FIELDS, DIGEST_FIELDS.replace("terms.deadline", "uint32(terms.deadline)")))),
     ("extra deadline check that compares 32 bits, in payWithPermit only",
-     checkout((PERMIT_ACCEPT, "        _accept(terms, signature);\n"
+     checkout((PERMIT_ACCEPT, ACCEPT_CALL + "\n"
                "        if (block.timestamp > uint32(terms.deadline)) revert OrderExpired("
                "terms.orderId, terms.deadline, block.timestamp);\n        try IERC20Permit"))),
     ("deadline check skipped when the deadline is 2**64-1, on payWithPermit only",
@@ -476,7 +518,7 @@ RECORD_GROUP = entries("RECORD", [
      checkout((PAID_TEST, "if (prior != address(0) && prior != msg.sender) revert OrderAlreadyPaid"))),
     ("pay() lets a payer who paid by either path pay the order again",
      checkout((PAY_BODY, PAY_HEAD + "        if (paidBy[terms.orderId] == msg.sender) paidBy[terms.orderId] = address(0);\n"
-               "        _accept(terms, signature);\n        _settle(terms);\n    }"))),
+               + ACCEPT_CALL + "\n        _settle(terms);\n    }"))),
     ("payWithPermit() lets a payer who paid by either path pay the order again",
      checkout((PERMIT_ACCEPT, "        if (paidBy[terms.orderId] == msg.sender) paidBy[terms.orderId] = address(0);\n"
                + PERMIT_ACCEPT))),
@@ -721,6 +763,77 @@ SURFACE_GROUP = entries("SURFACE", [
          "    receive() external payable {\n        retired = retired;\n    }\n"))),
 ])
 
+def window_condition(condition: str) -> Edits:
+    """The receiver check's window refuses a payment when `condition` holds."""
+    return checkout((WINDOW_TEST, condition))
+
+
+def receiver_checks_only_when(condition: str) -> Edits:
+    """_accept runs the two receiver checks, now in a function of their own, only when `condition` holds."""
+    return edits_of(
+        path_flag(),
+        checkout((WINDOW + CHECK_SIGNATURE, f"        if ({condition}) _checkReceiver(terms, checkedAt, receiverCheck);\n")),
+        add_function(CHECK_RECEIVER),
+    )
+
+
+# The receiver check (invariant I8): its window, its signer, its digest, and where it runs.
+RCHECK_GROUP = entries("RCHECK", [
+    ("receiver check window removed", checkout((WINDOW, ""))),
+    ("receiver check window ends a second early (< in place of <= at its upper end)",
+     window_condition(WINDOW_TEST.replace("> RECEIVER_CHECK_LIFETIME", ">= RECEIVER_CHECK_LIFETIME"))),
+    ("receiver check lifetime of 119 seconds", checkout((LIFETIME, LIFETIME.replace("120", "119")))),
+    ("receiver check lifetime of 121 seconds", checkout((LIFETIME, LIFETIME.replace("120", "121")))),
+    ("a receiver check from the future accepted",
+     window_condition("checkedAt <= block.timestamp && block.timestamp - checkedAt > RECEIVER_CHECK_LIFETIME")),
+    ("a receiver check up to 1 second in the future accepted",
+     window_condition("checkedAt > block.timestamp + 1 || (checkedAt <= block.timestamp && "
+                      "block.timestamp - checkedAt > RECEIVER_CHECK_LIFETIME)")),
+    ("window's upper end computed as checkedAt + lifetime in 64 bits (overflows at the top of the range)",
+     window_condition("checkedAt > block.timestamp || block.timestamp > checkedAt + RECEIVER_CHECK_LIFETIME")),
+    ("checkedAt cut to 32 bits in the window check",
+     window_condition("uint32(checkedAt) > block.timestamp || block.timestamp - uint32(checkedAt) > RECEIVER_CHECK_LIFETIME")),
+    ("receiver check signature not verified", checkout((CHECK_SIGNATURE, ""))),
+    ("receiver check verified against msg.sender instead of SIGNER",
+     checkout((CHECK_SIGNER_TEST, "checkRecovered != msg.sender"))),
+    ("receiver check also accepted from the caller",
+     checkout((CHECK_SIGNER_TEST, "(checkRecovered != SIGNER && checkRecovered != msg.sender)"))),
+    ("receiver check also accepted from the receiver",
+     checkout((CHECK_SIGNER_TEST, "(checkRecovered != SIGNER && checkRecovered != terms.receiver)"))),
+    ("the terms signature accepted as the receiver check",
+     checkout((CHECK_SIGNATURE_IF, "        if (keccak256(receiverCheck) != keccak256(signature) && "
+               "(checkErr != ECDSA.RecoverError.NoError || checkRecovered != SIGNER)) {\n"))),
+    ("receiver check digest without the order id",
+     checkout((CHECK_FIELDS, "abi.encode(RECEIVER_CHECK_TYPEHASH, receiver, checkedAt)"))),
+    ("receiver check digest without the receiver",
+     checkout((CHECK_FIELDS, "abi.encode(RECEIVER_CHECK_TYPEHASH, orderId, checkedAt)"))),
+    ("receiver check digest without checkedAt",
+     checkout((CHECK_FIELDS, "abi.encode(RECEIVER_CHECK_TYPEHASH, orderId, receiver)"))),
+    ("receiver check digest names the caller as the receiver",
+     checkout((CHECK_DIGEST_CALL, "_receiverCheckDigest(terms.orderId, msg.sender, checkedAt)"))),
+    ("receiver check digest takes the block time instead of the checkedAt passed",
+     checkout((CHECK_DIGEST_CALL, "_receiverCheckDigest(terms.orderId, terms.receiver, uint64(block.timestamp))"))),
+    ("receiver check type string names checkedAt a uint256",
+     checkout((CHECK_TYPE, CHECK_TYPE.replace("uint64 checkedAt", "uint256 checkedAt")))),
+    ("receiver check type string with the order id and the receiver swapped",
+     checkout((CHECK_TYPE, "ReceiverCheck(address receiver,bytes16 orderId,uint64 checkedAt)"))),
+    ("receiver check window moved after the paidBy write",
+     checkout((WINDOW + CHECK_SIGNATURE + WRITE, CHECK_SIGNATURE + WRITE + WINDOW))),
+    ("receiver check signature moved after the paidBy write", checkout((CHECK_SIGNATURE + WRITE, WRITE + CHECK_SIGNATURE))),
+    ("both receiver checks moved after the paidBy write",
+     checkout((WINDOW + CHECK_SIGNATURE + WRITE, WRITE + WINDOW + CHECK_SIGNATURE))),
+    ("payWithPermit calls permit before the receiver checks",
+     edits_of(receiver_checks_only_when("!isPermit"),
+              checkout((PERMIT_SETTLE, "        }\n" + CHECK_RECEIVER_CALL + "        _settle(terms);\n    }")))),
+    ("payWithPermit skips the receiver checks", receiver_checks_only_when("!isPermit")),
+    ("pay skips the receiver checks", receiver_checks_only_when("isPermit")),
+    ("payWithPermit skips the receiver check window only",
+     edits_of(path_flag(), window_condition(f"!isPermit && ({WINDOW_TEST})"))),
+    ("payWithPermit skips the receiver check signature only",
+     edits_of(path_flag(), checkout((CHECK_SIGNATURE_IF, "        if (!isPermit && (checkErr != ECDSA.RecoverError.NoError "
+                                     "|| checkRecovered != SIGNER)) {\n")))),
+])
+
 # pay, payWithPermit, and retire must not take ether.
 PAYABLE_GROUP = entries("PAYABLE", [
     ("pay is payable", pay_payable()),
@@ -733,8 +846,8 @@ PAYABLE_GROUP = entries("PAYABLE", [
 ])
 
 WRONG_VERSIONS = (
-    ACCEPT_GROUP + SIGNATURE_GROUP + DEADLINE_GROUP + RECORD_GROUP + TRANSFER_GROUP + RECEIPT_GROUP + EVENT_GROUP
-    + RETIRE_GROUP + SURFACE_GROUP + PAYABLE_GROUP
+    ACCEPT_GROUP + SIGNATURE_GROUP + DEADLINE_GROUP + RECORD_GROUP + RCHECK_GROUP + TRANSFER_GROUP + RECEIPT_GROUP
+    + EVENT_GROUP + RETIRE_GROUP + SURFACE_GROUP + PAYABLE_GROUP
 )
 
 

@@ -16,6 +16,10 @@ library CheckoutSpec {
     bytes32 internal constant ORDER_TERMS_TYPEHASH =
         keccak256("OrderTerms(bytes16 orderId,address token,uint256 amount,address receiver,uint64 deadline)");
     bytes32 internal constant RETIRE_TYPEHASH = keccak256("Retire(address checkout)");
+    bytes32 internal constant RECEIVER_CHECK_TYPEHASH =
+        keccak256("ReceiverCheck(bytes16 orderId,address receiver,uint64 checkedAt)");
+    // A receiver check pays from its checkedAt until this many seconds after it, both ends included.
+    uint64 internal constant RECEIVER_CHECK_LIFETIME = 120;
     bytes32 internal constant PERMIT_TYPEHASH =
         keccak256("Permit(address owner,address spender,uint256 value,uint256 nonce,uint256 deadline)");
 
@@ -55,6 +59,24 @@ library CheckoutSpec {
 
     function retireDigest(uint256 chainId, address target) internal pure returns (bytes32) {
         return typedDigest(domainSeparator(chainId, target), keccak256(abi.encode(RETIRE_TYPEHASH, target)));
+    }
+
+    function receiverCheckDigest(
+        bytes16 orderId,
+        address receiver,
+        uint64 checkedAt,
+        uint256 chainId,
+        address verifyingContract
+    ) internal pure returns (bytes32) {
+        return typedDigest(
+            domainSeparator(chainId, verifyingContract),
+            keccak256(abi.encode(RECEIVER_CHECK_TYPEHASH, orderId, receiver, checkedAt))
+        );
+    }
+
+    /// @dev Whether the contract takes a payment in a block at `blockTime` with a receiver check of `checkedAt`.
+    function receiverCheckAdmits(uint64 checkedAt, uint256 blockTime) internal pure returns (bool) {
+        return checkedAt <= blockTime && blockTime - checkedAt <= RECEIVER_CHECK_LIFETIME;
     }
 
     /// @dev The EIP-2612 permit digest for exactly the permit the checkout page asks the payer to sign.

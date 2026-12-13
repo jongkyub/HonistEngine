@@ -1,6 +1,7 @@
 // The Solidity ABI of the calls the page makes: the call data of the checkout contract's two pay
-// functions, the token's `approve`, and the read-only calls of the checks before a payment, and
-// the decoding of their answers. Every value is hex text with 0x; every number is a BigInt.
+// functions, the token's `approve`, and the read-only calls of the checks before a payment, the
+// decoding of their answers, and the checkout contract's errors by their selectors. Every value is
+// hex text with 0x; every number is a BigInt.
 
 import { keccak256 } from "./keccak.mjs";
 
@@ -93,7 +94,8 @@ export function parseChainId(text) {
   return BigInt(text);
 }
 
-function selector(signature) {
+/** The first four bytes of the keccak256 of a function's or an error's `signature`. */
+export function selector(signature) {
   return keccakText(signature).slice(0, 2 + SELECTOR_DIGITS);
 }
 
@@ -142,10 +144,39 @@ function termsWords(terms) {
   );
 }
 
+/** An argument list: each item is `{ words }`, static words in the head, or `{ bytes }`, a dynamic
+ * `bytes` whose tail follows the head and whose offset from the list's start stands in the head. */
+function encodeArguments(items) {
+  const headBytes = items.reduce((sum, item) => sum + (item.words === undefined ? WORD_BYTES : item.words.length / 2), 0);
+  let head = "";
+  let tail = "";
+  for (const item of items) {
+    if (item.words === undefined) {
+      head += uint256(BigInt(headBytes + tail.length / 2));
+      tail += bytesTail(item.bytes);
+    } else {
+      head += item.words;
+    }
+  }
+  return head + tail;
+}
+
+/** The arguments `pay` and `payWithPermit` share: the terms, the order's signature, and the
+ * receiver check (`checkedAt` and its signature). */
+const paymentArguments = (terms, signature, check) => [
+  { words: termsWords(terms) },
+  { bytes: signature },
+  { words: uintWord(check.checkedAt, UINT64_LIMIT) },
+  { bytes: check.signature },
+];
+
 // The selectors, from the functions' signatures.
 const APPROVE = selector("approve(address,uint256)");
-const PAY = selector(`pay(${ORDER_TERMS},bytes)`);
-const PAY_WITH_PERMIT = selector(`payWithPermit(${ORDER_TERMS},bytes,uint8,bytes32,bytes32)`);
+const PAY = selector(`pay(${ORDER_TERMS},bytes,uint64,bytes)`);
+const PAY_WITH_PERMIT = selector(`payWithPermit(${ORDER_TERMS},bytes,uint64,bytes,uint8,bytes32,bytes32)`);
+// The head words of `payWithPermit` before `v`: the terms, the order signature's offset,
+// `checkedAt`, and the receiver check signature's offset.
+const WORDS_BEFORE_V = ORDER_TERMS_WORDS + 3;
 const PAID_BY = selector("paidBy(bytes16)");
 const RETIRED = selector("retired()");
 const PAUSED = selector("paused()");
@@ -163,23 +194,17 @@ export function approveData(spender, amount) {
   return APPROVE + addressWord(spender) + uint256(amount);
 }
 
-/** `checkout.pay(terms, signature)`. `terms` holds `orderId` (bytes16 hex), `token`, `amount`,
- * `receiver`, and `deadline`. */
-export function payData(terms, signature) {
-  const head = termsWords(terms) + uint256(BigInt((ORDER_TERMS_WORDS + 1) * WORD_BYTES));
-  return PAY + head + bytesTail(signature);
+/** `checkout.pay(terms, signature, checkedAt, receiverCheck)`. `terms` holds `orderId` (bytes16
+ * hex), `token`, `amount`, `receiver`, and `deadline`; `check` holds the receiver check's
+ * `checkedAt` (a BigInt) and `signature`. */
+export function payData(terms, signature, check) {
+  return PAY + encodeArguments(paymentArguments(terms, signature, check));
 }
 
-/** `checkout.payWithPermit(terms, signature, v, r, s)`. */
-export function payWithPermitData(terms, signature, permit) {
-  const headWords = ORDER_TERMS_WORDS + 4;
-  const head =
-    termsWords(terms) +
-    uint256(BigInt(headWords * WORD_BYTES)) +
-    uintWord(permit.v, UINT8_LIMIT) +
-    bytes32Word(permit.r) +
-    bytes32Word(permit.s);
-  return PAY_WITH_PERMIT + head + bytesTail(signature);
+/** `checkout.payWithPermit(terms, signature, checkedAt, receiverCheck, v, r, s)`. */
+export function payWithPermitData(terms, signature, check, permit) {
+  const permitWords = { words: uintWord(permit.v, UINT8_LIMIT) + bytes32Word(permit.r) + bytes32Word(permit.s) };
+  return PAY_WITH_PERMIT + encodeArguments([...paymentArguments(terms, signature, check), permitWords]);
 }
 
 /** The `v`, `r`, `s` words of `payWithPermit` call data, or null when `data` is not such a call. */
@@ -188,11 +213,38 @@ export function permitOfPayWithPermit(data) {
     return null;
   }
   const word = (index) => data.slice(2 + SELECTOR_DIGITS + index * WORD_DIGITS, 2 + SELECTOR_DIGITS + (index + 1) * WORD_DIGITS);
-  const v = word(ORDER_TERMS_WORDS + 1);
+  const v = word(WORDS_BEFORE_V);
   if (v.length !== WORD_DIGITS) {
     return null;
   }
-  return { v: BigInt(`0x${v}`), r: `0x${word(ORDER_TERMS_WORDS + 2)}`, s: `0x${word(ORDER_TERMS_WORDS + 3)}` };
+  return { v: BigInt(`0x${v}`), r: `0x${word(WORDS_BEFORE_V + 1)}`, s: `0x${word(WORDS_BEFORE_V + 2)}` };
+}
+
+/** The errors of the checkout contract, as `contracts/src/ICheckout.sol` declares them. */
+export const CHECKOUT_ERRORS = [
+  "ZeroSigner()",
+  "ContractRetired()",
+  "OrderAlreadyPaid(bytes16,address)",
+  "OrderExpired(bytes16,uint64,uint256)",
+  "ZeroAmount(bytes16)",
+  "CallerIsReceiver(bytes16)",
+  "ReceiverIsCheckout(bytes16)",
+  "InvalidSignature(bytes16)",
+  "PermitFailed(bytes16)",
+  "ReceivedAmountMismatch(bytes16,uint256,uint256)",
+  "InvalidRetireSignature()",
+  "ReceiverCheckOutsideWindow(bytes16,uint64,uint256)",
+  "InvalidReceiverCheckSignature(bytes16)",
+];
+const CHECKOUT_ERROR_SELECTORS = new Map(CHECKOUT_ERRORS.map((signature) => [selector(signature), signature.split("(")[0]]));
+
+/** The name of the checkout contract's error that revert data `data` holds, by its first four
+ * bytes, or null when `data` starts with no such error's selector. */
+export function checkoutError(data) {
+  if (typeof data !== "string") {
+    return null;
+  }
+  return CHECKOUT_ERROR_SELECTORS.get(data.slice(0, 2 + SELECTOR_DIGITS).toLowerCase()) ?? null;
 }
 
 export const reads = {

@@ -8,6 +8,8 @@
   },
   "order_terms_type": "OrderTerms(bytes16 orderId,address token,uint256 amount,address receiver,uint64 deadline)",
   "retire_type": "Retire(address checkout)",
+  "receiver_check_type": "ReceiverCheck(bytes16 orderId,address receiver,uint64 checkedAt)",
+  "receiver_check_lifetime": "120",
   "order_paid_event": "OrderPaid(bytes16 indexed orderId,address indexed payer,address indexed receiver,address token,uint256 amount,uint64 deadline)",
   "retired_event": "Retired()",
   "uuids": [
@@ -41,6 +43,17 @@
     { "order": "amount_one", "block_time": "1700000000", "pays": true },
     { "order": "amount_one", "block_time": "1700000001", "pays": false }
   ],
+  "receiver_checks": [
+    { "name": "amount_one_at_deadline", "order": "amount_one", "checked_at": "1700000000" },
+    { "name": "amount_max_at_1700000000", "order": "amount_max", "checked_at": "1700000000" },
+    { "name": "amount_max_at_max", "order": "amount_max", "checked_at": "18446744073709551615" }
+  ],
+  "receiver_check_window_cases": [
+    { "check": "amount_max_at_1700000000", "block_time": "1699999999", "pays": false },
+    { "check": "amount_max_at_1700000000", "block_time": "1700000000", "pays": true },
+    { "check": "amount_max_at_1700000000", "block_time": "1700000120", "pays": true },
+    { "check": "amount_max_at_1700000000", "block_time": "1700000121", "pays": false }
+  ],
   "negative_cases": [
     { "name": "other_chain", "signed_order": "amount_one", "chain_id": "1" },
     { "name": "other_contract", "signed_order": "amount_one", "verifying_contract": "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512" },
@@ -48,6 +61,7 @@
   ],
   "checkout_page": {
     "payer": "0x90F79bf6EB2c4f870365E785982E1f101E93b906",
+    "receiver_checks": { "amount_one": "amount_one_at_deadline", "amount_max": "amount_max_at_max" },
     "permit_signature": {
       "v": "28",
       "r": "0x1111111111111111111111111111111111111111111111111111111111111111",

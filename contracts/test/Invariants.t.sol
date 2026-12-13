@@ -8,7 +8,8 @@ import {CheckoutSpec} from "./utils/CheckoutSpec.sol";
 import {CheckoutTestBase} from "./utils/CheckoutTestBase.sol";
 
 /// @notice Invariants I1, I2, I3, I4, and I7 from docs/checkout-contract.md, checked after every random call the
-/// handler makes. I5 and a second check of I3 and I6 are fuzz tests in CheckoutInvariantFuzzTest.
+/// handler makes. The handler's refusal check covers I8 in the same calls. I5, I8, and a second check of I3 and I6 are
+/// fuzz tests in CheckoutInvariantFuzzTest.
 abstract contract CheckoutCampaign is CheckoutTestBase {
     CheckoutHandler internal handler;
     bytes32 internal codehashAtStart;
@@ -87,6 +88,7 @@ contract CheckoutInvariantTest is CheckoutCampaign {
         assertGt(handler.refusals(), 0, "no pay attempt was refused");
         assertGt(handler.checkoutReceiverAttempts(), 0, "no pay attempt named the checkout as receiver");
         assertGt(handler.shortReceiptRefusals(), 0, "no fee-token payment reached the receipt check");
+        assertGt(handler.receiverCheckRefusals(), 0, "no pay attempt was refused for its receiver check");
     }
 }
 
@@ -180,17 +182,22 @@ contract CheckoutInvariantFuzzTest is CheckoutTestBase {
         _approve(payer, AMOUNT);
         vm.prank(payer);
         token.approve(otherAddress, AMOUNT);
+        // The other deployment's own receiver check, so only the terms signature can refuse a call to it.
+        uint64 checkedAt = _checkedAt();
+        bytes memory otherCheck = CheckoutSpec.sign(
+            SIGNER_KEY, CheckoutSpec.receiverCheckDigest(orderId, receiver, checkedAt, CHAIN_ID, otherAddress)
+        );
 
         vm.expectRevert(invalid);
         vm.prank(payer);
-        other.pay(terms, _signOrder(terms));
+        other.pay(terms, _signOrder(terms), checkedAt, otherCheck);
 
         bytes memory forOther = CheckoutSpec.sign(SIGNER_KEY, CheckoutSpec.orderDigest(terms, CHAIN_ID, otherAddress));
         vm.expectRevert(invalid);
         _pay(payer, terms, forOther);
 
         vm.prank(payer);
-        other.pay(terms, forOther);
+        other.pay(terms, forOther, checkedAt, otherCheck);
         assertEq(other.paidBy(orderId), payer);
     }
 
@@ -227,11 +234,13 @@ contract CheckoutInvariantFuzzTest is CheckoutTestBase {
         }
     }
 
-    /// I6 Retired is final: after retire, every pay call reverts ContractRetired, whatever its terms and
-    /// signature, including the engine's valid signature over those terms.
+    /// I6 Retired is final: after retire, every pay call reverts ContractRetired, whatever its terms, signature,
+    /// and receiver check, including the engine's valid signature and receiver check for those terms.
     function testFuzz_I6_RetiredRefusesEveryPayment(
         ICheckout.OrderTerms memory terms,
         bytes memory signature,
+        uint64 checkedAt,
+        bytes memory receiverCheck,
         bool engineSigned,
         address caller,
         bool viaPermit,
@@ -240,11 +249,102 @@ contract CheckoutInvariantFuzzTest is CheckoutTestBase {
         bytes32 s
     ) public {
         checkout.retire(_retireSignature());
-        if (engineSigned) signature = _signOrder(terms);
+        if (engineSigned) {
+            signature = _signOrder(terms);
+            checkedAt = _checkedAt();
+            receiverCheck = _signReceiverCheck(terms, checkedAt);
+        }
 
         vm.expectRevert(ICheckout.ContractRetired.selector);
         vm.prank(caller);
-        if (viaPermit) checkout.payWithPermit(terms, signature, v, r, s);
-        else checkout.pay(terms, signature);
+        if (viaPermit) checkout.payWithPermit(terms, signature, checkedAt, receiverCheck, v, r, s);
+        else checkout.pay(terms, signature, checkedAt, receiverCheck);
+    }
+
+    /// I8 Fresh receiver check: a payment pays when its block time lies from the check's checkedAt to
+    /// RECEIVER_CHECK_LIFETIME seconds after it, and reverts ReceiverCheckOutsideWindow otherwise, on both pay calls.
+    /// With `near`, the block time lies within twice the lifetime of checkedAt, so both outcomes come up often.
+    function testFuzz_I8_ReceiverCheckPaysOnlyInsideItsWindow(
+        uint64 checkedAt,
+        uint256 blockTime,
+        bool near,
+        bool viaPermit
+    ) public {
+        // The order's deadline is the latest one, and every block time below is at or before it, so the deadline
+        // never refuses.
+        uint256 latest = type(uint64).max;
+        uint256 span = 2 * uint256(CheckoutSpec.RECEIVER_CHECK_LIFETIME);
+        uint256 lowest = checkedAt > span ? checkedAt - span : 0;
+        uint256 highest = uint256(checkedAt) + span < latest ? uint256(checkedAt) + span : latest;
+        blockTime = near ? bound(blockTime, lowest, highest) : bound(blockTime, 0, latest);
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        terms.deadline = type(uint64).max;
+        bytes memory callData = _callAt(terms, checkedAt, viaPermit);
+        vm.warp(blockTime);
+
+        vm.prank(payer);
+        (bool ok, bytes memory err) = address(checkout).call(callData);
+        if (CheckoutSpec.receiverCheckAdmits(checkedAt, blockTime)) {
+            assertTrue(ok);
+            assertEq(checkout.paidBy(ORDER_ID), payer);
+        } else {
+            assertFalse(ok);
+            assertEq(
+                err,
+                abi.encodeWithSelector(ICheckout.ReceiverCheckOutsideWindow.selector, ORDER_ID, checkedAt, blockTime)
+            );
+            assertEq(checkout.paidBy(ORDER_ID), address(0));
+        }
+    }
+
+    /// I5 One deployment per signature, for the receiver check: a check made for another chain or another contract is
+    /// refused, while the terms are signed for this one.
+    function testFuzz_I5_ReceiverCheckDeadOnOtherChainAndContract(
+        uint64 otherChainId,
+        address otherContract,
+        bool viaPermit
+    ) public {
+        vm.assume(otherChainId != CHAIN_ID && otherContract != address(checkout));
+        ICheckout.OrderTerms memory terms = _terms(ORDER_ID, AMOUNT);
+        uint64 checkedAt = _checkedAt();
+        bytes[2] memory checks = [
+            CheckoutSpec.sign(
+                SIGNER_KEY,
+                CheckoutSpec.receiverCheckDigest(ORDER_ID, receiver, checkedAt, otherChainId, address(checkout))
+            ),
+            CheckoutSpec.sign(
+                SIGNER_KEY, CheckoutSpec.receiverCheckDigest(ORDER_ID, receiver, checkedAt, CHAIN_ID, otherContract)
+            )
+        ];
+        for (uint256 i = 0; i < checks.length; i++) {
+            bytes memory callData = _callWith(terms, checkedAt, checks[i], viaPermit);
+            vm.prank(payer);
+            (bool ok, bytes memory err) = address(checkout).call(callData);
+            assertFalse(ok);
+            assertEq(err, abi.encodeWithSelector(ICheckout.InvalidReceiverCheckSignature.selector, ORDER_ID));
+        }
+        assertEq(checkout.paidBy(ORDER_ID), address(0));
+    }
+
+    /// The payer's pay call of `terms` with the engine's receiver check signed at `checkedAt`: through `pay` after an
+    /// exact approval, or through `payWithPermit` with the payer's permit.
+    function _callAt(ICheckout.OrderTerms memory terms, uint64 checkedAt, bool viaPermit)
+        private
+        returns (bytes memory)
+    {
+        return _callWith(terms, checkedAt, _signReceiverCheck(terms, checkedAt), viaPermit);
+    }
+
+    function _callWith(ICheckout.OrderTerms memory terms, uint64 checkedAt, bytes memory receiverCheck, bool viaPermit)
+        private
+        returns (bytes memory)
+    {
+        bytes memory signature = _signOrder(terms);
+        if (viaPermit) {
+            (uint8 v, bytes32 r, bytes32 s) = _signPermit(payerKey, terms);
+            return abi.encodeCall(ICheckout.payWithPermit, (terms, signature, checkedAt, receiverCheck, v, r, s));
+        }
+        _approve(payer, terms.amount);
+        return abi.encodeCall(ICheckout.pay, (terms, signature, checkedAt, receiverCheck));
     }
 }

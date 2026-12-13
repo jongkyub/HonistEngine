@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
 
-import { ANSWER_TIME_LIMIT_MILLISECONDS, EXECUTION_REVERTED, NodeError, REVERTED, nodeBatch } from "../rpc.mjs";
+import { ANSWER_TIME_LIMIT_MILLISECONDS, EXECUTION_REVERTED, NodeError, Reverted, nodeBatch } from "../rpc.mjs";
 
 const NODE = "https://node.example/rpc";
 const CALLS = [
@@ -103,9 +103,12 @@ test("a node that never answers fails the batch at the time limit", async () => 
 const MAY_REVERT = [CALLS[0], { ...CALLS[1], mayRevert: true }];
 const reverted = (code) => ({ id: 1, error: { code, message: "execution reverted", data: "0x12345678" } });
 
-test("a revert of a call that may revert stands in its place and fails nothing", async () => {
+test("a revert of a call that may revert stands in its place with its data and fails nothing", async () => {
   answering(HTTP_OK, [{ id: 0, result: "0xaa" }, reverted(EXECUTION_REVERTED)]);
-  assert.deepEqual(await nodeBatch(NODE, MAY_REVERT), ["0xaa", REVERTED]);
+  assert.deepEqual(await nodeBatch(NODE, MAY_REVERT), ["0xaa", new Reverted("0x12345678")]);
+  // A revert with no data stands in as "0x".
+  answering(HTTP_OK, [{ id: 0, result: "0xaa" }, { id: 1, error: { code: EXECUTION_REVERTED, message: "execution reverted" } }]);
+  assert.deepEqual(await nodeBatch(NODE, MAY_REVERT), ["0xaa", new Reverted("0x")]);
   // The mark stays on the page's side: the node gets the call as it is.
   assert.deepEqual(JSON.parse(sent[0].init.body)[1], { jsonrpc: "2.0", id: 1, method: "eth_call", params: CALLS[1].params });
   answering(HTTP_OK, [{ id: 0, result: "0xaa" }, { id: 1, result: "0x" }]);

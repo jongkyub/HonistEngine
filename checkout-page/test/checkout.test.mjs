@@ -1,41 +1,60 @@
 // The page's decisions with a stand-in wallet, engine, node, and clock: which way it pays for each
 // capability answer and error of EIP-5792, EIP-2612, and EIP-1193, the checks before each request
-// that spends and what stands in a payment's way, the waits after a request, and which wallet
+// that spends and what stands in a payment's way, the receiver check each payment carries and the
+// page's window on it, the time left to confirm, the waits after a request, and which wallet
 // requests the page may send for an order.
 
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { AbiError, approveData, parseChainId, payData, payWithPermitData, quantity, reads as readCalls } from "../abi.mjs";
+import {
+  AbiError,
+  CHECKOUT_ERRORS,
+  approveData,
+  parseChainId,
+  payData,
+  payWithPermitData,
+  quantity,
+  reads as readCalls,
+  selector,
+} from "../abi.mjs";
 import {
   APPROVAL_POLL_MILLISECONDS,
   APPROVAL_WAIT_MILLISECONDS,
   ApprovalFailed,
   ApprovalMissing,
   CHAIN_UNANSWERED,
+  CONFIRM_MARGIN_SECONDS,
   MaybeSent,
   ON_CHAIN,
   PAYMENT_REVERTS,
+  RECEIVER_CHECK_WINDOW,
   RequestRefused,
+  SIGNING_KEY_ROTATED,
   Stopped,
   allowedRequest,
   atomicReady,
   batchRequest,
+  callsCheckout,
   checkCalls,
   checkedWallet,
+  confirmEnd,
   failureWatch,
   obstacle,
   paidOnChain,
   parseOrder,
+  parseReceiver,
   payOrder,
   paymentCalls,
+  secondsLeft,
   spendCheck,
   splitSignature,
+  timeLeftText,
   waitForApproval,
 } from "../checkout.mjs";
 import { domainSeparator, permitTypedData } from "../eip712.mjs";
-import { NodeError, REVERTED } from "../rpc.mjs";
+import { NodeError, Reverted } from "../rpc.mjs";
 
 const vectors = JSON.parse(readFileSync(new URL("../../test-vectors/checkout.json", import.meta.url)));
 const pageVectors = JSON.parse(readFileSync(new URL("../../test-vectors/checkout-page.json", import.meta.url)));
@@ -98,7 +117,7 @@ const readsOk = {
   name: TOKEN_NAME,
   version: TOKEN_VERSION,
   separator: SEPARATOR,
-  reverts: false,
+  revert: null,
 };
 const domainDiffers = { ...readsOk, separator: `0x${"cd".repeat(32)}` };
 
@@ -133,16 +152,26 @@ function standInWallet(log, answers) {
   };
 }
 
+/** The receiver check of the vectors for the order (`amount_one_at_deadline`), which the vectors'
+ * page calls carry. */
+const vectorCheck = vectors.receiver_checks.find((check) => check.name === pageVectors.calls[0].receiver_check);
+const RECEIVER_CHECK = { checkedAt: BigInt(vectorCheck.checked_at), signature: vectorCheck.signature };
+
 const CHECK = "check";
 
-/** A check that records itself in `log` with the request it guards and answers by `verdict`: the
- * reads to return, or a Stopped to throw. */
-function standInCheck(log, verdict) {
-  return async (request = null) => {
+/** A check that builds the request it guards with the receiver check `checks(n)` of its n-th
+ * engine answer (from 0), records itself in `log` with that request, and answers by `verdict`:
+ * the reads to return, or a Stopped to throw. */
+function standInCheck(log, verdict, checks = () => RECEIVER_CHECK) {
+  let answers = 0;
+  return async (build = null) => {
+    const receiverCheck = checks(answers);
+    answers += 1;
+    const request = build === null ? null : build(receiverCheck);
     log.push({ method: CHECK, params: request });
     const answer = verdict(request);
     if (answer instanceof Error) throw answer;
-    return answer;
+    return { reads: answer, request, window: null };
   };
 }
 
@@ -159,6 +188,7 @@ async function pay({
   answers = {},
   reads = readsOk,
   verdict = () => reads,
+  checks,
   approval = async () => {},
   wallet = standInWallet,
   timeLimit = never,
@@ -170,7 +200,7 @@ async function pay({
     order,
     payer: PAYER,
     wallet: wallet(log, answersWith(answers)),
-    check: standInCheck(log, verdict),
+    check: standInCheck(log, verdict, checks),
     waitForApproval: async (hash) => {
       approvals.push(hash);
       await approval(hash);
@@ -183,7 +213,7 @@ async function pay({
 
 const send = (to, data) => ({ method: "eth_sendTransaction", params: [{ from: PAYER, to, data }] });
 const capabilities = { method: "wallet_getCapabilities", params: [PAYER, [CHAIN]] };
-const batch = { method: "wallet_sendCalls", params: [batchRequest(order, PAYER)] };
+const batch = { method: "wallet_sendCalls", params: [batchRequest(order, PAYER, RECEIVER_CHECK)] };
 const permitSignature = (nonce = readsOk.nonce) => ({
   method: "eth_signTypedData_v4",
   params: [
@@ -203,14 +233,14 @@ const permitSignature = (nonce = readsOk.nonce) => ({
     ),
   ],
 });
-const payWithPermit = send(order.checkout, payWithPermitData(terms, order.signature, PERMIT));
+const payWithPermit = send(order.checkout, payWithPermitData(terms, order.signature, RECEIVER_CHECK, PERMIT));
 const approve = send(order.token, approveData(order.checkout, order.amount));
-const payCall = send(order.checkout, payData(terms, order.signature));
+const payCall = send(order.checkout, payData(terms, order.signature, RECEIVER_CHECK));
 const checkBefore = (request = null) => ({ method: CHECK, params: request });
 const click = [checkBefore(), capabilities];
 
 test("the batch request carries the exact approval and the payment, atomically, with no ETH", () => {
-  assert.deepEqual(batchRequest(order, PAYER), {
+  assert.deepEqual(batchRequest(order, PAYER, RECEIVER_CHECK), {
     version: "2.0.0",
     chainId: CHAIN,
     from: PAYER,
@@ -312,6 +342,19 @@ test("the permit is signed over the domain and nonce of the newest check", async
   assert.equal(typed.domain.version, "3");
 });
 
+test("each payment request carries the check of the engine's answer fetched right before it", async () => {
+  // The engine's n-th answer (from 0) holds a check dated n seconds after the vectors' check.
+  const checks = (index) => ({ checkedAt: RECEIVER_CHECK.checkedAt + BigInt(index), signature: RECEIVER_CHECK.signature });
+  // The pay click's check is answer 0; the batch's, payWithPermit's, and the approval's are 1; pay's is 2.
+  const batchWay = await pay({ checks });
+  assert.deepEqual(batchWay.requests.at(-1).params, [batchRequest(order, PAYER, checks(1))]);
+  const permitWay = await pay({ answers: unsupported, checks });
+  assert.equal(permitWay.requests.at(-1).params[0].data, payWithPermitData(terms, order.signature, checks(1), PERMIT));
+  const approvalWay = await pay({ answers: unsupported, reads: domainDiffers, checks });
+  assert.equal(approvalWay.requests.at(-1).params[0].data, payData(terms, order.signature, checks(2)));
+  assert.notEqual(checks(1).checkedAt, checks(2).checkedAt);
+});
+
 test("a domain that differs from the token's leads to exact approval, checked before each request", async () => {
   const { result, requests, approvals } = await pay({ answers: unsupported, reads: domainDiffers });
   assert.equal(result.method, "approval");
@@ -357,6 +400,28 @@ test("a payWithPermit the node's run shows reverting leads to exact approval", a
   assert.equal(result.method, "approval");
   assert.deepEqual(requests, [...click, permitSignature(), checkBefore(payWithPermit), ...approvalTail]);
 });
+
+/** Revert data of the checkout contract's error `signature`, with one word of arguments. */
+const revertOf = (signature) => `${selector(signature)}${"00".repeat(32)}`;
+
+for (const signature of CHECKOUT_ERRORS) {
+  const name = signature.split("(")[0];
+  const goesOn = name === "PermitFailed";
+  test(`a payWithPermit the node's run shows reverting with the checkout's ${name} ${goesOn ? "leads to exact approval" : "stops with no approval request"}`, async () => {
+    const reason = name === "ReceiverCheckOutsideWindow" ? RECEIVER_CHECK_WINDOW : PAYMENT_REVERTS;
+    const verdict = (request) =>
+      request?.params?.[0]?.data === payWithPermit.params[0].data ? new Stopped(reason, name) : readsOk;
+    const { result, requests } = await pay({ answers: unsupported, verdict });
+    if (goesOn) {
+      assert.equal(result.method, "approval");
+      assert.deepEqual(requests, [...click, permitSignature(), checkBefore(payWithPermit), ...approvalTail]);
+    } else {
+      assert.equal(result.error.reason, reason);
+      assert.deepEqual(requests, [...click, permitSignature(), checkBefore(payWithPermit)]);
+      assert.ok(!requests.some((request) => JSON.stringify(request) === JSON.stringify(approve)), "an approval request");
+    }
+  });
+}
 
 test("a pay the node's run shows reverting reaches no wallet", async () => {
   const verdict = (request) =>
@@ -511,7 +576,7 @@ test("each read that stands in the way is named, a payment on the chain first, a
   assert.equal(obstacle(order, readsOk), null);
   const cases = [
     [{ paidBy: PAYER }, ON_CHAIN],
-    [{ paidBy: PAYER, retired: true, blockTime: order.deadline, reverts: true }, ON_CHAIN],
+    [{ paidBy: PAYER, retired: true, blockTime: order.deadline, revert: "0x" }, ON_CHAIN],
     [{ retired: true }, "retired"],
     [{ paused: true }, "paused"],
     [{ payerBlacklisted: true }, "payer_blacklisted"],
@@ -520,8 +585,12 @@ test("each read that stands in the way is named, a payment on the chain first, a
     [{ balance: order.amount - 1n }, "balance"],
     [{ blockTime: order.deadline }, "deadline"],
     [{ blockTime: order.deadline + 1n }, "deadline"],
-    [{ reverts: true }, PAYMENT_REVERTS],
-    [{ reverts: true, blockTime: order.deadline }, "deadline"],
+    [{ revert: "0x" }, PAYMENT_REVERTS],
+    [{ revert: "0x" }, PAYMENT_REVERTS],
+    [{ revert: revertOf("Error(string)") }, PAYMENT_REVERTS],
+    [{ revert: revertOf("ReceiverCheckOutsideWindow(bytes16,uint64,uint256)") }, RECEIVER_CHECK_WINDOW],
+    [{ revert: revertOf("InvalidReceiverCheckSignature(bytes16)") }, PAYMENT_REVERTS],
+    [{ revert: "0x", blockTime: order.deadline }, "deadline"],
   ];
   for (const [change, reason] of cases) {
     assert.equal(obstacle(order, { ...readsOk, ...change }), reason, JSON.stringify(change, (_, v) => String(v)));
@@ -565,32 +634,49 @@ function nodeAnswers(reads, run) {
   return run === undefined ? answers : [...answers, run];
 }
 
-/** `spendCheck` against a stand-in engine (`current`: a boolean, an Error for no answer, or a
- * promise of one), node (`reads`, the payment's run, an Error, or a promise to wait for first),
- * wallet on `chain` (or the wallet's error, or a promise of its answer), and clock (`timeLimit`).
+/** A receiver check dated `age` seconds before the newest block's time of `readsOk`. */
+const checkAged = (age, signature = SIGNATURE_65) => ({ checkedAt: readsOk.blockTime - age, signature });
+/** The engine's receiver answers: current with a check 10 seconds old, and changed. */
+const CURRENT = { current: true, check: checkAged(10n) };
+const CHANGED = { current: false, check: null };
+/** The engine's refusal of an order whose checkout contract names another signing key. */
+const KEY_ROTATED = { check: null, keyRotated: true };
+/** The browser's two clocks of `check`'s stand-in when the node answers, in milliseconds: 5 seconds
+ * of the monotonic clock, and 2026-12-13 00:00:00 UTC on the wall clock. */
+const READ_AT = { monotonic: 5_000, wall: 1_765_584_000_000 };
+
+/** `spendCheck` against a stand-in engine (`receiver`: a parsed receiver answer, an Error for no
+ * answer, a promise of one, or a function of the answer's index from 0 that gives one), node
+ * (`reads`, the payment's run, an Error, or a promise to wait for first), wallet on `chain` (or
+ * the wallet's error, or a promise of its answer), and clocks (`timeLimit`, and `now` at READ_AT).
  * Every request lands in `log`. */
-function check({ payer = PAYER, current = true, reads = readsOk, run, node, chain = CHAIN, timeLimit = never } = {}) {
+function check({ payer = PAYER, receiver = CURRENT, reads = readsOk, run, node, chain = CHAIN, timeLimit = never } = {}) {
   const log = [];
+  let answers = 0;
   const fn = spendCheck({
     order,
     payer,
     wallet: standInWallet(log, { eth_chainId: chain }),
-    receiverCurrent: async () => {
+    receiverAnswer: async () => {
       log.push({ method: "engine" });
-      const answer = await current;
+      const answer = await (typeof receiver === "function" ? receiver(answers) : receiver);
+      answers += 1;
       if (answer instanceof Error) throw answer;
       return answer;
     },
     readNode: async (calls) => {
-      log.push({ method: "node", params: calls.map((call) => call.method) });
+      log.push({ method: "node", params: calls.map((call) => call.method), calls });
       if (node instanceof Error) throw node;
       await node;
       return nodeAnswers(reads, calls.length > nodeAnswers(reads).length ? (run ?? "0x") : undefined);
     },
     timeLimit,
+    now: () => READ_AT,
   });
   return { log, fn };
 }
+/** `log` without the calls the node was sent. */
+const named = (log) => log.map(({ calls, ...request }) => request);
 
 const stopsWith = async (promise) => promise.then(() => null, (error) => (error instanceof Stopped ? error.reason : error));
 const CHECK_BATCH = checkCalls(order, PAYER, null).map((call) => call.method);
@@ -600,19 +686,169 @@ const allThree = [...engineAndNode, chainId];
 
 test("a check that finds nothing in the way asks the engine, the node, and the wallet's chain", async () => {
   const { log, fn } = check();
-  assert.deepEqual(await fn(), readsOk);
-  assert.deepEqual(log, allThree);
+  // The order's deadline is one second after the newest block, before the check's end 110
+  // seconds after it, so the deadline ends the time to confirm.
+  assert.deepEqual(await fn(), {
+    reads: readsOk,
+    request: null,
+    window: { end: order.deadline, blockTime: readsOk.blockTime, readAt: READ_AT },
+  });
+  assert.deepEqual(named(log), allThree);
 });
 
-test("the wallet's chain is asked before the engine and the node answer", async () => {
-  let answer;
-  const answered = new Promise((resolve) => (answer = resolve));
-  const { log, fn } = check({ current: answered.then(() => true), node: answered });
+test("the engine is asked first, then the node and the wallet's chain at once", async () => {
+  let answerEngine;
+  const engineAnswered = new Promise((resolve) => (answerEngine = resolve));
+  let answerNode;
+  const nodeAnswered = new Promise((resolve) => (answerNode = resolve));
+  const { log, fn } = check({ receiver: engineAnswered.then(() => CURRENT), node: nodeAnswered });
   const checked = fn();
   assert.equal(await settledNow(checked), PENDING);
-  assert.deepEqual(log, allThree, "the wallet's chain waits for the engine's and the node's answers");
-  answer();
-  assert.deepEqual(await checked, readsOk);
+  assert.deepEqual(named(log), [{ method: "engine" }], "the node and the wallet's chain wait for the engine's answer");
+  answerEngine();
+  assert.equal(await settledNow(checked), PENDING);
+  assert.deepEqual(named(log), allThree, "the wallet's chain waits for the node's answer");
+  answerNode();
+  assert.deepEqual((await checked).reads, readsOk);
+});
+
+test("each request is built with the check of the engine's answer fetched right before it", async () => {
+  // A newest block 1,000 seconds before the deadline, so each check's own end ends the time to
+  // confirm.
+  const reads = { ...readsOk, blockTime: order.deadline - 1_000n };
+  const first = { checkedAt: reads.blockTime - 5n, signature: `0x${"aa".repeat(65)}` };
+  const second = { checkedAt: reads.blockTime - 6n, signature: `0x${"bb".repeat(65)}` };
+  const { log, fn } = check({ reads, receiver: (index) => ({ current: true, check: [first, second][index] }) });
+  const built = [];
+  const build = (receiverCheck) => {
+    built.push(receiverCheck);
+    return send(order.checkout, payData(terms, order.signature, receiverCheck));
+  };
+  const one = await fn(build);
+  const two = await fn(build);
+  assert.deepEqual(built, [first, second]);
+  assert.equal(one.request.params[0].data, payData(terms, order.signature, first));
+  assert.equal(two.request.params[0].data, payData(terms, order.signature, second));
+  // The node runs the same request the wallet gets.
+  const runs = log.filter((request) => request.method === "node").map((request) => request.calls.at(-1).params[0].data);
+  assert.deepEqual(runs, [one.request.params[0].data, two.request.params[0].data]);
+  // 120 - 5 = 115 and 120 - 6 = 114 seconds after the newest block.
+  assert.deepEqual([one.window.end, two.window.end], [reads.blockTime + 115n, reads.blockTime + 114n]);
+});
+
+test("a receiver that is not current builds no request, and the node runs none", async () => {
+  const { log, fn } = check({ receiver: CHANGED });
+  let built = false;
+  assert.equal(
+    await stopsWith(
+      fn(() => {
+        built = true;
+        return payCall;
+      }),
+    ),
+    "receiver_changed",
+  );
+  assert.equal(built, false);
+  assert.deepEqual(named(log), allThree);
+});
+
+// The page's window on the check: the newest block's time minus `checkedAt` from 0 to 40 seconds.
+for (const [age, reason] of [
+  [41n, RECEIVER_CHECK_WINDOW],
+  [40n, null],
+  [10n, null],
+  [0n, null],
+  [-1n, RECEIVER_CHECK_WINDOW],
+]) {
+  test(`a receiver check ${age} seconds old ${reason === null ? "passes" : "stops"} the check, at the pay click and before a payment`, async () => {
+    for (const build of [null, () => payCall]) {
+      const { fn } = check({ receiver: { current: true, check: checkAged(age) } });
+      assert.equal(await stopsWith(fn(build)), reason, String(build));
+    }
+  });
+}
+
+test("a receiver check outside the window stops after the node's and the engine's reasons, before the wallet's chain", async () => {
+  const outside = { current: true, check: checkAged(41n) };
+  assert.equal(await stopsWith(check({ receiver: outside, reads: { ...readsOk, paidBy: PAYER } }).fn()), ON_CHAIN);
+  assert.equal(await stopsWith(check({ receiver: outside, chain: "0x1" }).fn()), RECEIVER_CHECK_WINDOW);
+  assert.equal(await stopsWith(check({ receiver: outside, chain: walletError(4900) }).fn()), RECEIVER_CHECK_WINDOW);
+});
+
+test("the engine's receiver answer parses, and a current receiver with no well-formed check is an engine that does not answer", async () => {
+  const signature = `0x${"ab".repeat(65)}`;
+  assert.deepEqual(parseReceiver({ receiver_current: false }), CHANGED);
+  assert.deepEqual(parseReceiver({ receiver_current: true, receiver_check: { checked_at: "1700000000", signature } }), {
+    current: true,
+    check: { checkedAt: 1_700_000_000n, signature },
+  });
+  // The largest uint64, 2^64 - 1, and a signature in capital letters, read in small ones.
+  assert.deepEqual(
+    parseReceiver({ receiver_current: true, receiver_check: { checked_at: "18446744073709551615", signature: signature.toUpperCase().replace("0X", "0x") } }),
+    { current: true, check: { checkedAt: 18_446_744_073_709_551_615n, signature } },
+  );
+  for (const malformed of [
+    {},
+    { receiver_current: "true" },
+    { receiver_current: true },
+    { receiver_current: true, receiver_check: null },
+    { receiver_current: true, receiver_check: { checked_at: "1700000000" } },
+    { receiver_current: true, receiver_check: { checked_at: "1700000000", signature: `0x${"ab".repeat(64)}` } },
+    { receiver_current: true, receiver_check: { checked_at: "1700000000", signature: `0x${"ab".repeat(66)}` } },
+    { receiver_current: true, receiver_check: { checked_at: "1700000000", signature: `0x${"zz".repeat(65)}` } },
+    { receiver_current: true, receiver_check: { checked_at: "1700000000", signature: "ab".repeat(65) } },
+    { receiver_current: true, receiver_check: { checked_at: 1_700_000_000, signature } },
+    { receiver_current: true, receiver_check: { checked_at: "1.7e9", signature } },
+    { receiver_current: true, receiver_check: { checked_at: "-1", signature } },
+    { receiver_current: true, receiver_check: { checked_at: "", signature } },
+    // 2^64, one above the largest uint64.
+    { receiver_current: true, receiver_check: { checked_at: "18446744073709551616", signature } },
+  ]) {
+    assert.throws(() => parseReceiver(malformed), JSON.stringify(malformed));
+  }
+});
+
+test("the engine's 409 refusal for a checkout contract of another signing key parses as such, and no other code does", () => {
+  assert.deepEqual(parseReceiver({ code: "signing_key_rotated", message: "the engine no longer holds the signing key" }), KEY_ROTATED);
+  for (const other of [{ code: "order_not_found" }, { code: "SIGNING_KEY_ROTATED" }, { code: "signer_failed" }]) {
+    assert.throws(() => parseReceiver(other), JSON.stringify(other));
+  }
+});
+
+test("a checkout contract of another signing key stops the check at the pay click and before a payment, and builds no request", async () => {
+  for (const build of [null, () => payCall]) {
+    const { log, fn } = check({ receiver: KEY_ROTATED, chain: "0x1" });
+    let built = false;
+    const stopped = await stopsWith(
+      fn(
+        build === null
+          ? null
+          : () => {
+              built = true;
+              return build();
+            },
+      ),
+    );
+    assert.equal(stopped, SIGNING_KEY_ROTATED, String(build));
+    assert.equal(built, false);
+    assert.deepEqual(named(log), allThree);
+  }
+  // The chain's own answers still come first: an order already paid, a passed deadline.
+  assert.equal(await stopsWith(check({ receiver: KEY_ROTATED, reads: { ...readsOk, paidBy: PAYER } }).fn()), ON_CHAIN);
+  assert.equal(await stopsWith(check({ receiver: KEY_ROTATED, reads: { ...readsOk, blockTime: order.deadline } }).fn()), "deadline");
+});
+
+test("a payment of an order whose checkout contract names another signing key asks the wallet nothing after the pay click", async () => {
+  const { result, requests } = await pay({ verdict: () => new Stopped(SIGNING_KEY_ROTATED) });
+  assert.equal(result.error.reason, SIGNING_KEY_ROTATED);
+  assert.deepEqual(requests, [checkBefore()]);
+});
+
+test("a malformed receiver check stops the check as an engine that does not answer, and builds no request", async () => {
+  const { log, fn } = check({ receiver: new Error("a receiver check whose signature is not 65 bytes") });
+  assert.equal(await stopsWith(fn(() => payCall)), "engine_unreachable");
+  assert.deepEqual(named(log), allThree);
+  assert.equal(log[1].calls.length, 13, "the node ran a payment");
 });
 
 test("a wallet that does not answer its chain within the time limit stops the check, after the engine answered", async () => {
@@ -625,14 +861,14 @@ test("a wallet that does not answer its chain within the time limit stops the ch
   assert.equal(await settledNow(checked), PENDING);
   timeUp();
   assert.equal(await settledNow(checked), CHAIN_UNANSWERED);
-  assert.deepEqual(log, allThree);
+  assert.deepEqual(named(log), allThree);
 });
 
 test("the wallet's error at its chain stops the check as it is, after the node's and the engine's reasons", async () => {
   const error = walletError(4900);
   assert.equal(await stopsWith(check({ chain: error }).fn()), error);
-  assert.equal(await stopsWith(check({ chain: error, current: false }).fn()), "receiver_changed");
-  assert.equal(await stopsWith(check({ chain: never(), current: false, timeLimit: timeIsUp }).fn()), "receiver_changed");
+  assert.equal(await stopsWith(check({ chain: error, receiver: CHANGED }).fn()), "receiver_changed");
+  assert.equal(await stopsWith(check({ chain: never(), receiver: CHANGED, timeLimit: timeIsUp }).fn()), "receiver_changed");
 });
 
 test("a payer that is the order's receiver is stopped with no request at all", async () => {
@@ -642,37 +878,37 @@ test("a payer that is the order's receiver is stopped with no request at all", a
 });
 
 test("an order the chain holds as paid outranks every answer of the engine", async () => {
-  for (const current of [false, true, new Error("no answer")]) {
-    const { log, fn } = check({ current, reads: { ...readsOk, paidBy: PAYER } });
-    assert.equal(await stopsWith(fn()), ON_CHAIN, String(current));
-    assert.deepEqual(log, allThree);
+  for (const receiver of [CHANGED, CURRENT, new Error("no answer")]) {
+    const { log, fn } = check({ receiver, reads: { ...readsOk, paidBy: PAYER } });
+    assert.equal(await stopsWith(fn()), ON_CHAIN, String(receiver));
+    assert.deepEqual(named(log), allThree);
   }
 });
 
 for (const [why, setup, reason] of [
-  ["a receiver that is no longer current", { current: false }, "receiver_changed"],
-  ["an engine that does not answer", { current: new Error("no answer") }, "engine_unreachable"],
-  ["a node that does not answer, whatever the engine says", { current: false, node: new NodeError("down") }, "node_unreachable"],
+  ["a receiver that is no longer current", { receiver: CHANGED }, "receiver_changed"],
+  ["an engine that does not answer", { receiver: new Error("no answer") }, "engine_unreachable"],
+  ["a node that does not answer, whatever the engine says", { receiver: CHANGED, node: new NodeError("down") }, "node_unreachable"],
   ["a node answer that does not decode", { reads: { ...readsOk, separator: "0x12" } }, "node_unreachable"],
-  ["a deadline passed, before a changed receiver", { current: false, reads: { ...readsOk, blockTime: order.deadline } }, "deadline"],
+  ["a deadline passed, before a changed receiver", { receiver: CHANGED, reads: { ...readsOk, blockTime: order.deadline } }, "deadline"],
 ]) {
   test(`${why} stops the check before the wallet's chain counts`, async () => {
     const { log, fn } = check({ ...setup, chain: "0x1" });
     assert.equal(await stopsWith(fn()), reason);
-    assert.deepEqual(log, allThree);
+    assert.deepEqual(named(log), allThree);
   });
 }
 
 test("a wallet on another chain stops the check last", async () => {
   const { log, fn } = check({ chain: "0x1" });
   assert.equal(await stopsWith(fn()), "wrong_chain");
-  assert.deepEqual(log, allThree);
+  assert.deepEqual(named(log), allThree);
 });
 
 test("the wallet's chain id is read as a number, with leading zeros or none, and in any letter case", async () => {
   for (const chain of [CHAIN, "0x014a34", "0x00014A34"]) {
     const { fn } = check({ chain });
-    assert.deepEqual(await fn(), readsOk, chain);
+    assert.deepEqual((await fn()).reads, readsOk, chain);
   }
   // Chain 1, and chain 0x114a34, whose digits end in the order's chain's digits.
   for (const chain of ["0x01", "0x0114a34", "0x00"]) {
@@ -693,11 +929,17 @@ test("the node runs a payment from the payer before the wallet is asked, and its
       mayRevert: true,
     });
     assert.deepEqual(calls.slice(0, -1), checkCalls(order, PAYER, null));
-    const { fn } = check({ run: REVERTED });
-    assert.equal(await stopsWith(fn(payment)), PAYMENT_REVERTS);
+    const { fn } = check({ run: new Reverted("0x") });
+    assert.equal(await stopsWith(fn(() => payment)), PAYMENT_REVERTS);
     const { fn: passes } = check({ run: "0x" });
-    assert.deepEqual(await passes(payment), readsOk);
+    assert.deepEqual((await passes(() => payment)).reads, readsOk);
   }
+  // A revert with the checkout's own error names it on the Stopped.
+  const { fn: named } = check({ run: new Reverted(revertOf("InvalidSignature(bytes16)")) });
+  const stopped = await named(() => payCall).catch((error) => error);
+  assert.deepEqual([stopped.reason, stopped.contractError], [PAYMENT_REVERTS, "InvalidSignature"]);
+  const { fn: window } = check({ run: new Reverted(revertOf("ReceiverCheckOutsideWindow(bytes16,uint64,uint256)")) });
+  assert.equal(await stopsWith(window(() => payCall)), RECEIVER_CHECK_WINDOW);
   // Nothing else is run: the approval and the batch go to the wallet as they are.
   for (const request of [approve, batch, null]) {
     assert.deepEqual(checkCalls(order, PAYER, request), checkCalls(order, PAYER, null));
@@ -940,14 +1182,14 @@ test("the engine's answer parses, and a malformed one does not", () => {
 });
 
 test("the wallet may be asked only what the signed order names", () => {
-  const allowed = (method, params, payer = PAYER) => allowedRequest(method, params, order, payer);
+  const allowed = (method, params, payer = PAYER) => allowedRequest(method, params, order, { payer, check: RECEIVER_CHECK });
   for (const request of [batch, permitSignature(), payWithPermit, approve, payCall, capabilities]) {
     assert.equal(allowed(request.method, request.params), true, request.method);
   }
   assert.equal(allowed("eth_requestAccounts", [], null), true);
   assert.equal(allowed("eth_chainId", [], null), true);
   assert.equal(allowed("wallet_switchEthereumChain", [{ chainId: CHAIN }], null), true);
-  assert.equal(allowedRequest("wallet_getCallsStatus", ["0xabc"], order, PAYER, "0xabc"), true);
+  assert.equal(allowedRequest("wallet_getCallsStatus", ["0xabc"], order, { payer: PAYER, batchId: "0xabc" }), true);
 
   const other = "0x000000000000000000000000000000000000dead";
   const refused = [
@@ -956,11 +1198,11 @@ test("the wallet may be asked only what the signed order names", () => {
     ["a transaction that carries ETH", { method: "eth_sendTransaction", params: [{ ...payCall.params[0], value: "0x1" }] }],
     ["a transaction from another account", { method: "eth_sendTransaction", params: [{ ...payCall.params[0], from: other }] }],
     ["a transaction to another contract", send(other, payCall.params[0].data)],
-    ["a payment with other terms", send(order.checkout, payData({ ...terms, amount: terms.amount + 1n }, order.signature))],
-    ["a payment with another signature", send(order.checkout, payData(terms, SIGNATURE_65))],
+    ["a payment with other terms", send(order.checkout, payData({ ...terms, amount: terms.amount + 1n }, order.signature, RECEIVER_CHECK))],
+    ["a payment with another signature", send(order.checkout, payData(terms, SIGNATURE_65, RECEIVER_CHECK))],
     [
       "a permit payment with other terms",
-      send(order.checkout, payWithPermitData({ ...terms, receiver: other }, order.signature, PERMIT)),
+      send(order.checkout, payWithPermitData({ ...terms, receiver: other }, order.signature, RECEIVER_CHECK, PERMIT)),
     ],
     ["a batch without atomicRequired", { method: "wallet_sendCalls", params: [{ ...batch.params[0], atomicRequired: false }] }],
     ["a batch on another chain", { method: "wallet_sendCalls", params: [{ ...batch.params[0], chainId: "0x1" }] }],
@@ -983,13 +1225,135 @@ test("the wallet may be asked only what the signed order names", () => {
     assert.equal(allowed(request.method, request.params), false, why);
   }
   assert.equal(allowed(batch.method, batch.params, null), false, "a batch before the wallet named an account");
-  assert.equal(allowedRequest("wallet_getCallsStatus", ["0xdef"], order, PAYER, "0xabc"), false, "another batch's status");
+  assert.equal(allowedRequest("wallet_getCallsStatus", ["0xdef"], order, { payer: PAYER, batchId: "0xabc" }), false, "another batch's status");
+});
+
+test("the wallet's guard lets a payment carry only the check of the engine's most recent answer", () => {
+  const earlier = { checkedAt: RECEIVER_CHECK.checkedAt - 1n, signature: RECEIVER_CHECK.signature };
+  const otherSignature = { checkedAt: RECEIVER_CHECK.checkedAt, signature: `0x${"cd".repeat(65)}` };
+  const requestsWith = (receiverCheck) => [
+    { method: "wallet_sendCalls", params: [batchRequest(order, PAYER, receiverCheck)] },
+    send(order.checkout, payWithPermitData(terms, order.signature, receiverCheck, PERMIT)),
+    send(order.checkout, payData(terms, order.signature, receiverCheck)),
+  ];
+  for (const request of requestsWith(RECEIVER_CHECK)) {
+    assert.equal(allowedRequest(request.method, request.params, order, { payer: PAYER, check: RECEIVER_CHECK }), true, request.method);
+    // An answer that held no check lets no payment go.
+    assert.equal(allowedRequest(request.method, request.params, order, { payer: PAYER, check: null }), false, request.method);
+  }
+  for (const stale of [earlier, otherSignature]) {
+    for (const request of requestsWith(stale)) {
+      assert.equal(allowedRequest(request.method, request.params, order, { payer: PAYER, check: RECEIVER_CHECK }), false, request.method);
+    }
+  }
+  // The approval and the permit signature carry no check.
+  assert.equal(allowedRequest(approve.method, approve.params, order, { payer: PAYER, check: null }), true);
+  const permit = permitSignature();
+  assert.equal(allowedRequest(permit.method, permit.params, order, { payer: PAYER, check: null }), true);
+});
+
+test("a checked wallet reads the most recent check at each request", async () => {
+  const forwarded = [];
+  const provider = { request: async (request) => forwarded.push(request.method) };
+  let latest = RECEIVER_CHECK;
+  const wallet = checkedWallet(provider, order, () => PAYER, () => latest);
+  await wallet.request(payCall.method, payCall.params);
+  latest = { checkedAt: RECEIVER_CHECK.checkedAt + 1n, signature: RECEIVER_CHECK.signature };
+  await assert.rejects(wallet.request(payCall.method, payCall.params), RequestRefused);
+  assert.deepEqual(forwarded, ["eth_sendTransaction"]);
+});
+
+test("only the batch, payWithPermit, and pay call the checkout contract", () => {
+  for (const request of [batch, payWithPermit, payCall]) {
+    assert.equal(callsCheckout(order, request), true, request.method);
+  }
+  for (const request of [approve, permitSignature(), capabilities, null]) {
+    assert.equal(callsCheckout(order, request), false, String(request?.method));
+  }
+});
+
+// A check dated 10 seconds before the newest block, which the node gave at the clocks READ_AT. The
+// check's lifetime ends 120 - 10 = 110 seconds after that block, and the time to confirm 6 seconds
+// before that: 104 seconds left at the read, one fewer each whole second after.
+const BLOCK_TIME = 1_700_000_010n;
+const CHECKED_AT = BLOCK_TIME - 10n;
+const window = { end: CHECKED_AT + 120n, blockTime: BLOCK_TIME, readAt: READ_AT };
+/** The clocks `monotonic` and `wall` milliseconds after READ_AT. */
+const after = (monotonic, wall = monotonic) => ({ monotonic: READ_AT.monotonic + monotonic, wall: READ_AT.wall + wall });
+const TIME_UP =
+  "The time to confirm this payment has run out: a confirmation now fails on chain and costs the network fee. Reject the request in your wallet, then reload this page to pay.";
+
+test("the time to confirm ends at the earlier of the check's end and the order's deadline less its pay cutoff", () => {
+  // The check's end is CHECKED_AT + 120 = BLOCK_TIME + 110.
+  for (const [deadline, payCutoff, end] of [
+    [BLOCK_TIME + 1_000n, 0n, BLOCK_TIME + 110n],
+    [BLOCK_TIME + 111n, 0n, BLOCK_TIME + 110n],
+    [BLOCK_TIME + 110n, 0n, BLOCK_TIME + 110n],
+    [BLOCK_TIME + 109n, 0n, BLOCK_TIME + 109n],
+    [BLOCK_TIME + 37n, 0n, BLOCK_TIME + 37n],
+    [BLOCK_TIME + 100n, 20n, BLOCK_TIME + 80n],
+    [BLOCK_TIME + 130n, 20n, BLOCK_TIME + 110n],
+  ]) {
+    assert.equal(confirmEnd({ deadline, payCutoff }, CHECKED_AT), end, `${deadline} ${payCutoff}`);
+  }
+});
+
+test("the time left counts to 6 seconds before the end, from the newest block's time and the clocks", () => {
+  assert.equal(CONFIRM_MARGIN_SECONDS, 6);
+  for (const [since, left] of [
+    [0, 104],
+    [999, 103],
+    [1_000, 103],
+    [10_000, 94],
+    // 7, 6, and 5 seconds before the check's end.
+    [103_000, 1],
+    [103_001, 0],
+    [104_000, 0],
+    [105_000, 0],
+    [200_000, 0],
+  ]) {
+    assert.equal(secondsLeft(window, after(since)), left, String(since));
+  }
+});
+
+test("an order whose deadline comes 37 seconds after the newest block shows at most 31 seconds, never past the deadline", () => {
+  const deadline = BLOCK_TIME + 37n;
+  const deadlineWindow = { ...window, end: confirmEnd({ deadline, payCutoff: 0n }, CHECKED_AT) };
+  assert.equal(secondsLeft(deadlineWindow, after(0)), 31);
+  for (let since = 0; since <= 40_000; since += 250) {
+    const left = secondsLeft(deadlineWindow, after(since));
+    assert.equal(left, Math.max(0, Math.floor(31 - since / 1_000)), String(since));
+    // A confirmation at the end of the seconds shown, with the 6 seconds it takes to land, lands
+    // by the deadline.
+    if (left > 0) {
+      assert.ok(Number(BLOCK_TIME) + since / 1_000 + left + CONFIRM_MARGIN_SECONDS <= Number(deadline), String(since));
+    }
+  }
+  assert.equal(timeLeftText(secondsLeft(deadlineWindow, after(31_000))), TIME_UP);
+});
+
+test("the time left counts the larger of the two clocks' times since the read", () => {
+  // The wall clock moved 200 seconds on while the monotonic clock stood, as across a sleep: time up.
+  assert.equal(secondsLeft(window, after(0, 200_000)), 0);
+  assert.equal(timeLeftText(secondsLeft(window, after(0, 200_000))), TIME_UP);
+  assert.equal(secondsLeft(window, after(0, 50_000)), 54);
+  // The wall clock set back 200 seconds changes nothing: the monotonic clock counts.
+  assert.equal(secondsLeft(window, after(10_000, -200_000)), 94);
+  assert.equal(secondsLeft(window, after(50_000, 0)), 54);
+});
+
+test("the time-left text gives the seconds, and once none are left tells the user to reject the request", () => {
+  assert.equal(timeLeftText(104), "Confirm the payment in your wallet within 104 seconds.");
+  assert.equal(timeLeftText(2), "Confirm the payment in your wallet within 2 seconds.");
+  assert.equal(timeLeftText(1), "Confirm the payment in your wallet within 1 second.");
+  assert.equal(timeLeftText(0), TIME_UP);
+  assert.equal(timeLeftText(secondsLeft(window, after(104_000))), TIME_UP);
 });
 
 test("a checked wallet never forwards a refused request", async () => {
   const forwarded = [];
   const provider = { request: async (request) => forwarded.push(request) };
-  const wallet = checkedWallet(provider, order, () => PAYER);
+  const wallet = checkedWallet(provider, order, () => PAYER, () => RECEIVER_CHECK);
   await assert.rejects(wallet.request("eth_sendTransaction", [{ from: PAYER, to: order.token, data: "0x" }]), RequestRefused);
   await wallet.request("eth_chainId", []);
   assert.deepEqual(forwarded, [{ method: "eth_chainId", params: [] }]);
@@ -1004,7 +1368,7 @@ test("a checked wallet asks a batch's status only by the id the wallet gave the 
       return request.method === "wallet_sendCalls" ? { id: "0xabc" } : { status: 100 };
     },
   };
-  const wallet = checkedWallet(provider, order, () => PAYER);
+  const wallet = checkedWallet(provider, order, () => PAYER, () => RECEIVER_CHECK);
   await assert.rejects(wallet.request("wallet_getCallsStatus", ["0xabc"]), RequestRefused);
   await wallet.request(batch.method, batch.params);
   await assert.rejects(wallet.request("wallet_getCallsStatus", ["0xdef"]), RequestRefused);

@@ -74,6 +74,10 @@ _Avoid_: 기한, expiry, TTL
 The hash of an order's terms that the engine signs and stores on the order. A payment record matches an order only when its terms give the same digest.
 _Avoid_: order hash, signature
 
+**Receiver check** (receiver 확인):
+The engine's second signature for an order, made just before a payment. It says that the order's receiver was still current at a chain time, the check time, which the engine sets 10 seconds before the newest block it has stored. The checkout contract takes a payment only with a receiver check whose check time lies at most 120 seconds before the payment's block.
+_Avoid_: receiver proof, freshness signature
+
 **Order status** (order 상태):
 Where an order stands: waiting, paid, finalized, or expired. Expired means either that the deadline passed at a safe block with no live payment record carrying the order's terms, or that the order id was used on its checkout contract with other terms. An expired order still turns paid when a matching payment record appears.
 _Avoid_: state
@@ -111,7 +115,7 @@ Said of a checkout contract that gets no new orders. The engine keeps reading it
 _Avoid_: paused, deprecated, disabled
 
 **Signing key** (서명 키):
-The engine's key that signs order terms and can flip a checkout contract's retire switch. It lives in a cloud key service by default, with an encrypted key file as the fallback.
+The engine's key that signs order terms and receiver checks, and can flip a checkout contract's retire switch. It lives in a cloud key service by default, with an encrypted key file as the fallback.
 _Avoid_: private key, admin key, owner key
 
 **Node provider** (노드 제공자):

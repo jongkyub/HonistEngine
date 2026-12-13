@@ -44,6 +44,10 @@ pub enum Refusal {
     ChainReaderBehind,
     /// The signer is for a deployment other than the checkout contract in use.
     SignerNotForContract,
+    /// The order's checkout contract names another signing address than the engine's key: the
+    /// contract was replaced along with its key, so no receiver check the engine signs passes that
+    /// contract, and the order cannot be paid.
+    SigningKeyRotated,
     SignerFailed,
     /// No payout page has this token, or its page was used or expired. Every case gets the same
     /// reply.
@@ -182,6 +186,13 @@ impl Refusal {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "signer_not_for_contract",
                 "the engine's signing key is not the key of the checkout contract in use".into(),
+            ),
+            Self::SigningKeyRotated => (
+                StatusCode::CONFLICT,
+                "signing_key_rotated",
+                "the engine no longer holds the signing key of this order's checkout contract, so \
+                 the order cannot be paid"
+                    .into(),
             ),
             Self::SignerFailed => (
                 StatusCode::SERVICE_UNAVAILABLE,

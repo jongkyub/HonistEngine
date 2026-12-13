@@ -1,6 +1,7 @@
 //! The engine's half of the checkout protocol in `contracts/src/ICheckout.sol`: the order id
-//! encoding, the terms digest and retire digest, signing, `OrderPaid` and `Retired` log decoding,
-//! and the deadline rule. `docs/checkout-contract.md` is the spec.
+//! encoding, the terms digest, the receiver check digest, and the retire digest, signing,
+//! `OrderPaid` and `Retired` log decoding, the deadline rule, and the receiver check's window.
+//! `docs/checkout-contract.md` is the spec.
 //!
 //! `sol!` reads `ICheckout.sol` itself into the private `abi` module, so field names, order, and
 //! types come from the same file solc compiles, and no other crate can build ABI values by hand.
@@ -162,6 +163,32 @@ impl Deadline {
     }
 }
 
+/// How many seconds after its `CheckedAt` the contract still takes a receiver check: the contract's
+/// `RECEIVER_CHECK_LIFETIME`.
+pub const RECEIVER_CHECK_LIFETIME_SECONDS: u64 = 120;
+
+/// The chain time at which the engine found an order's receiver still current, which a receiver
+/// check signs as `uint64 checkedAt`. The engine takes it from the newest block it stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CheckedAt(u64);
+
+impl CheckedAt {
+    pub const fn from_unix_seconds(seconds: u64) -> Self {
+        Self(seconds)
+    }
+
+    pub const fn unix_seconds(self) -> u64 {
+        self.0
+    }
+
+    /// The contract's window rule: a payment in a block with timestamp `block_time` passes the
+    /// receiver check when `checked_at <= block_time <= checked_at + RECEIVER_CHECK_LIFETIME_SECONDS`.
+    /// The subtraction runs only once `block_time >= checked_at`, so no value overflows.
+    pub const fn admits(self, block_time: u64) -> bool {
+        block_time >= self.0 && block_time - self.0 <= RECEIVER_CHECK_LIFETIME_SECONDS
+    }
+}
+
 /// The five fields the engine signs for one order and the contract checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OrderTerms {
@@ -198,6 +225,18 @@ impl CheckoutDeployment {
     /// `hashOrderTerms` returns for the same terms.
     pub fn terms_digest(&self, terms: &OrderTerms) -> B256 {
         terms.to_abi().eip712_signing_hash(&self.domain())
+    }
+
+    /// The EIP-712 digest of `ReceiverCheck{orderId, receiver, checkedAt}` for the order of `terms`,
+    /// the value the contract's `hashReceiverCheck` returns for the same three values. The order id
+    /// and the receiver come from `terms`, as the contract takes them from the terms it pays.
+    pub fn receiver_check_digest(&self, terms: &OrderTerms, checked_at: CheckedAt) -> B256 {
+        abi::ICheckout::ReceiverCheck {
+            orderId: terms.order_id.to_bytes16(),
+            receiver: terms.receiver.get(),
+            checkedAt: checked_at.unix_seconds(),
+        }
+        .eip712_signing_hash(&self.domain())
     }
 
     /// The EIP-712 digest of `Retire{checkout: contract}` that flips this contract's retire switch.

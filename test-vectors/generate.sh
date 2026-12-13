@@ -36,10 +36,13 @@ CHAIN_ID=$(input .domain.chain_id)
 CHECKOUT=$(input .domain.verifying_contract)
 ORDER_TYPE=$(input .order_terms_type)
 RETIRE_TYPE=$(input .retire_type)
+CHECK_TYPE=$(input .receiver_check_type)
+CHECK_LIFETIME=$(input .receiver_check_lifetime)
 
 DOMAIN_TYPE_HASH=$(cast keccak "$EIP712_DOMAIN_TYPE")
 ORDER_TYPE_HASH=$(cast keccak "$ORDER_TYPE")
 RETIRE_TYPE_HASH=$(cast keccak "$RETIRE_TYPE")
+CHECK_TYPE_HASH=$(cast keccak "$CHECK_TYPE")
 HASHED_NAME=$(cast keccak "$DOMAIN_NAME")
 HASHED_VERSION=$(cast keccak "$DOMAIN_VERSION")
 
@@ -51,6 +54,7 @@ parse_type() {
 DOMAIN_TYPE_JSON=$(parse_type "$EIP712_DOMAIN_TYPE")
 ORDER_TYPE_JSON=$(parse_type "$ORDER_TYPE")
 RETIRE_TYPE_JSON=$(parse_type "$RETIRE_TYPE")
+CHECK_TYPE_JSON=$(parse_type "$CHECK_TYPE")
 
 domain_separator() { # chain_id verifying_contract
     cast keccak "$(cast abi-encode 'f(bytes32,bytes32,bytes32,uint256,address)' \
@@ -61,6 +65,9 @@ order_struct_hash() { # order_id token amount receiver deadline
 }
 retire_struct_hash() { # checkout
     cast keccak "$(cast abi-encode 'f(bytes32,address)' "$RETIRE_TYPE_HASH" "$1")"
+}
+receiver_check_struct_hash() { # order_id receiver checked_at
+    cast keccak "$(cast abi-encode 'f(bytes32,bytes16,address,uint64)' "$CHECK_TYPE_HASH" "$@")"
 }
 typed_digest() { # domain_separator struct_hash
     cast keccak "$(cast concat-hex "$EIP712_PREFIX" "$1" "$2")"
@@ -160,6 +167,39 @@ check_typed_data "$RETIRE_TYPE_JSON" "$CHAIN_ID" "$CHECKOUT" "$(jq -nc --arg c "
     "$RETIRE_SIGNATURE"
 RETIRED_TOPIC0=$(cast sig-event "$(input .retired_event)")
 
+# Each receiver check takes its order's id and receiver, as the contract fills them from the terms it pays.
+RECEIVER_CHECKS='[]'
+while read -r check; do
+    name=$(jq -r .name <<<"$check")
+    order=$(jq -r .order <<<"$check")
+    checked_at=$(jq -r .checked_at <<<"$check")
+    id=$(order_field "$order" order_id)
+    receiver=$(order_field "$order" receiver)
+    [ -n "$id" ] || fail "receiver check $name names no order $order"
+    struct_hash=$(receiver_check_struct_hash "$id" "$receiver" "$checked_at")
+    digest=$(typed_digest "$DOMAIN_SEPARATOR" "$struct_hash")
+    signature=$(sign_digest "$digest")
+    recovers_signer "$digest" "$signature" || fail "receiver check $name signature does not recover the signer"
+    message=$(jq -nc --arg orderId "$id" --arg receiver "$receiver" --arg checkedAt "$checked_at" \
+        '{orderId: $orderId, receiver: $receiver, checkedAt: $checkedAt}')
+    check_typed_data "$CHECK_TYPE_JSON" "$CHAIN_ID" "$CHECKOUT" "$message" "$signature"
+    RECEIVER_CHECKS=$(jq -c --arg name "$name" --arg order "$order" --arg id "$id" --arg receiver "$receiver" \
+        --arg checked_at "$checked_at" --arg struct_hash "$struct_hash" --arg digest "$digest" \
+        --arg signature "$signature" '. + [{name: $name, order: $order, order_id: $id, receiver: $receiver,
+        checked_at: $checked_at, struct_hash: $struct_hash, digest: $digest, signature: $signature}]' \
+        <<<"$RECEIVER_CHECKS")
+done < <(jq -c '.receiver_checks[]' "$INPUTS")
+
+# Block times around one check's window, with whether the contract takes the payment.
+WINDOW_CASES='[]'
+while read -r case_json; do
+    check=$(jq -r .check <<<"$case_json")
+    checked_at=$(jq -r --arg name "$check" '.[] | select(.name == $name) | .checked_at' <<<"$RECEIVER_CHECKS")
+    [ -n "$checked_at" ] || fail "window case names no receiver check $check"
+    WINDOW_CASES=$(jq -c --argjson c "$case_json" --arg checked_at "$checked_at" \
+        '. + [{check: $c.check, checked_at: $checked_at, block_time: $c.block_time, pays: $c.pays}]' <<<"$WINDOW_CASES")
+done < <(jq -c '.receiver_check_window_cases[]' "$INPUTS")
+
 # Each negative case keeps a signed order's signature but changes one input of its digest.
 NEGATIVE_CASES='[]'
 while read -r case_json; do
@@ -187,7 +227,8 @@ done < <(jq -c '.negative_cases[]' "$INPUTS")
 
 # The checkout page's call data, its token reads, its keccak256, and its permit domain, for
 # checkout-page/test, written to checkout-page.json. Each order of the inputs is paid three ways: the exact approval, the plain
-# pay call, and the permit pay call with the inputs' permit signature.
+# pay call, and the permit pay call with the inputs' permit signature. Both pay calls carry the receiver check the inputs
+# name for the order (checkout_page.receiver_checks).
 TERMS_TUPLE="(bytes16,address,uint256,address,uint64)"
 PAGE_PAYER=$(input .checkout_page.payer)
 PERMIT_V=$(input .checkout_page.permit_signature.v)
@@ -197,13 +238,19 @@ PAGE_CALLS='[]'
 while read -r name; do
     terms="($(order_field "$name" order_id),$(order_field "$name" token),$(order_field "$name" amount),$(order_field "$name" receiver),$(order_field "$name" deadline))"
     signature=$(order_field "$name" signature)
-    PAGE_CALLS=$(jq -c --arg name "$name" \
+    check=$(jq -r --arg name "$name" '.checkout_page.receiver_checks[$name]' "$INPUTS")
+    checked_at=$(jq -r --arg check "$check" '.[] | select(.name == $check) | .checked_at' <<<"$RECEIVER_CHECKS")
+    check_signature=$(jq -r --arg check "$check" '.[] | select(.name == $check) | .signature' <<<"$RECEIVER_CHECKS")
+    [ -n "$checked_at" ] || fail "the page's order $name names no receiver check $check"
+    PAGE_CALLS=$(jq -c --arg name "$name" --arg check "$check" \
         --arg approve "$(cast calldata 'approve(address,uint256)' "$CHECKOUT" "$(order_field "$name" amount)")" \
-        --arg pay "$(cast calldata "pay($TERMS_TUPLE,bytes)" "$terms" "$signature")" \
-        --arg pay_with_permit "$(cast calldata "payWithPermit($TERMS_TUPLE,bytes,uint8,bytes32,bytes32)" "$terms" \
-            "$signature" "$PERMIT_V" "$PERMIT_R" "$PERMIT_S")" \
+        --arg pay "$(cast calldata "pay($TERMS_TUPLE,bytes,uint64,bytes)" "$terms" "$signature" "$checked_at" \
+            "$check_signature")" \
+        --arg pay_with_permit "$(cast calldata "payWithPermit($TERMS_TUPLE,bytes,uint64,bytes,uint8,bytes32,bytes32)" \
+            "$terms" "$signature" "$checked_at" "$check_signature" "$PERMIT_V" "$PERMIT_R" "$PERMIT_S")" \
         --arg paid_by "$(cast calldata 'paidBy(bytes16)' "$(order_field "$name" order_id)")" \
-        '. + [{order: $name, approve: $approve, pay: $pay, pay_with_permit: $pay_with_permit, paid_by: $paid_by}]' \
+        '. + [{order: $name, receiver_check: $check, approve: $approve, pay: $pay, pay_with_permit: $pay_with_permit,
+        paid_by: $paid_by}]' \
         <<<"$PAGE_CALLS")
 done < <(jq -r '.[].name' <<<"$ORDERS")
 PAGE_READS=$(jq -n \
@@ -267,7 +314,9 @@ jq -n --arg key "$KEY" --arg signer "$SIGNER" \
     --argjson deadline_cases "$DEADLINE_CASES" --arg retire_type "$RETIRE_TYPE" \
     --arg retire_type_hash "$RETIRE_TYPE_HASH" --arg retire_struct_hash "$RETIRE_STRUCT_HASH" \
     --arg retire_digest "$RETIRE_DIGEST" --arg retire_signature "$RETIRE_SIGNATURE" \
-    --arg retired_topic0 "$RETIRED_TOPIC0" --argjson negative_cases "$NEGATIVE_CASES" '{
+    --arg retired_topic0 "$RETIRED_TOPIC0" --argjson negative_cases "$NEGATIVE_CASES" \
+    --arg check_type "$CHECK_TYPE" --arg check_type_hash "$CHECK_TYPE_HASH" --arg check_lifetime "$CHECK_LIFETIME" \
+    --argjson receiver_checks "$RECEIVER_CHECKS" --argjson window_cases "$WINDOW_CASES" '{
         signer: {private_key: $key, address: $signer},
         domain: {name: $domain_name, version: $domain_version, chain_id: $chain, verifying_contract: $checkout,
                  type: $domain_type, type_hash: $domain_type_hash, separator: $domain_separator},
@@ -279,6 +328,9 @@ jq -n --arg key "$KEY" --arg signer "$SIGNER" \
         retire: {type: $retire_type, type_hash: $retire_type_hash, checkout: $checkout,
                  struct_hash: $retire_struct_hash, digest: $retire_digest, signature: $retire_signature,
                  retired_topic0: $retired_topic0},
+        receiver_check: {type: $check_type, type_hash: $check_type_hash, lifetime: $check_lifetime},
+        receiver_checks: $receiver_checks,
+        receiver_check_window_cases: $window_cases,
         negative_cases: $negative_cases
     }' >"$TMP"
 chmod "$OUTPUT_MODE" "$TMP"

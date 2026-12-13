@@ -43,15 +43,26 @@ contract ReentrantToken is MockERC20Permit {
     ICheckout private checkout;
     ICheckout.OrderTerms private replayTerms;
     bytes private replaySignature;
+    uint64 private replayCheckedAt;
+    bytes private replayReceiverCheck;
     Hook private armedOn;
 
     bool public reentrySucceeded;
     bytes public reentryError;
 
-    function arm(ICheckout target, ICheckout.OrderTerms calldata terms, bytes calldata signature, Hook hook) external {
+    function arm(
+        ICheckout target,
+        ICheckout.OrderTerms calldata terms,
+        bytes calldata signature,
+        uint64 checkedAt,
+        bytes calldata receiverCheck,
+        Hook hook
+    ) external {
         checkout = target;
         replayTerms = terms;
         replaySignature = signature;
+        replayCheckedAt = checkedAt;
+        replayReceiverCheck = receiverCheck;
         armedOn = hook;
     }
 
@@ -71,7 +82,7 @@ contract ReentrantToken is MockERC20Permit {
     function _reenterOn(Hook hook) private {
         if (armedOn != hook) return;
         armedOn = Hook.None;
-        try checkout.pay(replayTerms, replaySignature) {
+        try checkout.pay(replayTerms, replaySignature, replayCheckedAt, replayReceiverCheck) {
             reentrySucceeded = true;
         } catch (bytes memory err) {
             reentryError = err;

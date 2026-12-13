@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::support::CHAIN;
 use crate::support::alerts::Alerts;
+use crate::support::checkout::Checkout;
 use crate::support::orders::{History, assert_message};
 use crate::support::shop::{InUse, Shop, names};
 
@@ -23,16 +24,26 @@ const STEP_MARGIN: u32 = 2;
 /// blocks, each with a payment, by a chain whose first block holds all those payments again. Its
 /// one transaction drops 100 payment records, decides 100 paid orders, and stores and applies 100
 /// new records. The whole poll, provider reads included, bounds the step's time.
+///
+/// anvil mines the replacement block one second after the block before the payments. Every payment
+/// carries a receiver check signed at that block's time, so the replayed payments pass the check
+/// in the replacement block, and the first payments pass it while the loop below mines its 100
+/// blocks within the check's 120 seconds.
 #[tokio::test]
 async fn the_slowest_recovery_step_ends_far_within_the_database_step_bound() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Checkout).await;
     let mut transactions = Vec::new();
     let mut orders = Vec::new();
+    let checked_at = Checkout::checked_at(&shop.chain.anvil).await;
     for _ in 0..MAX_BLOCKS_PER_POLL {
         let order = shop.order().await;
-        transactions.push(shop.checkout.pay_transaction(&order.terms).await);
-        shop.pay(&order).await;
+        let transaction = shop
+            .checkout
+            .pay_transaction_checked_at(&order.terms, checked_at)
+            .await;
+        Checkout::send_payment(&shop.chain.anvil, &order.terms, transaction.clone()).await;
+        transactions.push(transaction);
         orders.push(order);
     }
     shop.poll().await;
@@ -61,7 +72,11 @@ async fn a_payment_that_moved_to_a_replacement_block_moves_the_order_without_a_m
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Checkout).await;
     let order = shop.order().await;
-    let transaction = shop.checkout.pay_transaction(&order.terms).await;
+    // The receiver check of both is signed at the newest block, so the two are one transaction.
+    let transaction = shop
+        .checkout
+        .pay_transaction(&shop.chain.anvil, &order.terms)
+        .await;
     let payment = shop.pay(&order).await;
     shop.poll().await;
     let first = shop.record_of(payment.transaction).await;

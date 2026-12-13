@@ -573,14 +573,30 @@ impl TestApi {
     /// `deployment`: another server of the engine running at the same time, such as the one that
     /// takes over during a checkout contract rotation.
     pub async fn another_engine(&self, key: &str, deployment: CheckoutDeployment) -> Self {
-        self.engine_on_this_database(key, deployment, test_link_page_lifetime())
+        self.engine_on_this_database(
+            key,
+            deployment,
+            test_link_page_lifetime(),
+            PageSettings::default(),
+        )
+        .await
+    }
+
+    /// `another_engine` whose checkout page reads `page`.
+    pub async fn another_engine_with_page(
+        &self,
+        key: &str,
+        deployment: CheckoutDeployment,
+        page: PageSettings,
+    ) -> Self {
+        self.engine_on_this_database(key, deployment, test_link_page_lifetime(), page)
             .await
     }
 
     /// A second engine on this engine's database, with the signer of the checkout contract in use
     /// and `lifetime` as its link page lifetime.
     pub async fn with_link_page_lifetime(&self, lifetime: PageLifetime) -> Self {
-        self.engine_on_this_database(SIGNER_KEY, DEPLOYMENT, lifetime)
+        self.engine_on_this_database(SIGNER_KEY, DEPLOYMENT, lifetime, PageSettings::default())
             .await
     }
 
@@ -589,6 +605,7 @@ impl TestApi {
         key: &str,
         deployment: CheckoutDeployment,
         link_page_lifetime: PageLifetime,
+        page: PageSettings,
     ) -> Self {
         let (origin, server) = start_server(
             &self.db,
@@ -596,7 +613,7 @@ impl TestApi {
             no_providers(),
             Worker::Open,
             link_page_lifetime,
-            PageSettings::default(),
+            page,
         )
         .await;
         Self {

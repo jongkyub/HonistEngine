@@ -6,10 +6,14 @@ The HonistEngine checkout contract. `docs/checkout-contract.md` is its spec.
 
 Before any token call, `pay` and `payWithPermit` refuse, in this order: a retired contract, an order id already
 paid, a block time past the deadline, a zero amount, a caller who is the receiver, a receiver that is this
-contract, and a signature that is not the engine's over these terms. `payWithPermit` then refuses a failed permit
-when the caller's allowance does not cover the amount. After the transfer, both refuse the payment unless the
-receiver's balance of the token rose by exactly the order amount (`ReceivedAmountMismatch`), so a token that keeps
-a fee or moves nothing cannot leave an order marked paid. `src/Checkout.sol` lists invariants I1 to I7.
+contract, a signature that is not the engine's over these terms, a receiver check whose time lies after the block
+time or more than 120 seconds before it (`ReceiverCheckOutsideWindow`), and a receiver check that is not the
+engine's signature over this order id, this receiver, and that time (`InvalidReceiverCheckSignature`). The receiver
+check is a second engine signature, made just before the payment, that the order's receiver is still current.
+`payWithPermit` then refuses a failed permit when the caller's allowance does not cover the amount. After the
+transfer, both refuse the payment unless the receiver's balance of the token rose by exactly the order amount
+(`ReceivedAmountMismatch`), so a token that keeps a fee or moves nothing cannot leave an order marked paid.
+`src/Checkout.sol` lists invariants I1 to I8.
 
 Run every command from this folder (`contracts/`).
 
@@ -47,7 +51,7 @@ both agree on. `../test-vectors/generate.sh` builds it from `../test-vectors/che
 
 ## Mutation check
 
-`just check-contract-mutants` applies one wrong version of `src/Checkout.sol` at a time (`test/mutate.py` lists 152,
+`just check-contract-mutants` applies one wrong version of `src/Checkout.sol` at a time (`test/mutate.py` lists 180,
 each with a line on what it gets wrong) and runs `forge test` on it twice, without and with the fuzz and invariant
 tests. It exits non-zero when a wrong version that compiles passes the tests, so a passing run shows the suite fails
 for each of them. It takes 30 to 45 minutes on this machine and is not part of `just check`.

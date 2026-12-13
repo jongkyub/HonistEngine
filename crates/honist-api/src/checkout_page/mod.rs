@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use alloy_primitives::{Address, hex};
+use alloy_primitives::{Address, U256, hex};
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -20,7 +20,10 @@ use axum::http::header::{
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
-use honist_checkout::{Amount, ChainId, Deadline, OrderId};
+use honist_checkout::{
+    Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderTerms, TokenAddress,
+    WalletAddress,
+};
 use honist_db::{AppId, Db};
 use serde::Serialize;
 use url::Url;
@@ -318,14 +321,50 @@ async fn read_order(
     }))
 }
 
+/// How long before the newest stored block's time a receiver check is dated. The contract refuses
+/// a check dated after the time of the block that holds the payment, and the checkout page's node
+/// and the wallet's node each run the payment at their own newest block, which can be a few blocks
+/// behind the block the engine holds. 10 seconds are about 50 Base blocks, which come five a
+/// second: a first value, to be measured at the Base Sepolia deploy.
+const RECEIVER_CHECK_BACKDATE: Duration = Duration::from_secs(10);
+
 #[derive(Serialize)]
 struct ReceiverAnswer {
     receiver_current: bool,
+    /// Only while the receiver is current.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receiver_check: Option<ReceiverCheck>,
 }
+
+/// The engine's signature that the order's receiver was current at chain time `checked_at`, which
+/// `pay` and `payWithPermit` take beside the terms: `checked_at` as a string of decimal digits,
+/// the signature as 65 bytes of hex.
+#[derive(Serialize)]
+struct ReceiverCheck {
+    checked_at: String,
+    signature: String,
+}
+
+/// Whether the order's receiver is current, its signed terms, the time of the newest stored block
+/// of its token's chain (none when no block of that chain is stored), and the order's own checkout
+/// contract row: its chain, address, and signer.
+type ReceiverRow = (
+    bool,
+    Db<WalletAddress>,
+    Db<TokenAddress>,
+    Db<Amount>,
+    Db<Deadline>,
+    Option<Db<U256>>,
+    Db<ChainId>,
+    Db<Address>,
+    Db<Address>,
+);
 
 /// `GET /v1/checkout/{app_id}/{order_id}/receiver`: whether the order's stored receiver equals,
 /// in the database at this moment, the app's payout wallet for a purchase or the receiving user's
-/// linked wallet for a send. Nothing stores the answer.
+/// linked wallet for a send, and while it does, a receiver check for it, signed for the order's own
+/// checkout contract. An order whose contract names another signer than the engine's key gets the
+/// refusal `signing_key_rotated` (409). Nothing stores the answer.
 async fn receiver(
     State(api): State<Arc<Api>>,
     ids: Result<Path<(String, String)>, PathRejection>,
@@ -336,27 +375,86 @@ async fn receiver(
     )
 }
 
+/// One statement reads the receiver comparison, the order's terms, the newest stored block of the
+/// order's token's chain, and the order's own checkout contract row, so all four come from one
+/// snapshot. Its transaction ends before the signer is called. The check is signed with the
+/// engine's key for the order's own contract, the one the order was signed for, whether or not
+/// that contract is still in use (`OrderSigner::for_deployment`); when that contract names
+/// another signer, the key was replaced with it, and the route signs nothing and refuses with
+/// `SigningKeyRotated`. The check is dated `RECEIVER_CHECK_BACKDATE` before the block's time, the
+/// chain's own time, which the contract compares the check with; and it signs the stored terms for
+/// the stored contract, so nothing in it comes from the request beyond the ids that find the order.
+/// A receiver replaced while the signer signs still gets a check, true for the snapshot it was read
+/// in: the contract takes such a check for `RECEIVER_CHECK_LIFETIME_SECONDS` of chain time only.
 async fn receiver_current(
     api: &Api,
     ids: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<ReceiverAnswer>, Refusal> {
     let (app, id) = named_order(ids)?;
     let mut tx = api.pool.begin(app).await?;
-    let current: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+    let read: Result<Option<ReceiverRow>, sqlx::Error> = sqlx::query_as(
         "SELECT COALESCE(o.receiver = CASE o.kind \
                  WHEN 'purchase' THEN (SELECT a.payout_wallet FROM apps a WHERE a.id = o.app_id) \
                  WHEN 'send' THEN (SELECT l.address FROM wallet_links l \
                      WHERE l.app_id = o.app_id AND l.user_id = o.receiving_user_id) \
-             END, false) \
-         FROM orders o WHERE o.app_id = $1 AND o.id = $2",
+             END, false), \
+             o.receiver, t.address, o.amount, o.deadline, \
+             (SELECT b.block_time FROM block_fingerprints b WHERE b.chain_id = t.chain_id \
+                 ORDER BY b.number DESC LIMIT 1), \
+             c.chain_id, c.address, c.signer \
+         FROM orders o JOIN tokens t ON t.id = o.token_id \
+         JOIN checkout_contracts c ON c.id = o.checkout_contract_id \
+         WHERE o.app_id = $1 AND o.id = $2",
     )
     .bind(Db(app))
     .bind(Db(id))
     .fetch_optional(&mut *tx)
     .await;
-    let current = roll_back(tx, current).await?;
-    let receiver_current = current.ok_or(Refusal::OrderNotFound)?;
-    Ok(Json(ReceiverAnswer { receiver_current }))
+    let read = roll_back(tx, read).await?;
+    let (current, receiver, token, amount, deadline, block_time, chain_id, contract, signer) =
+        read.ok_or(Refusal::OrderNotFound)?;
+    let order_contract = CheckoutDeployment {
+        chain_id: chain_id.0,
+        contract: contract.0,
+        signer: signer.0,
+    };
+    let order_signer = api
+        .signer
+        .for_deployment(order_contract)
+        .map_err(|_| Refusal::SigningKeyRotated)?;
+    if !current {
+        return Ok(Json(ReceiverAnswer {
+            receiver_current: false,
+            receiver_check: None,
+        }));
+    }
+    let block_time = block_time.ok_or(Refusal::NoBlock)?.0;
+    let checked_at = u64::try_from(block_time)
+        .ok()
+        .and_then(|time| time.checked_sub(RECEIVER_CHECK_BACKDATE.as_secs()))
+        .map(CheckedAt::from_unix_seconds)
+        .ok_or_else(|| internal("block time outside a receiver check's range", &block_time))?;
+    let terms = OrderTerms {
+        order_id: id,
+        token: token.0,
+        amount: amount.0,
+        receiver: receiver.0,
+        deadline: deadline.0,
+    };
+    let signature = order_signer
+        .sign_receiver_check(&terms, checked_at)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "the order signer gave no receiver check");
+            Refusal::SignerFailed
+        })?;
+    Ok(Json(ReceiverAnswer {
+        receiver_current: true,
+        receiver_check: Some(ReceiverCheck {
+            checked_at: checked_at.unix_seconds().to_string(),
+            signature: hex::encode_prefixed(signature),
+        }),
+    }))
 }
 
 #[cfg(test)]
