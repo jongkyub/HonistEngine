@@ -41,7 +41,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-pub use checkout_page::{DEFAULT_PAY_CUTOFF, PageNode, PageNodeError};
+pub use checkout_page::{
+    BASE_ACCOUNT_SHA256, DEFAULT_PAY_CUTOFF, PageNode, PageNodeError, pinned_file,
+};
 pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
 pub use origin::{OriginError, PublicOrigin};
 

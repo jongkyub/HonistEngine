@@ -1294,35 +1294,79 @@ async fn no_page_token_reaches_a_log_or_a_refusal() {
     }
 }
 
-/// The page is one HTML file whose script is inline, served so that it is not cached, framed,
-/// named in a `Referer`, or read as another type than its own. Its script sends the app id and the
-/// token to the two routes.
+/// The link page's content security policy, and that of its files: no inline script, styles from
+/// the engine's origin and Base Account's dialog by their hashes, connections to the engine's
+/// origin alone, no framing, and no string written into the page as HTML.
+const LINK_PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; \
+                                style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+                                'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
+                                font-src data:; img-src data:; connect-src 'self'; base-uri 'none'; \
+                                form-action 'none'; frame-ancestors 'none'; \
+                                require-trusted-types-for 'script'; trusted-types 'none'";
+/// The link page's files under `/v1/link-page/files/`, each with its content type.
+const LINK_PAGE_FILES: [(&str, &str); 4] = [
+    ("link.mjs", "text/javascript; charset=utf-8"),
+    ("link.css", "text/css; charset=utf-8"),
+    ("wallets.mjs", "text/javascript; charset=utf-8"),
+    (
+        "vendor/base-account.min.js",
+        "text/javascript; charset=utf-8",
+    ),
+];
+
+/// The page and its files are served so that they are not cached, framed, named in a `Referer`,
+/// or read as another type than their own, under one policy. The page holds no inline script or
+/// style, loads its module and style from the engine, and names the chain of the engine's
+/// deployment, for which Base Account signs; the module sends the app id and the token to the
+/// two routes.
 #[tokio::test]
-async fn the_link_page_is_one_self_contained_html_file() {
+async fn the_link_page_loads_its_script_and_style_from_the_engine() {
     let api = TestApi::new().await;
-    let response = api.get_request(PAGE_PATH).send().await.expect("page");
-    assert_eq!(response.status().as_u16(), 200);
-    let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned()
-    };
-    assert_eq!(header("content-type"), "text/html; charset=utf-8");
-    assert_eq!(header("cache-control"), "no-store");
-    assert_eq!(header("referrer-policy"), "no-referrer");
-    assert_eq!(header("x-frame-options"), "DENY");
-    assert_eq!(header("x-content-type-options"), "nosniff");
-    let policy = header("content-security-policy");
-    assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
-    assert!(policy.contains("connect-src 'self'"), "{policy}");
-    let html = response.text().await.expect("html");
-    assert!(
-        !html.contains("src="),
-        "the page loads nothing from outside"
+    let mut served = vec![(PAGE_PATH.to_owned(), "text/html; charset=utf-8")];
+    served.extend(
+        LINK_PAGE_FILES
+            .map(|(file, content_type)| (format!("{PAGE_PATH}/files/{file}"), content_type)),
     );
+    let mut bodies = Vec::new();
+    for (path, content_type) in served {
+        let response = api.get_request(&path).send().await.expect("page");
+        assert_eq!(response.status().as_u16(), 200, "{path}");
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert_eq!(header("content-type"), content_type, "{path}");
+        assert_eq!(header("cache-control"), "no-store", "{path}");
+        assert_eq!(header("referrer-policy"), "no-referrer", "{path}");
+        assert_eq!(header("x-frame-options"), "DENY", "{path}");
+        assert_eq!(header("x-content-type-options"), "nosniff", "{path}");
+        assert_eq!(
+            header("content-security-policy"),
+            LINK_PAGE_POLICY,
+            "{path}"
+        );
+        // Base Account's window reaches the page through `window.opener`, which a
+        // `same-origin` opener policy takes away.
+        assert_eq!(header("cross-origin-opener-policy"), "", "{path}");
+        bodies.push(response.text().await.expect("body"));
+    }
+    let html = &bodies[0];
+    assert!(html.contains("<script type=\"module\" src=\"link-page/files/link.mjs\"></script>"));
+    assert!(html.contains("<link rel=\"stylesheet\" href=\"link-page/files/link.css\">"));
+    assert!(
+        !html.contains("<script>"),
+        "the page holds an inline script"
+    );
+    assert!(!html.contains("<style"), "the page holds an inline style");
+    assert!(
+        html.contains(&format!("data-chain-id=\"{}\"", CHAIN.get())),
+        "the page names no chain"
+    );
+    let module = &bodies[1];
     for part in [
         MESSAGE_PATH,
         PROOF_PATH,
@@ -1331,7 +1375,21 @@ async fn the_link_page_is_one_self_contained_html_file() {
         "eth_requestAccounts",
         "personal_sign",
     ] {
-        assert!(html.contains(part), "{part}");
+        assert!(module.contains(part), "{part}");
+    }
+    for missing in [
+        "/v1/link-page/files/",
+        "/v1/link-page/files/main.mjs",
+        "/v1/link-page/files/page.html",
+        "/v1/link-page/files/vendor/NOTES.md",
+    ] {
+        let status = api
+            .get_request(missing)
+            .send()
+            .await
+            .expect("file")
+            .status();
+        assert_eq!(status.as_u16(), 404, "{missing}");
     }
 }
 

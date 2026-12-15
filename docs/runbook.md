@@ -37,6 +37,18 @@ This runbook lists what the operator sees and does when USDC stops moving, a nod
 | Alert: webhook secret unopenable | The engine could not decrypt an app's webhook secret, so it sent nothing on that attempt. The attempt counts as failed, and the message is retried on the schedule. | Check that the engine opens webhook secrets with the key they were sealed with: the deployment's AWS KMS key or its key file. The messages stay stored and go out once the secret opens. |
 | Alert: dispatch database error | A delivery poll met a database error while it claimed messages or recorded an attempt. The alert is raised once per poll, and delivery goes on with the next poll. A message whose claim or record failed comes due again after 60 seconds, so the app can get one message twice. | Check the database, and check that the worker role can connect to it. An app tells a repeated message by its event id, the `webhook-id` header. |
 
+## Replacing Base Account's pinned file
+
+The checkout page and the link page load Base Account from one pinned file that the engine's binary holds. The engine serves that file only when its bytes have the SHA-256 that the engine's code names. When they do not, the engine logs "the embedded Base Account file is not the pinned one; it is not served", and the checkout page shows "Base Account could not be loaded." To move to a newer version of the package `@base-org/account`:
+
+1. Download that version's tarball from the npm registry and check it against the `dist.integrity` of the registry's record. Take `package/dist/base-account.min.js` from it unchanged, with the package's own `LICENSE`.
+2. Write the new file's SHA-256 into the engine's constant for it.
+3. Check again the two style hashes in the pages' content policy. They admit the two styles the file writes into a page: the dialog it shows when the browser blocks its window, and that dialog's font. The notes file says how to compute each hash from the file, and which tests fail when a hash is wrong.
+4. Update the notes file next to the pinned file: the version, the tarball's address and SHA-512, the file's size and SHA-256, the licence, and each package bundled into the file, with its version, read from the source map in the same tarball.
+5. Build the engine again, because the binary holds the file.
+
+The names behind these steps are in the appendix of [requirements.md](requirements.md), on the checkout page routes.
+
 ## Appendix: Implementation Notes (Claude reference only)
 
 - USDC pause and blacklist, checked 2026-12-09 KST (2026-12-08 17:31 UTC) on Base Sepolia, USDC `0x036CbD53842c5426634e7929541eC2318f3dCF7e`, read-only `eth_call` through `https://sepolia.base.org` at the `latest` block (69146236 at the start):

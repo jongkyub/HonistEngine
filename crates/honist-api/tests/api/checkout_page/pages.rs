@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::browser::{Page, Sent};
 use super::chain::{Chain, TOKEN_NAME, TOKEN_VERSION, abi, approveCall, sign_receiver_check};
+use super::popup::{BASE_ACCOUNT_WALLET, BaseAccount, Popup};
 use super::wallet::{
     ATOMIC_UPGRADE_REJECTED, ATOMICITY_NOT_SUPPORTED, Announced, Approval, Behavior, ONE_WALLET,
     Request, Spend, SpendError, TestWallet, UNSUPPORTED_METHOD, USER_REJECTED, WalletError, atomic,
@@ -178,11 +179,13 @@ const SMART_ACCOUNT_OWNER: usize = 1;
 const SPOILED_BITS: u8 = 0x01;
 /// JSON-RPC 2.0: an internal error, the code of the error text test.
 const INTERNAL_ERROR: i64 = -32603;
-/// The errors other than a rejection that the review saw wallets answer a permit signature with,
-/// besides `INTERNAL_ERROR`: JSON-RPC 2.0's invalid params, EIP-1193's unauthorized and
-/// disconnected, and a code no standard lists.
-const INVALID_PARAMS: i64 = -32602;
+/// EIP-1193's unauthorized: the wallet has ended its connection, so the page ends the try and offers
+/// the wallets again.
 const UNAUTHORIZED: i64 = 4100;
+/// The errors other than a rejection that the review saw wallets answer a permit signature with,
+/// besides `INTERNAL_ERROR` and `UNAUTHORIZED`: JSON-RPC 2.0's invalid params, EIP-1193's
+/// disconnected, and a code no standard lists. Each leads to the exact approval.
+const INVALID_PARAMS: i64 = -32602;
 const DISCONNECTED: i64 = 4900;
 const UNLISTED_ERROR: i64 = 5101;
 /// EIP-5792's errors at `wallet_sendCalls` that say the wallet did not take the batch, besides
@@ -207,6 +210,9 @@ const TWO_WALLETS: [Announced; 2] = [
 const FALLBACK_WALLET: &str = "window.ethereum";
 /// The name the page gives the provider at `window.ethereum` (`checkout-page/wallets.mjs`).
 const FALLBACK_NAME: &str = "Browser wallet";
+/// The page's button for Base Account, after each wallet found (`showWallets` of
+/// `checkout-page/main.mjs`).
+const BASE_ACCOUNT_BUTTON: &str = "Connect Base Account";
 /// Markup in an app name, a token symbol, a wallet name, and an error text. Each sets
 /// `window.pwned` if the page ever parses it as HTML.
 const APP_NAME_HTML: &str = "<img src=x onerror=\"window.pwned=1\">Shop";
@@ -220,6 +226,9 @@ const HTML_WALLETS: [Announced; 1] = [Announced {
 /// The page's text for a wallet error, before the wallet's own error text
 /// (`MESSAGES.wallet_error` of `checkout-page/main.mjs`).
 const WALLET_ERROR_TEXT: &str = "Your wallet answered with an error: ";
+/// The scheme of an address whose content the address holds itself, such as the images of Base
+/// Account's dialog: the browser reads it without the network.
+const DATA_SCHEME: &str = "data:";
 /// The files the page loads.
 const PAGE_FILES: [&str; 9] = [
     "main.mjs",
@@ -266,6 +275,9 @@ struct Setup {
     spoiled_signature: bool,
     /// The seconds from the chain's newest block when the order is created to a send's deadline.
     send_lifetime: u64,
+    /// Base Account's window, when the page offers it a test answers (`popup`); the user then
+    /// picks Base Account.
+    base_account: Option<BaseAccount>,
 }
 
 impl Default for Setup {
@@ -283,6 +295,7 @@ impl Default for Setup {
             payout_is_payer: false,
             spoiled_signature: false,
             send_lifetime: ORDER_LIFETIME_SECONDS,
+            base_account: None,
         }
     }
 }
@@ -386,13 +399,31 @@ impl Checkout {
         if setup.balance > 0 {
             chain.mint(chain.payer, setup.balance).await;
         }
-        let wallet_id = setup
-            .wallets
-            .get(setup.pick)
-            .map_or(FALLBACK_WALLET, |wallet| wallet.uuid)
-            .to_owned();
+        let wallet_id = match setup.base_account {
+            Some(_) => BASE_ACCOUNT_WALLET,
+            None => setup
+                .wallets
+                .get(setup.pick)
+                .map_or(FALLBACK_WALLET, |wallet| wallet.uuid),
+        }
+        .to_owned();
         let wallet = Arc::new(TestWallet::new(&chain.anvil, chain.payer, setup.behavior));
-        let page = Page::open(Arc::clone(&wallet), setup.wallets, setup.fallback).await;
+        let page = match setup.base_account {
+            Some(base_account) => {
+                let popup = Popup {
+                    setup: base_account,
+                    node: chain.anvil.url.clone(),
+                };
+                Page::open_with_base_account(
+                    Arc::clone(&wallet),
+                    setup.wallets,
+                    setup.fallback,
+                    popup,
+                )
+                .await
+            }
+            None => Page::open(Arc::clone(&wallet), setup.wallets, setup.fallback).await,
+        };
         let checkout = Self {
             api,
             chain,
@@ -541,6 +572,15 @@ impl Checkout {
     async fn pay(&self) -> (String, String) {
         self.connect().await;
         self.click_pay().await
+    }
+
+    /// How many wallet-app links the wallet list shows.
+    async fn wallet_app_links_shown(&self) -> u64 {
+        self.page
+            .eval("document.querySelectorAll('#wallets a').length")
+            .await
+            .as_u64()
+            .expect("a count")
     }
 
     async fn hidden(&self, id: &str) -> bool {
@@ -1006,14 +1046,14 @@ impl Checkout {
         assert!(self.hidden("pay").await, "a pay button on a paid order");
     }
 
-    /// Checks that every request the page sent went to the engine or to the node, and that no
-    /// script of the page threw, then closes the page.
+    /// Checks that every request the page sent to the network went to the engine or to the node,
+    /// and that no script of the page threw, then closes the page.
     async fn close(self) {
         let engine = format!("{}/", self.api.origin);
         let node = self.chain.anvil.url.as_str();
         for url in self.page.requests() {
             assert!(
-                url.starts_with(&engine) || url.starts_with(node),
+                url.starts_with(DATA_SCHEME) || url.starts_with(&engine) || url.starts_with(node),
                 "the page sent a request to {url}"
             );
         }
@@ -1556,6 +1596,64 @@ async fn the_time_left_of_an_order_whose_deadline_comes_first_ends_before_the_de
         clicked.elapsed() >= Duration::from_secs(most - 1),
         "the time was up after {:?}, before the last whole second of the 31",
         clicked.elapsed()
+    );
+    assert_eq!(
+        checkout.deadline - checkout.chain.time().await,
+        DEADLINE_AFTER_THE_NEWEST_BLOCK,
+        "the chain moved on"
+    );
+    checkout.nothing_paid().await;
+    checkout.close().await;
+}
+
+/// A send whose deadline comes 12 seconds after the chain's newest block, so each check's node read
+/// leaves 12 - 6 = 6 seconds to confirm. The wallet answers the chain read of the check right
+/// before the batch only once those 6 seconds have passed, as a slow wallet does: the time is the
+/// case itself, and the page shows nothing while it waits for that answer. The page reads the time
+/// left at the moment it would ask for the batch, finds none, asks the wallet for no batch, and
+/// stops with the deadline's final text. Nothing is paid.
+#[tokio::test]
+async fn a_batch_with_no_time_left_at_its_ask_after_a_slow_chain_read_is_never_asked() {
+    // The order's mint mines one block after the order's newest block.
+    const SEND_LIFETIME_SECONDS: u64 = 13;
+    const DEADLINE_AFTER_THE_NEWEST_BLOCK: u64 = 12;
+    /// The chain reads before the batch's: the connect step's, and the pay click's check's.
+    const CHAIN_READS_BEFORE_THE_BATCHS: usize = 2;
+    let checkout = Checkout::open(Setup {
+        kind: Kind::Send,
+        send_lifetime: SEND_LIFETIME_SECONDS,
+        ..Setup::default()
+    })
+    .await;
+    checkout.connect().await;
+    assert_eq!(
+        checkout.deadline - checkout.chain.time().await,
+        DEADLINE_AFTER_THE_NEWEST_BLOCK
+    );
+    checkout.wallet.hold("wallet_getCapabilities");
+    checkout.page.click("#pay").await;
+    checkout.window_open("wallet_getCapabilities").await;
+    checkout.wallet.hold("eth_chainId");
+    checkout.wallet.release("wallet_getCapabilities");
+    checkout
+        .wallet
+        .requested("eth_chainId", CHAIN_READS_BEFORE_THE_BATCHS + 1)
+        .await;
+    let left_at_the_read = DEADLINE_AFTER_THE_NEWEST_BLOCK - CONFIRM_MARGIN_SECONDS;
+    tokio::time::sleep(Duration::from_secs(left_at_the_read + 1)).await;
+    checkout.wallet.release("eth_chainId");
+    let (state, reason) = checkout.page.settled(&PAST_PAYING).await;
+    assert_eq!((state.as_str(), reason.as_str()), ("refused", "deadline"));
+    assert_eq!(checkout.page.text("#status").await, json!(DEADLINE_TEXT));
+    assert_eq!(
+        checkout.requests(),
+        [
+            checkout.connected(),
+            checkout.pay_click(),
+            vec![checkout.chain_check()],
+        ]
+        .concat(),
+        "the wallet requests: no batch with no time left"
     );
     assert_eq!(
         checkout.deadline - checkout.chain.time().await,
@@ -3626,12 +3724,16 @@ async fn a_receiver_replaced_before_the_retry_of_a_pending_payment_is_watched_un
 /// The newest block moves inside the pay cutoff while the window of `payWithPermit` is open, after
 /// the check right before it passed; the wallet then sends the payment and answers with an error,
 /// and the retry's check stops at the deadline. The pending payment lands in the next block, still
-/// before the deadline, and inside its receiver check's lifetime: the checks ran at the last block
-/// outside the cutoff, which the engine stored.
+/// before the deadline, and inside its receiver check's lifetime: the checks ran at a block
+/// outside the cutoff that leaves 3 seconds to confirm past the page's margin, which the engine
+/// stored. The page asks the wallet only with a whole second left at the moment it asks, and the
+/// other 2 seconds cover the steps between a check's node read and its request.
 #[tokio::test]
 async fn a_deadline_inside_the_cutoff_at_the_retry_of_a_pending_payment_is_watched_until_paid() {
+    const LEFT_AT_THE_READ_SECONDS: u64 = 3;
     let checkout = open_pending(no_batch(), Duration::from_secs(PAY_CUTOFF_SECONDS)).await;
-    let outside = checkout.deadline - PAY_CUTOFF_SECONDS - 1;
+    let outside =
+        checkout.deadline - PAY_CUTOFF_SECONDS - CONFIRM_MARGIN_SECONDS - LEFT_AT_THE_READ_SECONDS;
     checkout.chain.mine_at(outside).await;
     checkout.store_block(outside).await;
     checkout.connect().await;
@@ -4449,11 +4551,6 @@ async fn a_permit_signature_with_an_internal_error_falls_back_to_exact_approval(
 }
 
 #[tokio::test]
-async fn a_permit_signature_unauthorized_falls_back_to_exact_approval() {
-    a_permit_signature_error_falls_back_to_exact_approval(UNAUTHORIZED).await;
-}
-
-#[tokio::test]
 async fn a_permit_signature_of_a_disconnected_wallet_falls_back_to_exact_approval() {
     a_permit_signature_error_falls_back_to_exact_approval(DISCONNECTED).await;
 }
@@ -4600,9 +4697,19 @@ async fn the_user_picks_one_of_two_wallets() {
             "[...document.querySelectorAll('#wallets button')].map((button) => button.textContent)",
         )
         .await;
+    let mut offered = TWO_WALLETS
+        .map(|wallet| format!("Connect {}", wallet.name))
+        .to_vec();
+    offered.push(BASE_ACCOUNT_BUTTON.to_owned());
     assert_eq!(
         names,
-        json!(TWO_WALLETS.map(|wallet| format!("Connect {}", wallet.name)))
+        json!(offered),
+        "the wallet list: each wallet found, then Base Account"
+    );
+    assert_eq!(
+        checkout.wallet_app_links_shown().await,
+        0,
+        "wallet-app links in a browser with a wallet"
     );
     checkout.connect_loaded().await;
     let (state, _) = checkout.click_pay().await;
@@ -4630,6 +4737,11 @@ async fn a_browser_wallet_with_no_announcement_is_found_at_window_ethereum() {
     assert_eq!(
         checkout.page.text("#wallets button").await,
         json!(format!("Connect {FALLBACK_NAME}"))
+    );
+    assert_eq!(
+        checkout.wallet_app_links_shown().await,
+        0,
+        "wallet-app links in a browser with a wallet"
     );
     checkout.connect_loaded().await;
     let (state, _) = checkout.click_pay().await;
@@ -4701,8 +4813,10 @@ async fn the_page_carries_its_headers_and_loads_nothing_from_another_origin() {
     assert_eq!(state, "sent");
     let node = checkout.chain.anvil.url.as_str();
     let policy = format!(
-        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' {}; \
-         base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+        "default-src 'none'; script-src 'self'; \
+         style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+         'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; font-src data:; img-src data:; \
+         connect-src 'self' {}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
          require-trusted-types-for 'script'; trusted-types 'none'",
         node.trim_end_matches('/')
     );
@@ -4749,3 +4863,5 @@ async fn the_page_carries_its_headers_and_loads_nothing_from_another_origin() {
     assert_eq!(written, json!(false));
     checkout.close().await;
 }
+
+mod base_account;

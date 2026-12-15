@@ -30,3 +30,8 @@ button {
 [hidden] {
   display: none;
 }
+
+#wallets a {
+  display: block;
+  margin: 0.5rem 0;
+}

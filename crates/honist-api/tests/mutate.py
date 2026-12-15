@@ -103,6 +103,7 @@ PAGE_EIP712 = PAGE_DIR + "eip712.mjs"
 PAGE_WALLETS = PAGE_DIR + "wallets.mjs"
 PAGE_RPC = PAGE_DIR + "rpc.mjs"
 PAGE_ABI = PAGE_DIR + "abi.mjs"
+PAGE_LINK = PAGE_DIR + "link.mjs"
 
 # The proof route's body and its wallet proof, from the end of `ProofBody` to the proof's check.
 PROOF_ROUTE_START = "    signature: String,\n}\n\n#[derive(Serialize)]\nstruct ProofReply {"
@@ -495,15 +496,18 @@ def page_pays(name: str) -> str:
 PAGE_STOP_WATCH = ("  return watch(\"refused\", { shown: { reason, text: MESSAGES.sent_earlier + text, retry }, "
                    "next: payerOnChain });\n")
 # The capabilities request's catch, and the permit signature's (`payOrder` of checkout.mjs).
-PAGE_CAPABILITIES_CATCH = "timeLimit);\n    } catch (error) {\n      if (userRejected(error)) throw error;\n"
-PAGE_PERMIT_CATCH = "JSON.stringify(typedData)]);\n    } catch (error) {\n      if (userRejected(error)) throw error;\n"
+PAGE_CAPABILITIES_CATCH = ("timeLimit);\n    } catch (error) {\n"
+                           "      if (userRejected(error) || unauthorized(error)) throw error;\n")
+PAGE_PERMIT_CATCH = ("JSON.stringify(typedData)] });\n    } catch (error) {\n"
+                     "      if (userRejected(error) || unauthorized(error) || error instanceof Stopped) throw error;\n")
 # The batch's error that is no refusal, and the batch way up to the batch (`payOrder`).
 PAGE_BATCH_ERROR = "        if (!batchDeclined(error)) throw sendFailed(error, \"permit\");\n"
 PAGE_BATCH_WAY = ("  if (start.way === \"batch\") {\n"
                   "    const chainHex = quantity(order.chainId);\n"
                   "    let capabilities = null;\n"
                   "    try {\n"
-                  "      capabilities = await within(wallet.request(\"wallet_getCapabilities\", [payer, [chainHex]]), timeLimit);\n"
+                  "      capabilities = await within(ask({ method: \"wallet_getCapabilities\", params: [payer, [chainHex]] }), "
+                  "timeLimit);\n"
                   + PAGE_CAPABILITIES_CATCH[len("timeLimit);\n"):] +
                   "    }\n"
                   "    if (atomicReady(capabilities, chainHex)) {\n")
@@ -558,6 +562,8 @@ RECEIVER_NOT_CURRENT = ("    if !current {\n"
 RECEIVER_SIGNED = "            Refusal::SignerFailed\n        })?;\n"
 RECEIVER_ANSWER_CURRENT = "        receiver_current: true,\n        receiver_check: Some(ReceiverCheck {\n"
 RECEIVER_ROUTE_TEST = "checkout_page::routes::"
+# The link page's route and files over HTTP (tests/api/link_pages.rs).
+LINK_PAGE_TEST = "link_pages::the_link_page_loads_its_script_and_style_from_the_engine"
 RECEIVER_DATED = (RECEIVER_ROUTE_TEST
                   + "a_receiver_check_is_dated_ten_seconds_before_the_newest_stored_block_of_the_orders_chain")
 RECEIVER_REPLACED = RECEIVER_ROUTE_TEST + "a_replaced_receiver_gets_no_check_and_never_reaches_the_signer"
@@ -618,6 +624,19 @@ CHECK_AFTER_THE_BLOCK = PAGES + "a_receiver_check_dated_one_second_after_the_new
 LATE_BATCH = PAGES + "a_batch_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays"
 LATE_PERMIT = PAGES + "a_pay_with_permit_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays"
 LATE_PAY = PAGES + "a_pay_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays"
+TWO_WALLETS = PAGES + "the_user_picks_one_of_two_wallets"
+# Base Account through the pinned file and a test window at its address
+# (tests/api/checkout_page/pages/base_account.rs).
+BASE_ACCOUNT = PAGES + "base_account::"
+BASE_ACCOUNT_BATCH = BASE_ACCOUNT + "base_account_pays_by_one_batch_reported_as_atomic_status_supported"
+BASE_ACCOUNT_SUPPORTED = BASE_ACCOUNT + "base_account_pays_by_one_batch_reported_as_atomic_supported_true"
+BASE_ACCOUNT_LONG_PERMIT = (BASE_ACCOUNT
+                            + "base_account_with_no_batch_and_a_long_permit_signature_pays_by_the_exact_approval")
+BASE_ACCOUNT_4100_CONNECT = BASE_ACCOUNT + "a_4100_at_base_accounts_connect_offers_the_wallets_again"
+BASE_ACCOUNT_4100_BATCH = BASE_ACCOUNT + "a_4100_at_base_accounts_batch_offers_the_wallets_again"
+BASE_ACCOUNT_4100_PERMIT = BASE_ACCOUNT + "a_4100_at_base_accounts_permit_signature_offers_the_wallets_and_the_next_pick_pays"
+BASE_ACCOUNT_LINK = BASE_ACCOUNT + "the_link_page_links_the_wallet_base_account_signs_with"
+BASE_ACCOUNT_GUARD = BASE_ACCOUNT + "base_account_gets_no_request_the_pages_guard_refuses"
 CHECKOUT_ERROR_RUN = PAGES + "a_pay_with_permit_the_node_shows_reverting_with_a_checkout_error_asks_for_no_approval"
 WINDOW_ERROR_RUN = PAGES + "a_pay_with_permit_whose_check_the_node_shows_outside_the_window_asks_for_no_approval"
 SMART_ACCOUNT = PAGES + "a_permit_signed_by_a_smart_accounts_owner_key_falls_back_to_exact_approval"
@@ -634,6 +653,8 @@ SAME_KEY_ROUTE = (RECEIVER_ROUTE_TEST + "an_order_of_a_contract_replaced_with_th
                   "own_contract")
 OTHER_KEY_ROUTE = (RECEIVER_ROUTE_TEST + "an_order_of_a_contract_replaced_with_another_key_is_refused_and_never_"
                    "reaches_the_signer")
+# A batch whose time left runs out between its check's node read and its ask.
+NO_TIME_AT_THE_BATCH = PAGES + "a_batch_with_no_time_left_at_its_ask_after_a_slow_chain_read_is_never_asked"
 # The time left of a send whose deadline comes before the receiver check's end.
 DEADLINE_TIME_LEFT = PAGES + "the_time_left_of_an_order_whose_deadline_comes_first_ends_before_the_deadline"
 # The fee shown before the batch.
@@ -1403,7 +1424,8 @@ MUTANTS = [Mutant(*m) for m in [
      "    let user_id = UserId::parse(user_id.chars().filter(|c| !c.is_control()).collect())?;"),
     ("a link page's creation time cut to the minute (V06)", LINK,
      "FROM date_trunc('second', now()) AS created_at", "FROM date_trunc('minute', now()) AS created_at"),
-    ("the link page sends no nosniff header (V17)", LINK, '            (X_CONTENT_TYPE_OPTIONS, "nosniff"),\n', ""),
+    ("the link page sends no nosniff header (V17)", LINK, '(X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),',
+     "(X_CONTENT_TYPE_OPTIONS, String::new()),"),
     ("a link's proven time read before the link row's lock (V21)", LINK,
      "DO UPDATE SET address = EXCLUDED.address, proven_at = clock_timestamp()",
      "DO UPDATE SET address = EXCLUDED.address, proven_at = EXCLUDED.proven_at"),
@@ -1834,10 +1856,9 @@ MUTANTS = [Mutant(*m) for m in [
     ("the checkout page runs inline scripts", CHECKOUT_ROUTES,
      "script-src 'self'; style-src", "script-src 'self' 'unsafe-inline'; style-src"),
     ("the checkout page connects to any host", CHECKOUT_ROUTES,
-     "connect-src 'self' {}; \\", "connect-src * {}; \\"),
+     "page_policy(&format!(\"'self' {}\", ", "page_policy(&format!(\"* {}\", "),
     ("the checkout page takes strings as HTML", CHECKOUT_ROUTES,
-     "             require-trusted-types-for 'script'; trusted-types 'none'\",",
-     "             trusted-types 'none'\","),
+     "frame-ancestors 'none'; require-trusted-types-for 'script'; \\", "frame-ancestors 'none'; \\"),
     ("the policy carries the page node's path, where a ';' adds a directive", CHECKOUT_ROUTES,
      "self.0.origin().ascii_serialization()", "self.0.as_str().trim_end_matches('/')"),
     ("a page node over http to a public host accepted", CHECKOUT_ROUTES,
@@ -1882,14 +1903,20 @@ MUTANTS = [Mutant(*m) for m in [
     ("another error at the batch goes on to the permit", PAGE_CHECKOUT,
      PAGE_BATCH_ERROR, "        if (userRejected(error)) throw error;\n"),
     ("a rejected capabilities request goes on to another method", PAGE_CHECKOUT,
-     PAGE_CAPABILITIES_CATCH, "timeLimit);\n    } catch (error) {\n"),
+     PAGE_CAPABILITIES_CATCH, PAGE_CAPABILITIES_CATCH.replace("userRejected(error) || ", "")),
     ("the batch used when the atomic capability is unsupported", PAGE_CHECKOUT,
      "const ATOMIC_STATUSES = [\"supported\", \"ready\"];",
      "const ATOMIC_STATUSES = [\"supported\", \"ready\", \"unsupported\"];"),
     ("the permit used when its domain differs from the token's", PAGE_CHECKOUT,
      " && domainSeparator(domain) === reads.separator) {", ") {"),
+    ("a 64-byte permit signature taken, its last byte as the recovery id", PAGE_CHECKOUT,
+     "  if (bytes.length !== SIGNATURE_BYTES) {\n    return null;\n  }\n  let v = BigInt(bytes[SIGNATURE_BYTES - 1]);",
+     "  if (bytes.length !== SIGNATURE_BYTES && bytes.length !== SIGNATURE_BYTES - 1) {\n    return null;\n  }\n"
+     "  let v = BigInt(bytes[bytes.length - 1]);",
+     (PAGE_SCRIPTS,)),
     ("a permit signature longer than 65 bytes cut to 65", PAGE_CHECKOUT,
-     "  if (bytes.length !== SIGNATURE_BYTES) {", "  if (bytes.length < SIGNATURE_BYTES) {"),
+     "  if (bytes.length !== SIGNATURE_BYTES) {", "  if (bytes.length < SIGNATURE_BYTES) {",
+     (PAGE_SCRIPTS, BASE_ACCOUNT_LONG_PERMIT)),
     ("the payment sent before the approval is in a block", PAGE_CHECKOUT,
      "    await waitForApproval(await send(approval, \"approval\"));", "    await send(approval, \"approval\");"),
     ("an allowance equal to the amount approved again", PAGE_CHECKOUT,
@@ -1913,7 +1940,7 @@ MUTANTS = [Mutant(*m) for m in [
     # The checks right before each request that spends, and the node's run of the payment.
     *checks_left_out(),
     ("the permit signed over the pay click's reads, not the newest", PAGE_CHECKOUT,
-     "      reads = batch.reads;\n", ""),
+     "    ({ reads, window } = passed);\n", "    reads ??= passed.reads;\n    window = passed.window;\n"),
     ("a payer that is the order's receiver not stopped", PAGE_CHECKOUT,
      "    if (payer === order.receiver) throw new Stopped(\"payer_is_receiver\");\n", ""),
     ("payWithPermit not run on the node before the wallet sends it", PAGE_CHECKOUT,
@@ -2088,9 +2115,18 @@ MUTANTS = [Mutant(*m) for m in [
     # A wallet that cannot sign the permit still pays by exact approval; only the user's rejection
     # ends the payment there.
     ("any permit signature error ends the payment", PAGE_CHECKOUT,
-     PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace("if (userRejected(error)) throw error;", "throw error;")),
+     PAGE_PERMIT_CATCH,
+     PAGE_PERMIT_CATCH.replace("if (userRejected(error) || unauthorized(error) || error instanceof Stopped) ", "")),
     ("a rejection at the permit signature goes on to exact approval", PAGE_CHECKOUT,
-     PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace("      if (userRejected(error)) throw error;\n", "")),
+     PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace("userRejected(error) || ", "")),
+    # An error 4100 at a request that does not send ends the try, and is never a way the wallet
+    # lacks (`payOrder`).
+    ("a 4100 at the capabilities request taken as a wallet with no batch", PAGE_CHECKOUT,
+     PAGE_CAPABILITIES_CATCH, PAGE_CAPABILITIES_CATCH.replace(" || unauthorized(error)", ""),
+     (PAGE_SCRIPTS,)),
+    ("a 4100 at the permit signature taken as a wallet with no permit", PAGE_CHECKOUT,
+     PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace(" || unauthorized(error)", ""),
+     (PAGE_SCRIPTS, BASE_ACCOUNT_4100_PERMIT)),
     # A wallet on another network can be tried again, and its chain id is read as a number.
     ("a wallet on another chain at the pay click offers no retry", PAGE_MAIN,
      "  \"wrong_chain\",\n", ""),
@@ -2229,8 +2265,8 @@ MUTANTS = [Mutant(*m) for m in [
      "  const answer = await within(wallet.request(\"eth_chainId\", []), timeLimit);",
      "  const answer = await wallet.request(\"eth_chainId\", []);"),
     ("wallet_getCapabilities has no time limit", PAGE_CHECKOUT,
-     "    capabilities = await within(wallet.request(\"wallet_getCapabilities\", [payer, [chainHex]]), timeLimit);",
-     "    capabilities = await wallet.request(\"wallet_getCapabilities\", [payer, [chainHex]]);"),
+     "capabilities = await within(ask({ method: \"wallet_getCapabilities\", params: [payer, [chainHex]] }), timeLimit);",
+     "capabilities = await ask({ method: \"wallet_getCapabilities\", params: [payer, [chainHex]] });"),
     ("a capabilities request with no answer in time ends the payment", PAGE_CHECKOUT,
      "  if (atomicReady(capabilities, chainHex)) {",
      "  if (capabilities === NO_ANSWER) throw new Error(\"no capabilities\");\n"
@@ -2264,6 +2300,152 @@ MUTANTS = [Mutant(*m) for m in [
      "    if (announced.size > 0) {", "    if (false) {"),
     ("each announced wallet replaces the one before", PAGE_WALLETS,
      "announced.set(detail.info.uuid, ", "announced.set(\"wallet\", "),
+    # Base Account's `atomic.supported`, read for the order's chain or 0x0 alone (`atomicReady`).
+    ("Base Account's atomic.supported not read", PAGE_CHECKOUT,
+     "  return atomic?.supported === true;", "  return false;", (PAGE_SCRIPTS, BASE_ACCOUNT_SUPPORTED)),
+    ("Base Account's atomic.supported read for any chain", PAGE_CHECKOUT,
+     "  return atomic?.supported === true;",
+     "  return Object.values(capabilities).some((value) => value?.atomic?.supported === true);",
+     (PAGE_SCRIPTS, BASE_ACCOUNT_LONG_PERMIT)),
+    # `atomic.status` counts only as exactly "supported" or "ready", and any other status text
+    # means no batch whatever `supported` says (`atomicReady`).
+    ("atomic.status matched without regard to letter case", PAGE_CHECKOUT,
+     "return ATOMIC_STATUSES.includes(atomic.status);", "return ATOMIC_STATUSES.includes(atomic.status.toLowerCase());",
+     (PAGE_SCRIPTS,)),
+    ("atomic.supported: true counted beside another status", PAGE_CHECKOUT,
+     "  if (typeof atomic?.status === \"string\") return ATOMIC_STATUSES.includes(atomic.status);\n"
+     "  return atomic?.supported === true;",
+     "  return ATOMIC_STATUSES.includes(atomic?.status) || atomic?.supported === true;", (PAGE_SCRIPTS,)),
+    ("Base Account's atomic.supported taken as any true-like value", PAGE_CHECKOUT,
+     "atomic?.supported === true;", "Boolean(atomic?.supported);", (PAGE_SCRIPTS,)),
+    # No wallet request that signs or sends when no time to confirm is left at the moment the page
+    # asks (`ask` of `payOrder`), and no pay click goes on with none left once its reads have ended
+    # (`spendCheck`); both read the time left with `timeUp`.
+    ("the pay click with no time left after its reads asks the wallet on", PAGE_CHECKOUT,
+     "    if (late !== null) throw new Stopped(late);\n", "", (PAGE_SCRIPTS,)),
+    ("one second left to confirm taken as none", PAGE_CHECKOUT,
+     "  if (secondsLeft(window, now) > 0) return null;",
+     "  if (secondsLeft(window, now) > 1) return null;", (PAGE_SCRIPTS,)),
+    ("the time left at a request that signs or sends read at the node's read", PAGE_CHECKOUT,
+     "      const late = timeUp(order, window, now());\n", "      const late = timeUp(order, window, window.readAt);\n",
+     (PAGE_SCRIPTS, NO_TIME_AT_THE_BATCH)),
+    ("the pay click's time left read at the node's read", PAGE_CHECKOUT,
+     "build === null ? timeUp(order, window, now()) : null;", "build === null ? timeUp(order, window, window.readAt) : null;",
+     (PAGE_SCRIPTS,)),
+    ("the permit signature asked with no test of the time left", PAGE_CHECKOUT,
+     "      signature = await ask({ method: \"eth_signTypedData_v4\", params: [payer, JSON.stringify(typedData)] });\n",
+     "      signature = await wallet.request(\"eth_signTypedData_v4\", [payer, JSON.stringify(typedData)]);\n",
+     (PAGE_SCRIPTS,)),
+    ("the approval asked with no test of the time left", PAGE_CHECKOUT,
+     "    await waitForApproval(await send(approval, \"approval\"));",
+     "    await waitForApproval(\n"
+     "      await wallet.request(approval.method, approval.params).catch((error) => {\n"
+     "        throw sendFailed(error, \"approval\");\n"
+     "      }),\n"
+     "    );",
+     (PAGE_SCRIPTS,)),
+    ("pay after the approval asked with no test of the time left", PAGE_CHECKOUT,
+     "  return { method: \"approval\", answer: await send(payment.request, \"approval\") };",
+     "  return {\n"
+     "    method: \"approval\",\n"
+     "    answer: await wallet.request(payment.request.method, payment.request.params).catch((error) => {\n"
+     "      throw sendFailed(error, \"approval\");\n"
+     "    }),\n"
+     "  };",
+     (PAGE_SCRIPTS,)),
+    ("no time left before the deadline stopped with the receiver check's retry", PAGE_CHECKOUT,
+     "  return window.end === order.deadline - order.payCutoff ? \"deadline\" : RECEIVER_CHECK_WINDOW;",
+     "  return RECEIVER_CHECK_WINDOW;", (PAGE_SCRIPTS,)),
+    ("no time left before the receiver check's end stopped with the deadline's final text", PAGE_CHECKOUT,
+     "  return window.end === order.deadline - order.payCutoff ? \"deadline\" : RECEIVER_CHECK_WINDOW;",
+     "  return \"deadline\";", (PAGE_SCRIPTS,)),
+    ("the deadline's end of the time to confirm taken without the pay cutoff", PAGE_CHECKOUT,
+     "  return window.end === order.deadline - order.payCutoff ? \"deadline\" : RECEIVER_CHECK_WINDOW;",
+     "  return window.end === order.deadline ? \"deadline\" : RECEIVER_CHECK_WINDOW;", (PAGE_SCRIPTS,)),
+    # The wallet-app links carry the checkout page's origin and path alone (`walletAppLinks`).
+    ("a wallet-app link carries the page's query and fragment", PAGE_CHECKOUT,
+     "link(location.origin, location.pathname)",
+     "link(location.origin, location.pathname + location.search + location.hash)", (PAGE_SCRIPTS,)),
+    ("Trust Wallet's link carries the page's address not URL-encoded", PAGE_CHECKOUT,
+     "&url=${encodeURIComponent(origin + path)}", "&url=${origin + path}", (PAGE_SCRIPTS,)),
+    ("Phantom's link without its ref", PAGE_CHECKOUT,
+     "?ref=${encodeURIComponent(origin)}", "", (PAGE_SCRIPTS,)),
+    # The pinned file, served only with its pinned bytes, and the two pages' policies.
+    ("the pinned file's SHA-256 check gone", CHECKOUT_ROUTES,
+     "    (sha256(bytes.as_bytes()) == expected).then_some(bytes)",
+     "    let _ = (sha256, expected);\n    Some(bytes)",
+     (RECEIVER_ROUTE_TEST + "only_the_pinned_bytes_of_the_base_account_file_are_served",)),
+    ("'unsafe-inline' in the pages' script-src", CHECKOUT_ROUTES,
+     "\"default-src 'none'; script-src 'self'; style-src 'self' {BASE_ACCOUNT_STYLES}; \\",
+     "\"default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' {BASE_ACCOUNT_STYLES}; \\",
+     (RECEIVER_ROUTE_TEST + "the_page_and_its_files_carry_the_security_headers", LINK_PAGE_TEST)),
+    ("Base Account's dialog styles left out of the pages' policy", CHECKOUT_ROUTES,
+     "style-src 'self' {BASE_ACCOUNT_STYLES}; ", "style-src 'self'; ",
+     (RECEIVER_ROUTE_TEST + "the_page_and_its_files_carry_the_security_headers", LINK_PAGE_TEST)),
+    ("a same-origin opener policy on the checkout page", CHECKOUT_ROUTES,
+     "fn page_headers(api: &Api, content_type: &'static str) -> [(axum::http::HeaderName, String); 6] {\n    [\n",
+     "fn page_headers(api: &Api, content_type: &'static str) -> [(axum::http::HeaderName, String); 7] {\n    [\n"
+     "        (\n            axum::http::HeaderName::from_static(\"cross-origin-opener-policy\"),\n"
+     "            \"same-origin\".to_owned(),\n        ),\n",
+     (RECEIVER_ROUTE_TEST + "the_page_and_its_files_carry_the_security_headers", BASE_ACCOUNT_BATCH)),
+    ("a same-origin opener policy on the link page", LINK,
+     "fn page_headers(content_type: &'static str) -> [(axum::http::HeaderName, String); 6] {\n    [\n",
+     "fn page_headers(content_type: &'static str) -> [(axum::http::HeaderName, String); 7] {\n    [\n"
+     "        (\n            axum::http::HeaderName::from_static(\"cross-origin-opener-policy\"),\n"
+     "            \"same-origin\".to_owned(),\n        ),\n",
+     (LINK_PAGE_TEST, BASE_ACCOUNT_LINK)),
+    ("the link page under the payout page's inline policy", LINK,
+     "            checkout_page::page_policy(\"'self'\"),\n",
+     "            payout_page::PAGE_POLICY.to_owned(),\n", (LINK_PAGE_TEST,)),
+    ("the link page names no chain for Base Account", LINK,
+     "PAGE_HTML.replacen(CHAIN_ID_MARKER, &chain_id, 1)", "PAGE_HTML.to_owned()", (LINK_PAGE_TEST,)),
+    # Base Account on the two pages in a real browser: its file loaded only at the click, its SDK
+    # set up for the order's chain alone with telemetry off, its provider behind the page's guard,
+    # its connection ended once paid, its 4100, and the wallet-app links only when no wallet is
+    # found.
+    ("Base Account's file loaded when the checkout page shows its wallets, before the click", PAGE_MAIN,
+     "function showWallets() {\n  const found = wallets();",
+     "function showWallets() {\n  baseAccount({ appName: order.appName, chainId: order.chainId });\n"
+     "  const found = wallets();", (BASE_ACCOUNT_BATCH,)),
+    ("Base Account's file imported with the pages' own modules", PAGE_WALLETS,
+     "export const BASE_ACCOUNT_NAME = \"Base Account\";\n",
+     "import \"./vendor/base-account.min.js\";\nexport const BASE_ACCOUNT_NAME = \"Base Account\";\n",
+     (BASE_ACCOUNT_BATCH, BASE_ACCOUNT_LINK)),
+    ("Base Account's file loaded when the link page offers its wallets, before the click", PAGE_LINK,
+     "    button(BASE_ACCOUNT_NAME, () => baseAccount({ appName: APP_NAME, chainId })),",
+     "    button(BASE_ACCOUNT_NAME, ((early) => () => early)(baseAccount({ appName: APP_NAME, chainId }))),",
+     (BASE_ACCOUNT_LINK,)),
+    ("Base Account's SDK with its telemetry on", PAGE_WALLETS,
+     "preference: { telemetry: false }", "preference: { telemetry: true }",
+     (BASE_ACCOUNT_BATCH, BASE_ACCOUNT_LINK)),
+    ("Base Account's SDK set up for mainnet too", PAGE_WALLETS,
+     "appChainIds: [Number(chainId)]", "appChainIds: [Number(chainId), 1]", (BASE_ACCOUNT_BATCH,)),
+    ("a failed Base Account load kept, so no later click loads again", PAGE_WALLETS,
+     "  provider.catch(() => {\n    if (baseAccountProvider === provider) baseAccountProvider = null;\n  });\n", "",
+     (PAGE_SCRIPTS,)),
+    ("Base Account's provider used without the page's guard", PAGE_MAIN,
+     "  await connect(provider);\n}",
+     "  await connect(provider);\n"
+     "  wallet = { request: (method, params) => provider.request({ method, params }) };\n}",
+     (BASE_ACCOUNT_GUARD,)),
+    ("Base Account's connection not ended once paid", PAGE_MAIN,
+     "  if (PAID_STATUSES.includes(state)) endBaseAccount();\n", "", (BASE_ACCOUNT_BATCH,)),
+    ("Base Account offered only when no wallet is found", PAGE_MAIN,
+     "    button(BASE_ACCOUNT_NAME, connectBaseAccount),\n",
+     "    ...(found.length === 0 ? [button(BASE_ACCOUNT_NAME, connectBaseAccount)] : []),\n",
+     (TWO_WALLETS,)),
+    ("wallet-app links shown although a wallet was found", PAGE_MAIN,
+     "const links = found.length === 0 ? walletAppLinks(window.location) : [];",
+     "const links = walletAppLinks(window.location);", (TWO_WALLETS,)),
+    ("the link page's fragment still in its address when Base Account's file loads", PAGE_LINK,
+     "history.replaceState(history.state, \"\", location.pathname + location.search);\n", "",
+     (BASE_ACCOUNT_LINK,)),
+    ("a 4100 at the connect request shown as the wallet's error", PAGE_MAIN,
+     "  if (error?.code === UNAUTHORIZED) return [\"disconnected\", showWallets];\n", "",
+     (BASE_ACCOUNT_4100_CONNECT,)),
+    ("a 4100 at a sending request retried with the wallet that ended the connection", PAGE_MAIN,
+     "const retry = cause?.code === UNAUTHORIZED ? showWallets : pay;", "const retry = pay;",
+     (BASE_ACCOUNT_4100_BATCH,)),
     ("a node error answer taken as a result", PAGE_RPC,
      "    if (answer.error !== undefined || !Object.hasOwn(answer, \"result\")) {",
      "    if (!Object.hasOwn(answer, \"result\") && answer.error === undefined) {"),

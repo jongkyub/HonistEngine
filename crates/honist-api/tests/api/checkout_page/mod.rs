@@ -1,11 +1,12 @@
 //! The checkout page: its routes over HTTP (`routes`), its scripts' own tests under Node
 //! (`scripts`), and the page in a real browser against the real routes, anvil with the real
 //! checkout contract, and Postgres (`pages`, driven over the DevTools protocol by `browser`, with
-//! the test wallet of `wallet` and the chain of `chain`).
+//! the test wallet of `wallet`, Base Account's window of `popup`, and the chain of `chain`).
 
 mod browser;
 mod chain;
 mod pages;
+mod popup;
 mod routes;
 mod scripts;
 mod wallet;

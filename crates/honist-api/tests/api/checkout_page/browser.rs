@@ -6,6 +6,10 @@
 //! One Chrome serves every test of the process, each page in a browser context of its own, so
 //! no two tests share cookies, storage, or a cache. Chrome ends when the pipe closes, which the
 //! end of the test process does, and its profile folder goes with it.
+//!
+//! Chrome attaches to each new target itself and holds it before it runs, so a page gets its
+//! scripts, and a popup gets its interception, before either sends a request. A page's popups are
+//! routed to the page's own events only for a page with Base Account's window (`popup`).
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -17,7 +21,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use url::Url;
 
+use super::popup::{PAGE_BINDING, POPUP_ADDRESS, POPUP_BINDING, Popup, popup_document};
 use super::wallet::{Announced, BINDING, TestWallet, provider_script};
 
 /// The browser to run, when set. Otherwise the newest Playwright headless shell in Playwright's
@@ -32,8 +38,10 @@ const HEADLESS_SHELL: &str = "chrome-headless-shell";
 const PIPE_SCRIPT: &str = "exec 3<&0 4>&1 </dev/null >/dev/null; \"$0\" \"$@\"; \
                            rm -rf -- \"$HONIST_TEST_CHROME_PROFILE\"";
 const PROFILE_VAR: &str = "HONIST_TEST_CHROME_PROFILE";
-/// No network traffic of Chrome's own: only the page's requests leave the browser.
-const CHROME_FLAGS: [&str; 15] = [
+/// No network traffic of Chrome's own: only the page's requests leave the browser. Every host name
+/// but 127.0.0.1 resolves to nothing, so no request of a page reaches another machine whatever a
+/// test intercepts.
+const CHROME_FLAGS: [&str; 16] = [
     "--remote-debugging-pipe",
     "--headless",
     "--no-first-run",
@@ -48,9 +56,15 @@ const CHROME_FLAGS: [&str; 15] = [
     "--no-pings",
     "--metrics-recording-only",
     "--disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication",
+    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
     "about:blank",
 ];
+/// The one host the tests' engines and nodes listen on.
+const LOCAL_HOST: &str = "127.0.0.1";
 const MESSAGE_END: u8 = 0;
+/// The id of each command whose answer no one waits for; `command` numbers its own from 1.
+const UNANSWERED_ID: u64 = 0;
+const FIRST_COMMAND_ID: u64 = 1;
 /// Longer than any command takes under load.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a test waits for the page to reach a state: long enough that a wait never runs out
@@ -60,11 +74,25 @@ const WAIT_PAUSE: Duration = Duration::from_millis(100);
 
 type Answer = Result<Value, Value>;
 
+/// A page target Chrome attached to, by the session it gave, or the `Page::open` that waits for it.
+enum Slot {
+    Attached(String),
+    Waiting(oneshot::Sender<String>),
+}
+
+type Events = mpsc::UnboundedSender<Value>;
+
 struct Browser {
-    input: Mutex<ChildStdin>,
+    input: Arc<Mutex<ChildStdin>>,
     next_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>>,
-    sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>>,
+    /// Where each session's events go.
+    sessions: Arc<Mutex<HashMap<String, Events>>>,
+    /// Each page target with no opener that Chrome attached, by its target id.
+    attached: Arc<Mutex<HashMap<String, Slot>>>,
+    /// Where the popups of each target go, by the target's id: the events of the page it belongs
+    /// to.
+    openers: Arc<Mutex<HashMap<String, Events>>>,
     _process: Mutex<Child>,
 }
 
@@ -121,10 +149,25 @@ fn browser() -> &'static Browser {
             .spawn()
             .expect("start Chrome");
         let output = process.stdout.take().expect("stdout");
-        let input = process.stdin.take().expect("stdin");
+        let input = Arc::new(Mutex::new(process.stdin.take().expect("stdin")));
+        write(
+            &input,
+            &json!({
+                "id": UNANSWERED_ID,
+                "method": "Target.setAutoAttach",
+                "params": {"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true},
+            }),
+        );
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>> = Arc::default();
-        let sessions: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Value>>>> = Arc::default();
+        let sessions: Arc<Mutex<HashMap<String, Events>>> = Arc::default();
+        let attached: Arc<Mutex<HashMap<String, Slot>>> = Arc::default();
+        let openers: Arc<Mutex<HashMap<String, Events>>> = Arc::default();
         let (reader_pending, reader_sessions) = (Arc::clone(&pending), Arc::clone(&sessions));
+        let (reader_input, reader_attached, reader_openers) = (
+            Arc::clone(&input),
+            Arc::clone(&attached),
+            Arc::clone(&openers),
+        );
         std::thread::spawn(move || {
             let mut output = BufReader::new(output);
             let mut message = Vec::new();
@@ -144,21 +187,96 @@ fn browser() -> &'static Browser {
                         };
                         let _ = waiting.send(answer);
                     }
-                } else if let Some(session) = value["sessionId"].as_str()
-                    && let Some(events) = reader_sessions.lock().expect("sessions").get(session)
-                {
-                    let _ = events.send(value);
+                } else if let Some(session) = value["sessionId"].as_str() {
+                    if let Some(events) = reader_sessions.lock().expect("sessions").get(session) {
+                        let _ = events.send(value);
+                    }
+                } else if value["method"] == "Target.attachedToTarget" {
+                    attach(&value, &reader_input, &reader_attached, &reader_openers);
                 }
             }
         });
         Browser {
-            input: Mutex::new(input),
-            next_id: AtomicU64::new(1),
+            input,
+            next_id: AtomicU64::new(FIRST_COMMAND_ID),
             pending,
             sessions,
+            attached,
+            openers,
             _process: Mutex::new(process),
         }
     })
+}
+
+/// Writes one command to Chrome.
+fn write(input: &Mutex<ChildStdin>, message: &Value) {
+    let mut bytes = message.to_string().into_bytes();
+    bytes.push(MESSAGE_END);
+    let mut input = input.lock().expect("input");
+    input.write_all(&bytes).expect("write to Chrome");
+    input.flush().expect("flush to Chrome");
+}
+
+/// Takes a target Chrome attached to and holds: a popup of a target in `openers` goes to that
+/// page's events, a page with no opener to `Page::open` through `attached`, and any other target
+/// runs at once.
+fn attach(
+    event: &Value,
+    input: &Mutex<ChildStdin>,
+    attached: &Mutex<HashMap<String, Slot>>,
+    openers: &Mutex<HashMap<String, Events>>,
+) {
+    let params = &event["params"];
+    let info = &params["targetInfo"];
+    let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+    if let Some(opener) = info["openerId"].as_str() {
+        if let Some(events) = openers.lock().expect("openers").get(opener) {
+            let _ = events.send(event.clone());
+            return;
+        }
+    } else if info["type"] == "page" {
+        let target = info["targetId"].as_str().unwrap_or_default().to_owned();
+        let mut attached = attached.lock().expect("attached");
+        match attached.remove(&target) {
+            Some(Slot::Waiting(waiting)) => {
+                let _ = waiting.send(session);
+            }
+            _ => {
+                attached.insert(target, Slot::Attached(session));
+            }
+        }
+        return;
+    }
+    if params["waitingForDebugger"] == json!(true) {
+        write(
+            input,
+            &json!({
+                "id": UNANSWERED_ID,
+                "sessionId": session,
+                "method": "Runtime.runIfWaitingForDebugger",
+                "params": {},
+            }),
+        );
+    }
+}
+
+/// The session of the page target `target`, once Chrome has attached to it.
+async fn attached_session(target: &str) -> String {
+    let waiting = {
+        let mut attached = browser().attached.lock().expect("attached");
+        match attached.remove(target) {
+            Some(Slot::Attached(session)) => return session,
+            _ => {
+                let (sender, receiver) = oneshot::channel();
+                attached.insert(target.to_owned(), Slot::Waiting(sender));
+                receiver
+            }
+        }
+    };
+    match tokio::time::timeout(COMMAND_TIMEOUT, waiting).await {
+        Ok(Ok(session)) => session,
+        _ => panic!("Chrome did not attach to the page {target} in {COMMAND_TIMEOUT:?}"),
+    }
 }
 
 /// Sends one command, to the browser or to a page's session, and waits for its answer.
@@ -171,13 +289,7 @@ async fn command(session: Option<&str>, method: &str, params: Value) -> Value {
     if let Some(session) = session {
         message["sessionId"] = json!(session);
     }
-    let mut bytes = message.to_string().into_bytes();
-    bytes.push(MESSAGE_END);
-    {
-        let mut input = browser.input.lock().expect("input");
-        input.write_all(&bytes).expect("write to Chrome");
-        input.flush().expect("flush to Chrome");
-    }
+    write(&browser.input, &message);
     match tokio::time::timeout(COMMAND_TIMEOUT, receiver).await {
         Ok(Ok(Ok(result))) => result,
         Ok(Ok(Err(error))) => panic!("Chrome refused {method}: {error}"),
@@ -201,25 +313,34 @@ pub enum Sent {
 
 /// What a page saw: every request it sent, every response with its headers, every exception its
 /// scripts threw, and its requests to the network and to the wallet in the order Chrome reported
-/// them.
+/// them. While the page's requests are paused (`pause_requests`), and for each popup of a page
+/// with Base Account's window: every address the page or a popup asked for at a host other than
+/// 127.0.0.1. For a page with Base Account's window: each policy violation and each `window.open`
+/// its script reported, and each report of Base Account's window.
 #[derive(Default)]
 struct Seen {
     requests: Vec<String>,
     responses: Vec<(String, Value)>,
     exceptions: Vec<String>,
     sent: Vec<Sent>,
+    outside: Vec<String>,
+    violations: Vec<Value>,
+    opens: Vec<String>,
+    popup: Vec<Value>,
 }
 
 /// URL parts whose requests the page's network refuses, and URL parts whose requests it holds
 /// with no answer, as a server that took the connection and never answers. Then JSON-RPC methods:
 /// a request whose body holds a call of one is refused, or answered by the network itself with
-/// the answer next to the method.
+/// the answer next to the method. Then the page's own modules the network answers itself: each
+/// address that ends with the first part gets the second as its body.
 #[derive(Default)]
 struct Rules {
     refused: Vec<String>,
     held: Vec<String>,
     refused_calls: Vec<String>,
     answered_calls: Vec<(String, Value)>,
+    served_modules: Vec<(String, String)>,
 }
 
 /// The headers of an answer the page's network gives itself: JSON, from a node on another origin
@@ -229,11 +350,27 @@ const ANSWER_HEADERS: [(&str, &str); 2] = [
     ("access-control-allow-origin", "*"),
 ];
 const HTTP_OK: u16 = 200;
+/// The header of a module the page's network answers itself.
+const MODULE_CONTENT_TYPE: (&str, &str) = ("content-type", "text/javascript; charset=utf-8");
+
+/// What a page's events task shares with the page: the page's session, the wallet that answers
+/// the page's provider, Base Account's window when the page has one, and what the page saw.
+struct Shared {
+    session: String,
+    wallet: Arc<TestWallet>,
+    popup: Option<Popup>,
+    seen: Arc<Mutex<Seen>>,
+    rules: Arc<Mutex<Rules>>,
+    events: Events,
+    /// The session and target id of each popup of the page.
+    popups: Mutex<Vec<(String, String)>>,
+}
 
 /// One page in a browser context of its own, with the test wallet in it.
 pub struct Page {
     context: String,
-    session: String,
+    target: String,
+    shared: Arc<Shared>,
     seen: Arc<Mutex<Seen>>,
     rules: Arc<Mutex<Rules>>,
     events: tokio::task::JoinHandle<()>,
@@ -243,6 +380,27 @@ impl Page {
     /// A blank page whose provider script announces `wallets` (and sets `window.ethereum` when
     /// `fallback`), all answered by `wallet`.
     pub async fn open(wallet: Arc<TestWallet>, wallets: &[Announced], fallback: bool) -> Self {
+        Self::open_with(wallet, wallets, fallback, None).await
+    }
+
+    /// `open`, with Base Account's window `popup`: the page's popups are answered and watched as
+    /// `popup` says, its requests are paused from the start, and its script (`page_script`) runs
+    /// before the page's own.
+    pub async fn open_with_base_account(
+        wallet: Arc<TestWallet>,
+        wallets: &[Announced],
+        fallback: bool,
+        popup: Popup,
+    ) -> Self {
+        Self::open_with(wallet, wallets, fallback, Some(popup)).await
+    }
+
+    async fn open_with(
+        wallet: Arc<TestWallet>,
+        wallets: &[Announced],
+        fallback: bool,
+        popup: Option<Popup>,
+    ) -> Self {
         let context =
             command(None, "Target.createBrowserContext", json!({})).await["browserContextId"]
                 .as_str()
@@ -257,28 +415,36 @@ impl Page {
             .as_str()
             .expect("target")
             .to_owned();
-        let session = command(
-            None,
-            "Target.attachToTarget",
-            json!({"targetId": target, "flatten": true}),
-        )
-        .await["sessionId"]
-            .as_str()
-            .expect("session")
-            .to_owned();
-        let (sender, mut events) = mpsc::unbounded_channel();
+        let session = attached_session(&target).await;
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         browser()
             .sessions
             .lock()
             .expect("sessions")
-            .insert(session.clone(), sender);
+            .insert(session.clone(), sender.clone());
+        let page_script = popup.as_ref().map(Popup::page_script);
+        if page_script.is_some() {
+            browser()
+                .openers
+                .lock()
+                .expect("openers")
+                .insert(target.clone(), sender.clone());
+        }
         let seen: Arc<Mutex<Seen>> = Arc::default();
         let rules: Arc<Mutex<Rules>> = Arc::default();
-        let (event_session, event_seen, event_rules) =
-            (session.clone(), Arc::clone(&seen), Arc::clone(&rules));
+        let shared = Arc::new(Shared {
+            session: session.clone(),
+            wallet,
+            popup,
+            seen: Arc::clone(&seen),
+            rules: Arc::clone(&rules),
+            events: sender,
+            popups: Mutex::default(),
+        });
+        let event_shared = Arc::clone(&shared);
         let events = tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                handle_event(&event_session, &event, &wallet, &event_seen, &event_rules);
+            while let Some(event) = receiver.recv().await {
+                handle_event(&event_shared, &event);
             }
         });
         let s = Some(session.as_str());
@@ -292,37 +458,59 @@ impl Page {
             json!({"source": provider_script(wallets, fallback)}),
         )
         .await;
-        Self {
+        let page = Self {
             context,
-            session,
+            target,
+            shared,
             seen,
             rules,
             events,
+        };
+        if let Some(script) = page_script {
+            command(s, "Runtime.addBinding", json!({"name": PAGE_BINDING})).await;
+            command(
+                s,
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source": script}),
+            )
+            .await;
+            page.pause_requests().await;
         }
+        command(s, "Runtime.runIfWaitingForDebugger", json!({})).await;
+        page
     }
 
     fn session(&self) -> Option<&str> {
-        Some(self.session.as_str())
+        Some(self.shared.session.as_str())
     }
 
     /// Opens `url` and waits until its document has loaded. A document without the page's
     /// `main#checkout`, such as the engine's refusal of an address it does not serve, fails the
     /// wait at once.
     pub async fn goto(&self, url: &str) {
+        self.goto_page(url, "checkout").await;
+    }
+
+    /// Opens `url` and waits until its document has loaded, and fails at once when the document
+    /// has no element `main` with the id `main`.
+    pub async fn goto_page(&self, url: &str, main: &str) {
         let navigated = command(self.session(), "Page.navigate", json!({"url": url})).await;
         assert!(
             navigated.get("errorText").is_none(),
             "{url} did not load: {navigated}"
         );
-        let expression = "document.readyState === 'complete' && location.href !== 'about:blank' \
-                          ? document.getElementById('checkout') !== null : null";
+        let selector = format!("main#{main}");
+        let expression = format!(
+            "document.readyState === 'complete' && location.href !== 'about:blank' \
+             ? document.querySelector({selector:?}) !== null : null"
+        );
         let started = tokio::time::Instant::now();
         loop {
-            match self.eval(expression).await.as_bool() {
+            match self.eval(&expression).await.as_bool() {
                 Some(true) => return,
                 Some(false) => {
                     let shown = self.eval("document.body?.innerText ?? null").await;
-                    panic!("{url} is not the checkout page; it shows {shown}");
+                    panic!("{url} is not a page with main#{main}; it shows {shown}");
                 }
                 None => {}
             }
@@ -467,6 +655,17 @@ impl Page {
         self.pause_requests().await;
     }
 
+    /// From now on, the page's network answers every request for an address that ends with
+    /// `suffix` with the JavaScript module `body` itself, and sends the request no further.
+    pub async fn serve_module(&self, suffix: &str, body: String) {
+        self.rules
+            .lock()
+            .expect("rules")
+            .served_modules
+            .push((suffix.to_owned(), body));
+        self.pause_requests().await;
+    }
+
     async fn pause_requests(&self) {
         command(
             self.session(),
@@ -500,13 +699,58 @@ impl Page {
         self.seen.lock().expect("seen").exceptions.clone()
     }
 
-    /// Closes the page's browser context.
+    /// Every address at a host other than 127.0.0.1 that the page or one of its popups asked for
+    /// while their requests were paused, in order. The network refused each, but Base Account's
+    /// window, which the test answered.
+    pub fn outside(&self) -> Vec<String> {
+        self.seen.lock().expect("seen").outside.clone()
+    }
+
+    /// Each policy violation the page's script reported.
+    pub fn violations(&self) -> Vec<Value> {
+        self.seen.lock().expect("seen").violations.clone()
+    }
+
+    /// The address of each `window.open` call the page's script reported.
+    pub fn opens(&self) -> Vec<String> {
+        self.seen.lock().expect("seen").opens.clone()
+    }
+
+    /// Each report of Base Account's window (`popup`), in order.
+    pub fn popup_reports(&self) -> Vec<Value> {
+        self.seen.lock().expect("seen").popup.clone()
+    }
+
+    /// The first value of `expression` that is not null, or null once `limit` has passed first.
+    /// An exception in the page's scripts fails at once.
+    pub async fn value_within(&self, expression: &str, limit: Duration) -> Value {
+        let started = tokio::time::Instant::now();
+        loop {
+            let exceptions = self.exceptions();
+            assert!(
+                exceptions.is_empty(),
+                "the page's scripts threw: {exceptions:?}"
+            );
+            let value = self.eval(expression).await;
+            if !value.is_null() || started.elapsed() >= limit {
+                return value;
+            }
+            tokio::time::sleep(WAIT_PAUSE).await;
+        }
+    }
+
+    /// Closes the page's browser context, its popups with it.
     pub async fn close(self) {
-        browser()
-            .sessions
-            .lock()
-            .expect("sessions")
-            .remove(&self.session);
+        {
+            let mut sessions = browser().sessions.lock().expect("sessions");
+            let mut openers = browser().openers.lock().expect("openers");
+            sessions.remove(&self.shared.session);
+            openers.remove(&self.target);
+            for (session, target) in self.shared.popups.lock().expect("popups").iter() {
+                sessions.remove(session);
+                openers.remove(target);
+            }
+        }
         command(
             None,
             "Target.disposeBrowserContext",
@@ -517,13 +761,12 @@ impl Page {
     }
 }
 
-fn handle_event(
-    session: &str,
-    event: &Value,
-    wallet: &Arc<TestWallet>,
-    seen: &Arc<Mutex<Seen>>,
-    rules: &Arc<Mutex<Rules>>,
-) {
+fn handle_event(shared: &Arc<Shared>, event: &Value) {
+    if event["sessionId"].as_str() != Some(shared.session.as_str()) {
+        popup_event(shared, event);
+        return;
+    }
+    let (session, seen, rules) = (shared.session.as_str(), &shared.seen, &shared.rules);
     let params = &event["params"];
     match event["method"].as_str().unwrap_or_default() {
         "Runtime.bindingCalled" if params["name"] == BINDING => {
@@ -533,7 +776,7 @@ fn handle_event(
             seen.lock().expect("seen").sent.push(Sent::Wallet(
                 request["method"].as_str().unwrap_or_default().to_owned(),
             ));
-            let (wallet, session) = (Arc::clone(wallet), session.to_owned());
+            let (wallet, session) = (Arc::clone(&shared.wallet), session.to_owned());
             tokio::spawn(async move {
                 let answer = wallet
                     .answer(
@@ -556,6 +799,17 @@ fn handle_event(
                 )
                 .await;
             });
+        }
+        "Runtime.bindingCalled" if params["name"] == PAGE_BINDING => {
+            let report: Value =
+                serde_json::from_str(params["payload"].as_str().unwrap_or_default())
+                    .expect("page report");
+            let mut seen = seen.lock().expect("seen");
+            if let Some(violation) = report.get("violation") {
+                seen.violations.push(violation.clone());
+            } else if let Some(open) = report["open"].as_str() {
+                seen.opens.push(open.to_owned());
+            }
         }
         "Network.requestWillBeSent" => {
             if let Some(url) = params["request"]["url"].as_str() {
@@ -592,8 +846,13 @@ fn handle_event(
         }
         "Fetch.requestPaused" => {
             let url = params["request"]["url"].as_str().unwrap_or_default();
+            if leaves_the_machine(url) {
+                seen.lock().expect("seen").outside.push(url.to_owned());
+                fail_request(session, &params["requestId"]);
+                return;
+            }
             let methods = methods_in(&params["request"]["postData"]);
-            let (refuse, hold, answer) = {
+            let (refuse, hold, answer, module) = {
                 let rules = rules.lock().expect("rules");
                 let matches =
                     |parts: &[String]| parts.iter().any(|part| url.contains(part.as_str()));
@@ -606,10 +865,16 @@ fn handle_event(
                     .iter()
                     .find(|(method, _)| methods.contains(method))
                     .map(|(_, answer)| answer.clone());
+                let module = rules
+                    .served_modules
+                    .iter()
+                    .find(|(suffix, _)| url.ends_with(suffix.as_str()))
+                    .map(|(_, body)| body.clone());
                 (
                     matches(&rules.refused) || calls,
                     matches(&rules.held),
                     answer,
+                    module,
                 )
             };
             if hold {
@@ -619,7 +884,20 @@ fn handle_event(
             let id = params["requestId"].clone();
             let session = session.to_owned();
             tokio::spawn(async move {
-                if let Some(answer) = answer {
+                if let Some(module) = module {
+                    let (name, value) = MODULE_CONTENT_TYPE;
+                    command(
+                        Some(&session),
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId": id,
+                            "responseCode": HTTP_OK,
+                            "responseHeaders": [{"name": name, "value": value}],
+                            "body": base64(module.as_bytes()),
+                        }),
+                    )
+                    .await;
+                } else if let Some(answer) = answer {
                     let headers: Vec<Value> = ANSWER_HEADERS
                         .iter()
                         .map(|(name, value)| json!({"name": name, "value": value}))
@@ -654,6 +932,149 @@ fn handle_event(
         }
         _ => {}
     }
+}
+
+/// An event of one of the page's popups, or Chrome's attach to a new one. A new popup is held
+/// until its requests are paused and its binding is in place, then runs. Base Account's window
+/// address is answered with `popup_document`, and every other request to a host other than
+/// 127.0.0.1 is refused; both are recorded. Each report of the window is recorded, and each
+/// request it reports goes to `Popup::answer`, whose reply goes back to the window.
+fn popup_event(shared: &Arc<Shared>, event: &Value) {
+    if shared.popup.is_none() {
+        return;
+    }
+    let params = &event["params"];
+    let method = event["method"].as_str().unwrap_or_default();
+    if method == "Target.attachedToTarget" {
+        let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
+        let target = params["targetInfo"]["targetId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        browser()
+            .sessions
+            .lock()
+            .expect("sessions")
+            .insert(session.clone(), shared.events.clone());
+        browser()
+            .openers
+            .lock()
+            .expect("openers")
+            .insert(target.clone(), shared.events.clone());
+        shared
+            .popups
+            .lock()
+            .expect("popups")
+            .push((session.clone(), target));
+        tokio::spawn(async move {
+            let s = Some(session.as_str());
+            command(
+                s,
+                "Fetch.enable",
+                json!({"patterns": [{"urlPattern": "*"}]}),
+            )
+            .await;
+            command(s, "Runtime.enable", json!({})).await;
+            command(s, "Runtime.addBinding", json!({"name": POPUP_BINDING})).await;
+            command(s, "Runtime.runIfWaitingForDebugger", json!({})).await;
+        });
+        return;
+    }
+    let session = event["sessionId"].as_str().unwrap_or_default().to_owned();
+    match method {
+        "Fetch.requestPaused" => {
+            let url = params["request"]["url"].as_str().unwrap_or_default();
+            let id = params["requestId"].clone();
+            if !leaves_the_machine(url) {
+                tokio::spawn(async move {
+                    command(
+                        Some(&session),
+                        "Fetch.continueRequest",
+                        json!({"requestId": id}),
+                    )
+                    .await;
+                });
+                return;
+            }
+            shared
+                .seen
+                .lock()
+                .expect("seen")
+                .outside
+                .push(url.to_owned());
+            if !(url.starts_with(POPUP_ADDRESS) && params["resourceType"] == "Document") {
+                fail_request(&session, &id);
+                return;
+            }
+            tokio::spawn(async move {
+                command(
+                    Some(&session),
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": id,
+                        "responseCode": HTTP_OK,
+                        "responseHeaders": [{"name": "content-type", "value": "text/html; charset=utf-8"}],
+                        "body": base64(popup_document().as_bytes()),
+                    }),
+                )
+                .await;
+            });
+        }
+        "Runtime.bindingCalled" if params["name"] == POPUP_BINDING => {
+            let report: Value =
+                serde_json::from_str(params["payload"].as_str().unwrap_or_default())
+                    .expect("popup report");
+            shared.seen.lock().expect("seen").popup.push(report.clone());
+            if report.get("request").is_none() {
+                return;
+            }
+            let shared = Arc::clone(shared);
+            tokio::spawn(async move {
+                let request = &report["request"];
+                let Some(popup) = shared.popup.as_ref() else {
+                    return;
+                };
+                let content = popup.answer(&shared.wallet, &request["action"]).await;
+                command(
+                    Some(&session),
+                    "Runtime.evaluate",
+                    json!({"expression": format!(
+                        "window.honistPopupAnswer({}, {content})",
+                        request["id"]
+                    )}),
+                )
+                .await;
+            });
+        }
+        "Runtime.exceptionThrown" => {
+            shared.seen.lock().expect("seen").exceptions.push(format!(
+                "Base Account's window: {}",
+                params["exceptionDetails"]
+            ));
+        }
+        _ => {}
+    }
+}
+
+/// Whether `url` asks the network for a host other than 127.0.0.1.
+fn leaves_the_machine(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+            && url.host_str() != Some(LOCAL_HOST)
+    })
+}
+
+/// Refuses the paused request `id` of `session`, as a network that blocks it.
+fn fail_request(session: &str, id: &Value) {
+    let (session, id) = (session.to_owned(), id.clone());
+    tokio::spawn(async move {
+        command(
+            Some(&session),
+            "Fetch.failRequest",
+            json!({"requestId": id, "errorReason": "BlockedByClient"}),
+        )
+        .await;
+    });
 }
 
 /// The JSON-RPC methods of a request's body, one call or a batch; none for a body that is not

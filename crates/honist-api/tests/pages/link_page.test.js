@@ -1,12 +1,12 @@
-// The link page's script, run with a stand-in wallet and a stand-in engine (harness.js): what it
-// posts, what it asks the wallet, and what it shows.
+// The link page's script (`checkout-page/link.mjs`), run with stand-in wallets and a stand-in
+// engine (harness.js): what it posts, what it asks the wallet, what it offers, and what it shows.
 
 "use strict";
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { load, utf8Hex, steps } = require("./harness.js");
+const { loadLink, utf8Hex, steps } = require("./harness.js");
 
 const MESSAGE_PATH = "/v1/link-page/message";
 const PROOF_PATH = "/v1/link-page/proof";
@@ -24,6 +24,16 @@ const MESSAGE =
 const REFUSAL = { code: "page_unavailable", message: "this link page does not exist, was used, or expired" };
 const NOT_FOUND = 404;
 const OK = 200;
+const BASE_ACCOUNT_BUTTON = "Connect Base Account and sign";
+// The page's address holds the token only until the script loads, so the user goes back to the
+// link the app gave them, not to this page.
+const NO_WALLET_TEXT =
+  "No wallet answers in this browser. Connect Base Account, or open the link the app gave you in a browser with your wallet.";
+// Two wallets that announce themselves through EIP-6963, each with its own account.
+const ANNOUNCED = [
+  { uuid: "6a7c1c33-8f0e-4b8e-9c55-2c7d3f1f0a01", name: "First wallet", accounts: [OTHER_ACCOUNT], signature: "0x" + "1c".repeat(65) },
+  { uuid: "6a7c1c33-8f0e-4b8e-9c55-2c7d3f1f0a02", name: "Second wallet", accounts: [ACCOUNT], signature: SIGNATURE },
+];
 
 /** The engine as the routes answer a page that works. */
 function engine(path) {
@@ -33,12 +43,15 @@ function engine(path) {
 }
 
 function open({ search = `?app_id=${APP_ID}`, hash = `#${TOKEN}`, answer = engine } = {}) {
-  return load("link", { search, hash, wallet: { accounts: [ACCOUNT, OTHER_ACCOUNT], signature: SIGNATURE }, answer });
+  return loadLink({ search, hash, wallet: { accounts: [ACCOUNT, OTHER_ACCOUNT], signature: SIGNATURE }, answer });
 }
 
+const texts = (page) => page.buttons.map((button) => button.textContent);
+
 test("a click posts the wallet's account and the engine's message, signed byte for byte", async () => {
-  const page = open();
-  await page.click();
+  const page = await open();
+  assert.deepEqual(texts(page), ["Connect Browser wallet and sign", BASE_ACCOUNT_BUTTON]);
+  await page.buttons[0].click();
 
   assert.deepEqual(steps(page.calls), [
     "wallet eth_requestAccounts",
@@ -61,57 +74,100 @@ test("a click posts the wallet's account and the engine's message, signed byte f
   assert.ok(page.status.textContent.startsWith(`Done: ${ACCOUNT} `), page.status.textContent);
 });
 
+test("the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts", async () => {
+  const page = await open();
+  assert.deepEqual(page.replaced, [{ address: `/v1/link-page?app_id=${APP_ID}`, callsBefore: 0, walletsAskedBefore: 0 }]);
+  assert.equal(page.location.hash, "", "the fragment is still in the address");
+  await page.buttons[0].click();
+  assert.deepEqual(
+    page.calls.filter((call) => call.to === "engine").map((call) => call.body.page),
+    [TOKEN, TOKEN],
+  );
+});
+
+test("the token leaves the page only in the bodies of its two posts: in no address, no header, and no wallet request", async () => {
+  const page = await open();
+  await page.buttons[0].click();
+  const engineCalls = page.calls.filter((call) => call.to === "engine");
+  assert.deepEqual(engineCalls.map((call) => call.body.page), [TOKEN, TOKEN]);
+  for (const call of page.calls) {
+    const { body, ...rest } = call;
+    const sent = call.to === "engine" ? { ...rest, init: { ...call.init, body: undefined } } : call;
+    assert.ok(!JSON.stringify(sent).includes(TOKEN), `the token outside a post's body: ${JSON.stringify(sent)}`);
+  }
+});
+
+test("each wallet that announces itself gets a button beside Base Account, and only the one picked is asked", async () => {
+  const page = await loadLink({ search: `?app_id=${APP_ID}`, hash: `#${TOKEN}`, announced: ANNOUNCED, answer: engine });
+  assert.deepEqual(texts(page), ["Connect First wallet and sign", "Connect Second wallet and sign", BASE_ACCOUNT_BUTTON]);
+  await page.buttons[1].click();
+
+  const asked = page.calls.filter((call) => call.to === "wallet");
+  assert.deepEqual(asked.map((call) => `${call.wallet} ${call.method}`), [
+    `${ANNOUNCED[1].uuid} eth_requestAccounts`,
+    `${ANNOUNCED[1].uuid} personal_sign`,
+  ]);
+  assert.deepEqual(page.calls.at(-1).body, { app_id: APP_ID, page: TOKEN, address: ACCOUNT, signature: SIGNATURE });
+});
+
+test("the link page offers buttons alone, and no wallet-app link", async () => {
+  for (const wallet of [null, { accounts: [ACCOUNT], signature: SIGNATURE }]) {
+    const page = await loadLink({ search: `?app_id=${APP_ID}`, hash: `#${TOKEN}`, wallet, answer: engine });
+    assert.deepEqual([...new Set(page.created)], ["button"], JSON.stringify(wallet));
+    assert.ok(page.buttons.every((button) => button.tag === "button"), JSON.stringify(wallet));
+  }
+});
+
 test("a refusal shows the engine's message, asks the wallet for no signature, and lets the user try again", async () => {
-  const page = open({ answer: () => ({ status: NOT_FOUND, body: REFUSAL }) });
-  await page.click();
+  const page = await open({ answer: () => ({ status: NOT_FOUND, body: REFUSAL }) });
+  await page.buttons[0].click();
 
   assert.deepEqual(steps(page.calls), ["wallet eth_requestAccounts", `post ${MESSAGE_PATH}`]);
   assert.equal(page.status.textContent, `Not done: ${REFUSAL.message}`);
-  assert.equal(page.button.disabled, false);
+  assert.ok(page.buttons.every((button) => !button.disabled), "a button stays off after a refusal");
 });
 
 test("a fragment the script cannot decode is posted as it is, and the engine's refusal shows", async () => {
   const fragment = "hl_%E0%A4%A";
   let page;
-  assert.doesNotThrow(() => {
-    page = open({ hash: `#${fragment}`, answer: () => ({ status: NOT_FOUND, body: REFUSAL }) });
-  }, "the script stops on the fragment before it installs its click handler");
-  await page.click();
+  await assert.doesNotReject(async () => {
+    page = await open({ hash: `#${fragment}`, answer: () => ({ status: NOT_FOUND, body: REFUSAL }) });
+  }, "the script stops on the fragment it cannot decode");
+  await page.buttons[0].click();
 
   assert.deepEqual(page.calls[1].body, { app_id: APP_ID, page: fragment, address: ACCOUNT });
   assert.equal(page.status.textContent, `Not done: ${REFUSAL.message}`);
 });
 
-test("an address without its app id or its token shows a refusal and offers no click", () => {
+test("an address without its app id or its token shows a refusal and offers no click", async () => {
   for (const address of [{ search: "" }, { search: "?app=x" }, { hash: "" }, { hash: "#" }]) {
-    const page = open(address);
-    assert.equal(page.clickable, false, JSON.stringify(address));
-    assert.equal(page.button.disabled, true, JSON.stringify(address));
+    const page = await open(address);
+    assert.deepEqual(page.buttons, [], JSON.stringify(address));
     assert.match(page.status.textContent, /no app id or no page token/, JSON.stringify(address));
     assert.deepEqual(page.calls, []);
   }
 });
 
-test("a browser with no wallet shows a refusal and offers no click", () => {
-  const page = load("link", { search: `?app_id=${APP_ID}`, hash: `#${TOKEN}` });
-  assert.equal(page.clickable, false);
-  assert.equal(page.button.disabled, true);
-  assert.match(page.status.textContent, /No wallet/);
+test("a browser with no wallet offers Base Account alone, and says so", async () => {
+  const page = await loadLink({ search: `?app_id=${APP_ID}`, hash: `#${TOKEN}` });
+  assert.deepEqual(texts(page), [BASE_ACCOUNT_BUTTON]);
+  assert.equal(page.status.textContent, NO_WALLET_TEXT);
+  assert.deepEqual(page.calls, []);
 });
 
-test("the button is off from the click until the engine has answered each post", async () => {
+test("the buttons are off from the click until the engine has answered each post", async () => {
   const seen = [];
   let page;
-  page = open({
+  page = await open({
     answer: (path) => {
-      seen.push([path, page.button.disabled]);
+      seen.push([path, page.buttons.map((button) => button.disabled)]);
       return engine(path);
     },
   });
-  await page.click();
+  await page.buttons[0].click();
 
-  assert.deepEqual(seen, [[MESSAGE_PATH, true], [PROOF_PATH, true]], "a second click could post again");
-  assert.equal(page.button.disabled, true, "a linked page offers no second click");
+  assert.deepEqual(seen, [[MESSAGE_PATH, [true, true]], [PROOF_PATH, [true, true]]], "a second click could post again");
+  assert.ok(page.buttons.every((button) => button.disabled), "a linked page offers no second click");
 });
 
 test("a wallet that throws a string, an object, null, or a number shows a refusal", async () => {
@@ -122,11 +178,11 @@ test("a wallet that throws a string, an object, null, or a number shows a refusa
       },
       signature: SIGNATURE,
     };
-    const page = load("link", { search: `?app_id=${APP_ID}`, hash: `#${TOKEN}`, wallet });
-    await page.click();
+    const page = await loadLink({ search: `?app_id=${APP_ID}`, hash: `#${TOKEN}`, wallet });
+    await page.buttons[0].click();
 
     assert.equal(page.status.textContent, `Not done: ${String(thrown)}`, JSON.stringify(thrown));
-    assert.equal(page.button.disabled, false, JSON.stringify(thrown));
+    assert.ok(page.buttons.every((button) => !button.disabled), JSON.stringify(thrown));
     assert.deepEqual(page.calls.filter((call) => call.to === "engine"), []);
   }
 });

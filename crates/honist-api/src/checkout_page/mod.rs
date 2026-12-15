@@ -1,16 +1,18 @@
 //! The checkout page (`docs/requirements.md` items 6 and 8, decisions 3 and 14): the page's files,
 //! embedded in the binary from `checkout-page/` and served from the engine's own origin at the
-//! address an order's `checkout_url` names, and the two JSON routes the page's script calls.
+//! address an order's `checkout_url` names, and the two JSON routes the page's script calls. The
+//! files the link page shares with it, the module that finds the wallets and the pinned file of
+//! Base Account's SDK, are embedded here once and served to both pages.
 //!
 //! The routes take no API key, because the user's browser calls them. Each runs as
 //! `honist_http` in a transaction begun for the app its address names, so row-level security
 //! shows it that app's rows only, and an order id of another app reads as no order at all. The
 //! route rolls that transaction back before it replies, on every path (`transaction::roll_back`).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use alloy_primitives::{Address, U256, hex};
+use alloy_primitives::{Address, B256, U256, b256, hex};
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -31,6 +33,7 @@ use uuid::Uuid;
 
 use crate::Api;
 use crate::origin::https_or_loopback;
+use crate::payout_page::sha256;
 use crate::refusal::{Refusal, internal};
 use crate::transaction::roll_back;
 
@@ -47,14 +50,35 @@ pub const RECEIVER_PATH: &str = "/v1/checkout/{app_id}/{order_id}/receiver";
 const FILES_FOLDER: &str = "files";
 
 const HTML: &str = "text/html; charset=utf-8";
-const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
-const CSS: &str = "text/css; charset=utf-8";
+pub(crate) const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
+pub(crate) const CSS: &str = "text/css; charset=utf-8";
 const NO_STORE: &str = "no-store";
 
+/// The pinned file of Base Account's SDK: `package/dist/base-account.min.js` of
+/// `@base-org/account` 2.6.0, unchanged (`checkout-page/vendor/NOTES.md`). This one copy in the
+/// binary is what both pages load, at the user's click on Base Account.
+static BASE_ACCOUNT_FILE: &str =
+    include_str!("../../../../checkout-page/vendor/base-account.min.js");
+/// The SHA-256 of the pinned file, as `checkout-page/vendor/NOTES.md` names it.
+pub const BASE_ACCOUNT_SHA256: B256 =
+    b256!("efca68f8f99e74fbef4fd54e700e67bdb8564480da804c21608e672cb70754ea");
+/// The pinned file's path in a page's file folder, as `checkout-page/wallets.mjs` imports it.
+pub(crate) const BASE_ACCOUNT_PATH: &str = "vendor/base-account.min.js";
+/// The module that finds the wallets and loads Base Account, for both pages.
+static WALLETS_FILE: &str = include_str!("../../../../checkout-page/wallets.mjs");
+const WALLETS_PATH: &str = "wallets.mjs";
+/// The styles the pinned file writes into a page, each allowed by its SHA-256: the dialog it shows
+/// when the browser blocks its window, and that dialog's font. The dialog's font and images are
+/// `data:` addresses.
+const BASE_ACCOUNT_STYLES: &str = "'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+                                   'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='";
+
 const PAGE_HTML: &str = include_str!("../../../../checkout-page/index.html");
-/// The files the page loads, by name: its modules and its style. Nothing else in
-/// `checkout-page/` is served.
-const FILES: [(&str, &str, &str); 9] = [
+/// The files the page loads, by name, besides the two it shares with the link page
+/// (`shared_file`): its modules and its style. The page's route serves no other file in
+/// `checkout-page/`. The link page's route serves two more from there, `link.mjs` and `link.css`
+/// (`link_page::FILES`).
+const FILES: [(&str, &str, &str); 8] = [
     (
         "main.mjs",
         JAVASCRIPT,
@@ -89,11 +113,6 @@ const FILES: [(&str, &str, &str); 9] = [
         "rpc.mjs",
         JAVASCRIPT,
         include_str!("../../../../checkout-page/rpc.mjs"),
-    ),
-    (
-        "wallets.mjs",
-        JAVASCRIPT,
-        include_str!("../../../../checkout-page/wallets.mjs"),
     ),
     (
         "page.css",
@@ -134,16 +153,56 @@ impl PageNode {
         self.0.as_str()
     }
 
-    /// The content security policy of the page and its files: scripts and styles from the
-    /// engine's own origin only, no inline script, connections to the engine's origin and this
-    /// node only, no framing, and no string written into the page as HTML.
+    /// The content security policy of the page and its files (`page_policy`), with connections
+    /// to the engine's origin and this node only.
     fn page_policy(&self) -> String {
-        format!(
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self' {}; \
-             base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
-             require-trusted-types-for 'script'; trusted-types 'none'",
-            self.0.origin().ascii_serialization()
-        )
+        page_policy(&format!("'self' {}", self.0.origin().ascii_serialization()))
+    }
+}
+
+/// The content security policy of the checkout page and the link page, and of their files:
+/// scripts and styles from the engine's own origin only, besides the styles of Base Account's
+/// dialog by their hashes, no inline script, connections to `connect` only, no framing, and no
+/// string written into the page as HTML.
+pub(crate) fn page_policy(connect: &str) -> String {
+    format!(
+        "default-src 'none'; script-src 'self'; style-src 'self' {BASE_ACCOUNT_STYLES}; \
+         font-src data:; img-src data:; connect-src {connect}; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; \
+         trusted-types 'none'"
+    )
+}
+
+/// `bytes` when their SHA-256 is `expected`, and None for any other bytes: the check the engine
+/// runs on the pinned file of Base Account's SDK before it serves the file.
+pub fn pinned_file(bytes: &str, expected: B256) -> Option<&str> {
+    (sha256(bytes.as_bytes()) == expected).then_some(bytes)
+}
+
+/// The pinned file of Base Account's SDK, once its bytes are checked against
+/// `BASE_ACCOUNT_SHA256`, or None when they are other bytes: then neither page gets the file.
+/// The check runs once, at the first request for the file.
+fn base_account_file() -> Option<&'static str> {
+    static CHECKED: LazyLock<Option<&'static str>> = LazyLock::new(|| {
+        let checked = pinned_file(BASE_ACCOUNT_FILE, BASE_ACCOUNT_SHA256);
+        if checked.is_none() {
+            tracing::error!(
+                "the embedded Base Account file is not the pinned one; it is not served"
+            );
+        }
+        checked
+    });
+    *CHECKED
+}
+
+/// A file both pages load, by its path in a page's file folder, with its content type: the
+/// module that finds the wallets, and the pinned file of Base Account's SDK once its bytes are
+/// checked.
+pub(crate) fn shared_file(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        WALLETS_PATH => Some((JAVASCRIPT, WALLETS_FILE)),
+        BASE_ACCOUNT_PATH => base_account_file().map(|file| (JAVASCRIPT, file)),
+        _ => None,
     }
 }
 
@@ -158,13 +217,13 @@ fn base_path(base: &str) -> &str {
         .trim_end_matches('/')
 }
 
-/// The page at `{base}/{app_id}/{order_id}`, its files at `{base}/files/{name}`, and the two JSON
-/// routes, where `{base}` is the path of `checkout_page_base`.
+/// The page at `{base}/{app_id}/{order_id}`, its files at `{base}/files/{name}`, where a name may
+/// hold a folder, and the two JSON routes, where `{base}` is the path of `checkout_page_base`.
 pub(crate) fn routes(checkout_page_base: &str) -> Router<Arc<Api>> {
     let base = base_path(checkout_page_base);
     Router::new()
         .route(&format!("{base}/{{app_id}}/{{order_id}}"), get(page))
-        .route(&format!("{base}/{FILES_FOLDER}/{{name}}"), get(file))
+        .route(&format!("{base}/{FILES_FOLDER}/{{*name}}"), get(file))
         .route(ORDER_PATH, get(order))
         .route(RECEIVER_PATH, get(receiver))
 }
@@ -196,11 +255,13 @@ async fn file(
     let Ok(Path(name)) = name else {
         return Err(Refusal::NotFound);
     };
-    let (_, content_type, body) = FILES
+    let (content_type, body) = FILES
         .iter()
         .find(|(file, _, _)| *file == name)
+        .map(|(_, content_type, body)| (*content_type, *body))
+        .or_else(|| shared_file(&name))
         .ok_or(Refusal::NotFound)?;
-    Ok((page_headers(&api, content_type), *body))
+    Ok((page_headers(&api, content_type), body))
 }
 
 /// The app and order an address names, or the refusal an unknown order gets.

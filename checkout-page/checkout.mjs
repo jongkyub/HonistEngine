@@ -28,6 +28,9 @@ import { Reverted } from "./rpc.mjs";
 
 /** EIP-1193: the user rejected the request in the wallet. */
 export const USER_REJECTED = 4001;
+/** EIP-1193: the user has not authorized the method or the account. Base Account's SDK ends its
+ * connection when it answers so, and the page then offers the wallets again. */
+export const UNAUTHORIZED = 4100;
 /** EIP-1193: the provider does not support the method. */
 export const UNSUPPORTED_METHOD = 4200;
 /** JSON-RPC 2.0: the method does not exist. */
@@ -349,6 +352,16 @@ export function confirmEnd(order, checkedAt) {
   return checkEnd < deadlineEnd ? checkEnd : deadlineEnd;
 }
 
+/** The reason the page stops with when no time to confirm a request is left in `window` at the
+ * browser's clocks `now` (`secondsLeft`), or null while time is left: the order's deadline, a
+ * final stop, when the order's deadline less its pay cutoff is the end of the time to confirm
+ * (`confirmEnd`), and otherwise the receiver check's window, after which a new check moves the
+ * end. */
+export function timeUp(order, window, now) {
+  if (secondsLeft(window, now) > 0) return null;
+  return window.end === order.deadline - order.payCutoff ? "deadline" : RECEIVER_CHECK_WINDOW;
+}
+
 /** The whole seconds left to confirm a wallet request that carries the receiver check of `window`,
  * at `now`, the browser's two clocks (`{ monotonic, wall }`, in milliseconds): the chain time from
  * now to CONFIRM_MARGIN_SECONDS before the window's `end` (`confirmEnd`). Chain time now is the
@@ -401,12 +414,14 @@ export async function walletChain(wallet, timeLimit) {
  * requests end at their time limit, and the wallet's at `timeLimit`. Their reasons count in order:
  * the node's answer first, so an order the chain holds as paid never gets the text of a changed
  * receiver, then the engine's (no answer, then a signing key the engine no longer holds, then a
- * changed receiver), then the page's own window on the receiver check (`inWindow`), last the
- * wallet's chain. A request the engine or the node does not answer stands in the way. Returns the
- * reads, the newest the page has, the request built (null at the pay click), and the window for
- * the time left to confirm (`secondsLeft`): its end (`confirmEnd`), the newest block's time, and
- * `now()`, the browser's two clocks, read when the node answered; throws Stopped with the reason,
- * or the wallet's own error at `eth_chainId`.
+ * changed receiver), then the page's own window on the receiver check (`inWindow`), then, at the
+ * pay click alone, the time left to confirm read from `now()` once both reads have ended
+ * (`timeUp`), last the wallet's chain. Before a request that signs or sends, `payOrder` reads the
+ * time left at the moment it asks. A request the engine or the node does not answer stands in the
+ * way. Returns the reads, the newest the page has, the request built (null at the pay click), and
+ * the window for the time left to confirm (`secondsLeft`): its end (`confirmEnd`), the newest
+ * block's time, and `now()`, the browser's two clocks, read when the node answered; throws
+ * Stopped with the reason, or the wallet's own error at `eth_chainId`.
  *
  * What the checks leave open is the wallet's own confirmation of the request that follows, which
  * the page cannot shorten: while the user holds its window open, the chain, the engine, and the
@@ -435,14 +450,21 @@ export function spendCheck({ order, payer, wallet, receiverAnswer, readNode, tim
     if (receiver.keyRotated) throw new Stopped(SIGNING_KEY_ROTATED);
     if (check === null) throw new Stopped("receiver_changed");
     if (!inWindow(reads.blockTime, check.checkedAt)) throw new Stopped(RECEIVER_CHECK_WINDOW);
+    const window = { end: confirmEnd(order, check.checkedAt), blockTime: reads.blockTime, readAt };
+    const late = build === null ? timeUp(order, window, now()) : null;
+    if (late !== null) throw new Stopped(late);
     if (chain.status === "rejected") throw chain.reason;
     if (chain.value !== order.chainId) throw new Stopped("wrong_chain");
-    return { reads, request, window: { end: confirmEnd(order, check.checkedAt), blockTime: reads.blockTime, readAt } };
+    return { reads, request, window };
   };
 }
 
-/** Whether the `wallet_getCapabilities` answer reports the `atomic` capability as `supported` or
- * `ready` for the chain `chainHex`. A wallet lists a capability it has on every chain under 0x0. */
+/** Whether the `wallet_getCapabilities` answer reports the `atomic` capability for the chain
+ * `chainHex`, in either of two shapes: EIP-5792's `status` of exactly `supported` or `ready`, and
+ * Base Account's `supported: true`. A `status` that is any other string, in another letter case or
+ * with spaces too, means no batch, whatever `supported` says. The chain's own entry counts, or,
+ * when the answer has none, the entry 0x0, under which a wallet lists a capability it has on every
+ * chain; an entry of any other chain never counts. */
 export function atomicReady(capabilities, chainHex) {
   if (capabilities === null || typeof capabilities !== "object") {
     return false;
@@ -458,8 +480,9 @@ export function atomicReady(capabilities, chainHex) {
     }
     return undefined;
   };
-  const status = entry(chain)?.atomic?.status ?? entry(BigInt(ALL_CHAINS))?.atomic?.status;
-  return ATOMIC_STATUSES.includes(status);
+  const atomic = entry(chain)?.atomic ?? entry(BigInt(ALL_CHAINS))?.atomic;
+  if (typeof atomic?.status === "string") return ATOMIC_STATUSES.includes(atomic.status);
+  return atomic?.supported === true;
 }
 
 /** The `wallet_sendCalls` request: the exact approval and the payment with the receiver check
@@ -506,13 +529,18 @@ const sendTransaction = (payer, to, data) => ({ method: "eth_sendTransaction", p
 
 const codeOf = (error) => (error !== null && typeof error === "object" ? error.code : undefined);
 const userRejected = (error) => codeOf(error) === USER_REJECTED;
+const unauthorized = (error) => codeOf(error) === UNAUTHORIZED;
 const methodUnknown = (error) => [UNSUPPORTED_METHOD, METHOD_NOT_FOUND].includes(codeOf(error));
 const batchDeclined = (error) => BATCH_DECLINED.includes(codeOf(error)) || methodUnknown(error);
 
-/** The error to throw after `error` answered a request that sends: the user's rejection, and the
- * page's own refusal of the request, as they are, since nothing was sent then; any other error as
- * MaybeSent. */
-const afterSend = (error) => (userRejected(error) || error instanceof RequestRefused ? error : new MaybeSent(error));
+/** The wallet requests that sign or send, which go out only while time to confirm is left. */
+const SIGNS_OR_SENDS = ["wallet_sendCalls", "eth_signTypedData_v4", "eth_sendTransaction"];
+
+/** The error to throw after `error` answered a request that sends: the user's rejection, the
+ * page's own refusal of the request, and the page's stop before it asked (Stopped), as they are,
+ * since nothing was sent then; any other error as MaybeSent. */
+const afterSend = (error) =>
+  userRejected(error) || error instanceof RequestRefused || error instanceof Stopped ? error : new MaybeSent(error);
 
 /** What `check` gives for the request `build` makes, or null when only the node's run of the
  * payment reverted, for a reason other than the checkout contract's own refusal: a revert of
@@ -530,19 +558,28 @@ async function runsOnTheNode(check, build) {
  * Pays `order` from `payer` by the first method that works: an atomic batch, a permit, or an
  * exact approval. `check` is `spendCheck`'s function: it runs at the pay click and right before
  * each request that sends a transaction or a batch, builds that request, the batch, `payWithPermit`,
- * or `pay` with the receiver check it just fetched, and its reads are the newest the page has.
- * `wallet.request` asks the wallet, and `waitForApproval` resolves once the approval is on chain.
+ * or `pay` with the receiver check it just fetched, and its reads and its window are the newest the
+ * page has. `wallet.request` asks the wallet, `waitForApproval` resolves once the approval is on
+ * chain, and `now()` gives the browser's two clocks.
+ *
+ * Every wallet request of the payment goes through `ask`, the one place that reads the time left
+ * for a request that signs or sends (SIGNS_OR_SENDS): it asks the wallet only while time to
+ * confirm is left in the newest check's window at that moment (`timeUp`), and otherwise throws
+ * Stopped with the reason, having asked nothing.
+ *
  * A rejection in the wallet (4001) ends the payment: the error goes to the caller and no other
- * method is tried. A capabilities request with no answer before `timeLimit()` resolves counts as a
+ * method is tried. So does an error 4100 at a request that does not send (the capabilities request
+ * and the permit signature): the wallet has ended its connection, and a way it lacks is not what
+ * that error says. A capabilities request with no answer before `timeLimit()` resolves counts as a
  * wallet with no atomic batch. A batch the wallet refuses with an error of `BATCH_DECLINED`, or as
- * a method it does not know, goes on to the permit. At the permit signature, any other error, and
- * any answer that is not a 65-byte signature, goes on to exact approval: the wallet has sent
- * nothing then, and a signature it did not give moves no money. Any other error at a request that
- * sends (the batch, the approval, `payWithPermit`, `pay`) throws MaybeSent. A payment the node's
- * run shows reverting stops the payment when it is `pay`, and when it is the permit's and the
- * revert is one of the checkout contract's own errors but `PermitFailed`, since an approval cannot
- * change the contract's answer; any other revert of the permit's goes on to exact approval.
- * Returns the method and the wallet's answer to the request that pays.
+ * a method it does not know, goes on to the permit. At the permit signature, any other error of
+ * the wallet's, and any answer that is not a 65-byte signature, goes on to exact approval: the
+ * wallet has sent nothing then, and a signature it did not give moves no money. Any other error at
+ * a request that sends (the batch, the approval, `payWithPermit`, `pay`) throws MaybeSent. A
+ * payment the node's run shows reverting stops the payment when it is `pay`, and when it is the
+ * permit's and the revert is one of the checkout contract's own errors but `PermitFailed`, since
+ * an approval cannot change the contract's answer; any other revert of the permit's goes on to
+ * exact approval. Returns the method and the wallet's answer to the request that pays.
  *
  * `start.way` is the way this try starts at: "batch", "permit", or "approval". A try that starts
  * past the batch asks for neither the capabilities nor the batch, and one that starts at the exact
@@ -550,8 +587,22 @@ async function runsOnTheNode(check, build) {
  * to the next way, so a later try with the same `start` asks the wallet for that way no more. The
  * exact approval is the last way, and a MaybeSent at its approval or at `pay` keeps it there.
  */
-export async function payOrder({ order, payer, wallet, check, waitForApproval, timeLimit, start = { way: "batch" } }) {
-  const ask = (request) => wallet.request(request.method, request.params);
+export async function payOrder({ order, payer, wallet, check, waitForApproval, timeLimit, now, start = { way: "batch" } }) {
+  let reads;
+  let window;
+  // `check`, which keeps the reads and the window of each check that passes as the newest.
+  const checked = async (build) => {
+    const passed = await check(build);
+    ({ reads, window } = passed);
+    return passed;
+  };
+  const ask = (request) => {
+    if (SIGNS_OR_SENDS.includes(request.method)) {
+      const late = timeUp(order, window, now());
+      if (late !== null) return Promise.reject(new Stopped(late));
+    }
+    return wallet.request(request.method, request.params);
+  };
   // The error to throw after `error` answered a request that sends (`afterSend`). A MaybeSent
   // first moves `start.way` to `next`, the way a later try starts at.
   const sendFailed = (error, next) => {
@@ -563,18 +614,17 @@ export async function payOrder({ order, payer, wallet, check, waitForApproval, t
     ask(request).catch((error) => {
       throw sendFailed(error, next);
     });
-  let { reads } = await check();
+  await checked();
   if (start.way === "batch") {
     const chainHex = quantity(order.chainId);
     let capabilities = null;
     try {
-      capabilities = await within(wallet.request("wallet_getCapabilities", [payer, [chainHex]]), timeLimit);
+      capabilities = await within(ask({ method: "wallet_getCapabilities", params: [payer, [chainHex]] }), timeLimit);
     } catch (error) {
-      if (userRejected(error)) throw error;
+      if (userRejected(error) || unauthorized(error)) throw error;
     }
     if (atomicReady(capabilities, chainHex)) {
-      const batch = await check((receiverCheck) => ({ method: "wallet_sendCalls", params: [batchRequest(order, payer, receiverCheck)] }));
-      reads = batch.reads;
+      const batch = await checked((receiverCheck) => ({ method: "wallet_sendCalls", params: [batchRequest(order, payer, receiverCheck)] }));
       try {
         return { method: "batch", answer: await ask(batch.request) };
       } catch (error) {
@@ -599,13 +649,13 @@ export async function payOrder({ order, payer, wallet, check, waitForApproval, t
     });
     let signature = null;
     try {
-      signature = await wallet.request("eth_signTypedData_v4", [payer, JSON.stringify(typedData)]);
+      signature = await ask({ method: "eth_signTypedData_v4", params: [payer, JSON.stringify(typedData)] });
     } catch (error) {
-      if (userRejected(error)) throw error;
+      if (userRejected(error) || unauthorized(error) || error instanceof Stopped) throw error;
     }
     const permit = splitSignature(signature);
     if (permit !== null) {
-      const payment = await runsOnTheNode(check, (receiverCheck) =>
+      const payment = await runsOnTheNode(checked, (receiverCheck) =>
         sendTransaction(payer, order.checkout, payWithPermitData(terms, order.signature, receiverCheck, permit)),
       );
       if (payment !== null) {
@@ -616,10 +666,10 @@ export async function payOrder({ order, payer, wallet, check, waitForApproval, t
 
   if (reads.allowance < order.amount) {
     const approval = sendTransaction(payer, order.token, approveData(order.checkout, order.amount));
-    await check(() => approval);
+    await checked(() => approval);
     await waitForApproval(await send(approval, "approval"));
   }
-  const payment = await check((receiverCheck) => sendTransaction(payer, order.checkout, payData(terms, order.signature, receiverCheck)));
+  const payment = await checked((receiverCheck) => sendTransaction(payer, order.checkout, payData(terms, order.signature, receiverCheck)));
   return { method: "approval", answer: await send(payment.request, "approval") };
 }
 
@@ -835,4 +885,34 @@ export function checkedWallet(provider, order, payerOf, checkOf) {
       return answer;
     },
   };
+}
+
+/** SLIP-44's coin type of Ethereum, which Trust Wallet's link takes as `coin_id`. */
+const ETHEREUM_COIN_TYPE = 60;
+/**
+ * The wallet apps whose own documentation gives a link that opens a web page inside the app's
+ * browser, each as its name and the link to a page at `origin` and `path`, in the form that
+ * documentation gives:
+ * - MetaMask, docs.metamask.io, "Use deeplinks": `https://link.metamask.io/dapp/{dappUrl}`, the
+ *   page's address without its scheme, as in the documentation's example
+ *   `https://link.metamask.io/dapp/app.uniswap.org`.
+ * - Trust Wallet, its developer guide (github.com/trustwallet/tw-agent-skills,
+ *   skills/sdk/references/trust-developer.md): `https://link.trustwallet.com/open_url?coin_id=60&url=`
+ *   and the page's address, URL-encoded.
+ * - Phantom, docs.phantom.com, "Browse": `https://phantom.com/ul/browse/<url>?ref=<ref>`, the
+ *   page's address and the requesting app's address, each URL-encoded.
+ */
+const WALLET_APP_LINKS = [
+  ["MetaMask", (origin, path) => `https://link.metamask.io/dapp/${new URL(origin).host}${path}`],
+  [
+    "Trust Wallet",
+    (origin, path) => `https://link.trustwallet.com/open_url?coin_id=${ETHEREUM_COIN_TYPE}&url=${encodeURIComponent(origin + path)}`,
+  ],
+  ["Phantom", (origin, path) => `https://phantom.com/ul/browse/${encodeURIComponent(origin + path)}?ref=${encodeURIComponent(origin)}`],
+];
+
+/** The links that open the page at `location` inside each wallet app of WALLET_APP_LINKS, as
+ * `{ name, href }`: each carries the page's origin and path, and nothing else of its address. */
+export function walletAppLinks(location) {
+  return WALLET_APP_LINKS.map(([name, link]) => ({ name, href: link(location.origin, location.pathname) }));
 }

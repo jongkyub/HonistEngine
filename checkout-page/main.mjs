@@ -19,6 +19,7 @@ import {
   RequestRefused,
   SIGNING_KEY_ROTATED,
   Stopped,
+  UNAUTHORIZED,
   USER_REJECTED,
   callsCheckout,
   checkedWallet,
@@ -33,10 +34,11 @@ import {
   timeLeftText,
   tokenCalls,
   waitForApproval,
+  walletAppLinks,
   walletChain,
 } from "./checkout.mjs";
 import { ANSWER_TIME_LIMIT_MILLISECONDS, answerTimeLimit, nodeBatch } from "./rpc.mjs";
-import { discoverWallets } from "./wallets.mjs";
+import { BASE_ACCOUNT_NAME, baseAccount, discoverWallets, endBaseAccount } from "./wallets.mjs";
 
 // The gas of the costliest single pay call, from two measurements in the appendix of
 // docs/checkout-contract.md: 170,278 gas of `payWithPermit` to a receiver that never held USDC,
@@ -71,7 +73,9 @@ const MESSAGES = {
   unavailable: "This order cannot be found. Go back to the app.",
   load_failed: "The order could not be loaded.",
   ready: "Pick the wallet to pay with.",
-  no_wallet: "No wallet found in this browser.",
+  no_wallet: "No wallet found in this browser. Connect Base Account, or open this page in a wallet app.",
+  base_account_unavailable: "Base Account could not be loaded.",
+  disconnected: "Your wallet ended the connection. Pick the wallet to pay with again.",
   connecting: "Confirm in your wallet.",
   connected: "Ready to pay.",
   checking: "Checking that the payment can go through.",
@@ -162,6 +166,7 @@ function show(state, { reason = "", text = MESSAGES[reason || state], retry = nu
   view.retry.hidden = retry === null;
   view.pay.hidden = state !== "connected";
   if (state !== "ready") view.wallets.replaceChildren();
+  if (PAID_STATUSES.includes(state)) endBaseAccount();
 }
 
 /** Shows that the payment stopped for `reason`, with `text` and with `retry` as the step to try
@@ -247,18 +252,43 @@ async function loadToken() {
   showWallets();
 }
 
+/** Offers the wallets: one button for each wallet found in this browser, one for Base Account,
+ * and, when the browser has no wallet, a link for each wallet app that opens this page in its own
+ * browser. */
 function showWallets() {
   const found = wallets();
   show("ready", { reason: found.length === 0 ? "no_wallet" : "" });
+  const button = (name, connected) => {
+    const shown = document.createElement("button");
+    shown.type = "button";
+    shown.textContent = `Connect ${name}`;
+    shown.addEventListener("click", connected);
+    return shown;
+  };
+  const links = found.length === 0 ? walletAppLinks(window.location) : [];
   view.wallets.replaceChildren(
-    ...found.map(({ name, provider: chosen }) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = `Connect ${name}`;
-      button.addEventListener("click", () => connect(chosen));
-      return button;
+    ...found.map(({ name, provider: chosen }) => button(name, () => connect(chosen))),
+    button(BASE_ACCOUNT_NAME, connectBaseAccount),
+    ...links.map(({ name, href }) => {
+      const link = document.createElement("a");
+      link.href = href;
+      link.textContent = `Open in ${name}`;
+      return link;
     }),
   );
+}
+
+/** Loads Base Account's file, at the user's click and not before, and connects its provider. */
+async function connectBaseAccount() {
+  show("connecting");
+  let provider;
+  try {
+    provider = await baseAccount({ appName: order.appName, chainId: order.chainId });
+  } catch {
+    refuse("base_account_unavailable", showWallets);
+    return;
+  }
+  await connect(provider);
 }
 
 async function connect(chosen) {
@@ -352,25 +382,28 @@ function stopped(error, retry = pay) {
   return refuse(...refusalOf(error, retry));
 }
 
-/** The arguments of `refuse` for `error`, a check's reason, the user's rejection, the page's own
- * refusal of a request, or the wallet's error: the reason, then the step to try again (none when
- * left out), then the text when it is not the reason's own. */
+/** The arguments of `refuse` for `error`, a check's reason, the user's rejection, a request the
+ * wallet has not authorized, after which the page offers the wallets again, the page's own refusal
+ * of a request, or the wallet's error: the reason, then the step to try again (none when left
+ * out), then the text when it is not the reason's own. */
 function refusalOf(error, retry) {
   if (error instanceof Stopped) return [error.reason, RETRY_REASONS.includes(error.reason) ? retry : null];
   if (error?.code === USER_REJECTED) return ["rejected"];
+  if (error?.code === UNAUTHORIZED) return ["disconnected", showWallets];
   if (error instanceof RequestRefused) return ["refused"];
   return ["wallet_error", retry, MESSAGES.wallet_error + errorText(error)];
 }
 
 /** Shows the wallet's error `cause` after a request that sends, says that the payment may still
- * have been sent, and offers a retry, while it watches as after a payment it sent: it reads the
- * engine until the engine says paid or expired, and after each read the order's payer on the
- * chain (`payerOnChain`). From then on in this page load, every stop watches the same way
- * (`refuse`). */
+ * have been sent, and offers a retry, the wallets again after a request the wallet has not
+ * authorized, while it watches as after a payment it sent: it reads the engine until the engine
+ * says paid or expired, and after each read the order's payer on the chain (`payerOnChain`). From
+ * then on in this page load, every stop watches the same way (`refuse`). */
 function maybeSent(cause) {
   maybeSentEarlier = true;
+  const retry = cause?.code === UNAUTHORIZED ? showWallets : pay;
   return watch("maybe_sent", {
-    shown: { reason: "wallet_error", text: MESSAGES.maybe_sent + errorText(cause), retry: pay },
+    shown: { reason: "wallet_error", text: MESSAGES.maybe_sent + errorText(cause), retry },
     next: payerOnChain,
   });
 }
@@ -408,7 +441,7 @@ async function pay() {
   endWatch();
   let sent;
   try {
-    sent = await payOrder({ order, payer, wallet, check: checks(), waitForApproval: approvalLands, timeLimit, start });
+    sent = await payOrder({ order, payer, wallet, check: checks(), waitForApproval: approvalLands, timeLimit, now: clocks, start });
   } catch (error) {
     await stopped(error);
     return;

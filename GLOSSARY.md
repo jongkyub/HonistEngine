@@ -104,6 +104,14 @@ _Avoid_: link URL, connect page
 The one-time text a user signs to create a wallet link.
 _Avoid_: message, sign-in message
 
+**Base Account** (Base Account):
+Coinbase's passkey wallet, which a user confirms in its own window at `https://keys.coinbase.com`. The checkout page and the link page offer it next to the wallets in the browser, and load its pinned file only when the user picks it.
+_Avoid_: Base Pay, passkey wallet
+
+**Pinned file** (pinned 파일):
+The one copy of Base Account's code (`@base-org/account` 2.6.0) that the engine holds and serves from its own origin, only when the file's bytes have the SHA-256 that the engine's code names.
+_Avoid_: vendored script, CDN script, SDK bundle
+
 ## Chain
 
 **Checkout contract** (결제 컨트랙트):

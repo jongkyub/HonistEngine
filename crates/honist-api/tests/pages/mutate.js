@@ -1,17 +1,18 @@
 // Shows that the page script tests (link_page.test.js and payout_page.test.js) fail for a wrong
-// version of the link page's or the payout page's script, one wrong version at a time.
-// `just check-api-mutants` runs this script before the API's own wrong versions.
+// version of the link page's script (checkout-page/link.mjs) or the payout page's inline script,
+// one wrong version at a time. `just check-api-mutants` runs this script before the API's own
+// wrong versions.
 //
 // Usage: node crates/honist-api/tests/pages/mutate.js [WORD...]
 // With words, it runs only the wrong versions whose name holds one of them.
 //
-// The script copies the two pages and this folder into target/page-mutants, in the crate's
-// layout, and edits only the copy. One wrong version replaces one text of a page (the text must
-// occur exactly once), runs the tests of the copy, and writes the page back. A wrong version is
-// caught when at least one test fails; a wrong version that names a test is caught only when that
-// test fails. Before the first one, the unchanged copy must pass. The
-// exit status is 0 only when every wrong version is caught. Logs and results.tsv go to
-// target/page-mutants.
+// The script copies the two scripts, the module the link page imports (checkout-page/wallets.mjs),
+// and this folder into target/page-mutants, in the repository's layout, and edits only the copy.
+// One wrong version replaces one text of a page (the text must occur exactly once), runs the tests
+// of the copy, and writes the page back. A wrong version is caught when at least one test fails; a
+// wrong version that names a test is caught only when that test fails. Before the first one, the
+// unchanged copy must pass. The exit status is 0 only when every wrong version is caught. Logs and
+// results.tsv go to target/page-mutants.
 
 "use strict";
 
@@ -19,83 +20,132 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
-const CRATE = path.join(__dirname, "..", "..");
-const REPO = path.join(CRATE, "..", "..");
+const REPO = path.join(__dirname, "..", "..", "..", "..");
 const WORK = path.join(REPO, "target", "page-mutants");
-const COPY = path.join(WORK, "crate");
+const COPY = path.join(WORK, "repo");
 const LOG_DIR = path.join(WORK, "logs");
-const TESTS = path.join("tests", "pages");
+const TESTS = path.join("crates", "honist-api", "tests", "pages");
 const PAGES = {
-  link: path.join("src", "link_page", "page.html"),
-  payout: path.join("src", "payout_page", "page.html"),
+  link: path.join("checkout-page", "link.mjs"),
+  payout: path.join("crates", "honist-api", "src", "payout_page", "page.html"),
 };
+// The files a page script imports, copied beside it.
+const IMPORTED = [path.join("checkout-page", "wallets.mjs")];
 // One run of the page tests takes under a second.
 const RUN_TIMEOUT_MS = 60 * 1000;
 const FAILED_TEST = /^\s*not ok \d+ - (.+)$/gm;
 
-const TOKEN_LINE = "  var token = location.hash.slice(1);";
+// The texts each page writes in its own way, by page.
+const TOKEN_LINE = { link: "const token = location.hash.slice(1);", payout: "  var token = location.hash.slice(1);" };
 const SIGN_PARAMS = "params: [hexOf(built.message), address]";
-const PROOF_FIELDS = "        page: token,\n        address: address,\n        signature: signature";
+const PROOF_FIELDS = {
+  link: "      page: token,\n      address: address,\n      signature: signature",
+  payout: "        page: token,\n        address: address,\n        signature: signature",
+};
+const NO_STORE = { link: '    cache: "no-store",\n', payout: '      cache: "no-store",\n' };
+const SELECTED = { link: "const address = accounts[0];", payout: "var address = accounts[0];" };
+const ENABLED_AGAIN = {
+  link: "    for (const button of wallets.children) button.disabled = false;\n",
+  payout: "      button.disabled = false;\n",
+};
+/** A wrong version that changes `text` (a string for both pages, or one per page) by `change`. */
+const each = (text, change) =>
+  Object.fromEntries(Object.keys(PAGES).map((page) => {
+    const old = typeof text === "string" ? text : text[page];
+    return [page, [old, change(old)]];
+  }));
 
-// (what the wrong version gets wrong, text, replacement) for each of the two pages.
+// (what the wrong version gets wrong, and per page the text and its replacement) for each of the
+// two pages.
 const ON_BOTH_PAGES = [
   ["the proof posts the page's whole address as the page token (V51)",
-    PROOF_FIELDS, PROOF_FIELDS.replace("page: token", "page: location.href")],
-  ["the posts send cookies (V52)", 'credentials: "omit"', 'credentials: "include"'],
-  ["the token loses its last character (V53)", TOKEN_LINE, TOKEN_LINE.replace("slice(1)", "slice(1, -1)")],
+    each(PROOF_FIELDS, (old) => old.replace("page: token", "page: location.href"))],
+  ["the posts send cookies (V52)", each('credentials: "omit"', () => 'credentials: "include"')],
+  ["the token loses its last character (V53)", each(TOKEN_LINE, (old) => old.replace("slice(1)", "slice(1, -1)"))],
   ["the wallet signs other text than the engine's message (V54)",
-    SIGN_PARAMS, SIGN_PARAMS.replace("hexOf(built.message)", 'hexOf(built.message + "\\n")')],
+    each(SIGN_PARAMS, (old) => old.replace("hexOf(built.message)", 'hexOf(built.message + "\\n")'))],
   ["the script decodes the fragment and stops on a malformed escape",
-    TOKEN_LINE, TOKEN_LINE.replace("location.hash.slice(1)", "decodeURIComponent(location.hash.slice(1))")],
+    each(TOKEN_LINE, (old) => old.replace("location.hash.slice(1)", "decodeURIComponent(location.hash.slice(1))"))],
   ["the proof posts another account than the one the wallet selected",
-    PROOF_FIELDS, PROOF_FIELDS.replace("address: address", "address: accounts[accounts.length - 1]")],
-  ["the posts may be served from the cache", '      cache: "no-store",\n', ""],
-  ["the posts name the page as their referrer", 'referrerPolicy: "no-referrer"', 'referrerPolicy: "origin"'],
+    each(PROOF_FIELDS, (old) => old.replace("address: address", "address: accounts[accounts.length - 1]"))],
+  ["the posts may be served from the cache", each(NO_STORE, () => "")],
+  ["the posts name the page as their referrer", each('referrerPolicy: "no-referrer"', () => 'referrerPolicy: "origin"')],
   ["the wallet signs the message's UTF-16 code units, not its UTF-8 bytes",
-    "Array.from(new TextEncoder().encode(text))",
-    'text.split("").map(function (c) { return c.charCodeAt(0); })'],
-  ["a byte under 0x10 loses its leading zero in the signed hex", 'b.toString(16).padStart(2, "0")', "b.toString(16)"],
+    each("Array.from(new TextEncoder().encode(text))", () => 'text.split("").map(function (c) { return c.charCodeAt(0); })')],
+  ["a byte under 0x10 loses its leading zero in the signed hex", each('b.toString(16).padStart(2, "0")', () => "b.toString(16)")],
   ["the page uses the wallet's last account, not its selected one",
-    "var address = accounts[0];", "var address = accounts[accounts.length - 1];"],
+    each(SELECTED, (old) => old.replace("accounts[0]", "accounts[accounts.length - 1]"))],
   ["the page asks for the accounts the wallet already shares, without asking to connect",
-    'method: "eth_requestAccounts"', 'method: "eth_accounts"'],
-  ["a refusal leaves the button disabled", "      button.disabled = false;\n    }\n  });", "    }\n  });"],
+    each('method: "eth_requestAccounts"', () => 'method: "eth_accounts"')],
+  ["a refusal leaves the button disabled", each(ENABLED_AGAIN, () => "")],
 ];
 
 // (what the wrong version gets wrong, page, text, replacement, and the test that must fail for it,
 // when one is named) for one page.
 const ON_ONE_PAGE = [
   ["the message route gets the page's whole address as the page token", "link",
-    "        page: token,\n        address: address\n      });",
-    "        page: location.href,\n        address: address\n      });"],
+    "      page: token,\n      address: address,\n    });",
+    "      page: location.href,\n      address: address,\n    });"],
   ["the message route gets the page's whole address as the page token", "payout",
     "{ page: token, address: address }", "{ page: location.href, address: address }"],
   ["the posts name another app than the page address's", "link",
-    "        app_id: appId,\n        page: token,\n        address: address\n      });",
-    "        app_id: appId.toUpperCase(),\n        page: token,\n        address: address\n      });"],
+    "      app_id: appId,\n      page: token,\n      address: address,\n    });",
+    "      app_id: appId.toUpperCase(),\n      page: token,\n      address: address,\n    });"],
   ["the button stays on while the click's posts wait for the engine (P01)", "link",
-    "    button.disabled = true;\n    try {", "    try {",
-    "the button is off from the click until the engine has answered each post"],
+    "  for (const button of wallets.children) button.disabled = true;\n", "",
+    "the buttons are off from the click until the engine has answered each post"],
+  // The link page takes its wallets from wallets.mjs and offers no wallet-app link.
+  ["the fragment stays in the address when the page loads, so Base Account's file gets the token", "link",
+    'history.replaceState(history.state, "", location.pathname + location.search);\n', "",
+    "the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts"],
+  ["the fragment taken out of the address only at the first click", "link",
+    'history.replaceState(history.state, "", location.pathname + location.search);\n',
+    'window.addEventListener("click", () => history.replaceState(history.state, "", location.pathname + location.search), '
+      + "{ once: true, capture: true });\n",
+    "the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts"],
+  ["the fragment taken out of the address only after the script has asked the wallets", "link",
+    'history.replaceState(history.state, "", location.pathname + location.search);\n',
+    'queueMicrotask(() => history.replaceState(history.state, "", location.pathname + location.search));\n',
+    "the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts"],
+  ["only the first wallet that announces itself is offered", "link",
+    "    ...found.map(({ name, provider }) => button(name, async () => provider)),",
+    "    ...found.slice(0, 1).map(({ name, provider }) => button(name, async () => provider)),",
+    "each wallet that announces itself gets a button beside Base Account, and only the one picked is asked"],
+  ["a wallet-app link on the link page", "link",
+    "    button(BASE_ACCOUNT_NAME, () => baseAccount({ appName: APP_NAME, chainId })),\n",
+    "    button(BASE_ACCOUNT_NAME, () => baseAccount({ appName: APP_NAME, chainId })),\n"
+      + '    Object.assign(document.createElement("a"), {\n'
+      + '      href: `https://link.metamask.io/dapp/${location.host}${location.pathname}`,\n'
+      + '      textContent: "Open in MetaMask",\n'
+      + "    }),\n",
+    "the link page offers buttons alone, and no wallet-app link"],
+  ["no Base Account beside the wallets of the browser", "link",
+    "    button(BASE_ACCOUNT_NAME, () => baseAccount({ appName: APP_NAME, chainId })),\n", "",
+    "a browser with no wallet offers Base Account alone, and says so"],
+  ["the posts carry the token in a request header too", "link",
+    '    headers: { "content-type": "application/json" },',
+    '    headers: { "content-type": "application/json", "x-link-page": token },',
+    "the token leaves the page only in the bodies of its two posts: in no address, no header, and no wallet request"],
   ["a wallet that throws something other than an Error shows no reason (P14)", "link",
     "(error && error.message ? error.message : String(error))", "(error.message)",
     "a wallet that throws a string, an object, null, or a number shows a refusal"],
 ];
 
 const MUTANTS = [
-  ...ON_BOTH_PAGES.flatMap(([what, old, replacement]) =>
-    Object.keys(PAGES).map((page) => ({ name: `${page} page: ${what}`, page, old, replacement }))),
+  ...ON_BOTH_PAGES.flatMap(([what, perPage]) =>
+    Object.entries(perPage).map(([page, [old, replacement]]) => ({ name: `${page} page: ${what}`, page, old, replacement }))),
   ...ON_ONE_PAGE.map(([what, page, old, replacement, caughtBy]) =>
     ({ name: `${page} page: ${what}`, page, old, replacement, caughtBy })),
 ];
 
-function copyCrate() {
+function copyScripts() {
   fs.rmSync(WORK, { recursive: true, force: true });
   fs.mkdirSync(LOG_DIR, { recursive: true });
-  for (const file of Object.values(PAGES)) {
+  for (const file of [...Object.values(PAGES), ...IMPORTED]) {
     fs.mkdirSync(path.dirname(path.join(COPY, file)), { recursive: true });
-    fs.copyFileSync(path.join(CRATE, file), path.join(COPY, file));
+    fs.copyFileSync(path.join(REPO, file), path.join(COPY, file));
   }
-  fs.cpSync(path.join(CRATE, TESTS), path.join(COPY, TESTS), { recursive: true });
+  fs.cpSync(path.join(REPO, TESTS), path.join(COPY, TESTS), { recursive: true });
 }
 
 /** Runs the copy's page tests: their exit status, the names of the failing tests, and the output. */
@@ -121,7 +171,7 @@ function main() {
     throw new Error(`no wrong version's name holds any of: ${words.join(", ")}`);
   }
   const originals = Object.fromEntries(
-    Object.entries(PAGES).map(([page, file]) => [page, fs.readFileSync(path.join(CRATE, file), "utf8")]));
+    Object.entries(PAGES).map(([page, file]) => [page, fs.readFileSync(path.join(REPO, file), "utf8")]));
   const names = new Set();
   for (const mutant of MUTANTS) {
     const count = originals[mutant.page].split(mutant.old).length - 1;
@@ -134,7 +184,7 @@ function main() {
     names.add(mutant.name);
   }
 
-  copyCrate();
+  copyScripts();
   const control = runTests();
   if (control.status !== 0) {
     throw new Error(`the unchanged copy fails its page tests:\n${control.output}`);

@@ -7,9 +7,10 @@ use std::time::Duration;
 use alloy_primitives::{Address, B256, FixedBytes, Signature, address, hex};
 use alloy_sol_types::{SolStruct, eip712_domain};
 use honist_api::wallet_proof::Providers;
-use honist_api::{PageNode, PageNodeError};
+use honist_api::{PageNode, PageNodeError, pinned_file};
 use honist_checkout::CheckoutDeployment;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
@@ -26,8 +27,9 @@ const PAGE_NODE: &str = "https://node.example/rpc";
 /// Provider addresses that carry a key, as a paid node provider's do.
 const PROVIDER_KEY: &str = "k3y-of-the-engine-provider";
 const PAY_CUTOFF_SECONDS: u64 = 45;
-/// The files the page loads, each with its content type.
-const FILES: [(&str, &str); 9] = [
+/// The files the page loads, each with its content type: its own, the module that finds the
+/// wallets, and the pinned file of Base Account's SDK, which the page loads at a click alone.
+const FILES: [(&str, &str); 10] = [
     ("main.mjs", "text/javascript; charset=utf-8"),
     ("checkout.mjs", "text/javascript; charset=utf-8"),
     ("abi.mjs", "text/javascript; charset=utf-8"),
@@ -37,12 +39,25 @@ const FILES: [(&str, &str); 9] = [
     ("rpc.mjs", "text/javascript; charset=utf-8"),
     ("wallets.mjs", "text/javascript; charset=utf-8"),
     ("page.css", "text/css; charset=utf-8"),
+    (BASE_ACCOUNT_FILE, "text/javascript; charset=utf-8"),
 ];
 /// The content security policy of the page and its files with `PAGE_NODE` as the node.
-const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; \
+                           style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+                           'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
+                           font-src data:; img-src data:; \
                            connect-src 'self' https://node.example; base-uri 'none'; \
                            form-action 'none'; frame-ancestors 'none'; \
                            require-trusted-types-for 'script'; trusted-types 'none'";
+/// The pinned file of Base Account's SDK in a page's file folder, its size in bytes, and its
+/// SHA-256 (`checkout-page/vendor/NOTES.md`).
+pub const BASE_ACCOUNT_FILE: &str = "vendor/base-account.min.js";
+const BASE_ACCOUNT_BYTES: usize = 823_297;
+const BASE_ACCOUNT_SHA256: &str =
+    "efca68f8f99e74fbef4fd54e700e67bdb8564480da804c21608e672cb70754ea";
+/// The bytes the needle of the one-copy test takes from the start of the pinned file: long enough
+/// that nothing else in a binary holds them.
+const NEEDLE_BYTES: usize = 4_096;
 
 fn settings() -> PageSettings {
     PageSettings {
@@ -718,6 +733,12 @@ async fn the_page_and_its_files_carry_the_security_headers() {
         assert_eq!(answer.header("x-content-type-options"), "nosniff", "{name}");
         assert_eq!(answer.header("x-frame-options"), "DENY", "{name}");
         assert_eq!(answer.header("cache-control"), "no-store", "{name}");
+        // Base Account's window reaches the page through `window.opener`, which a
+        // `same-origin` opener policy takes away.
+        assert!(
+            !answer.headers.contains_key("cross-origin-opener-policy"),
+            "{name}"
+        );
     }
     let html = fetch(&page_url(&api, &order)).await.reply.text();
     assert!(html.contains("<script type=\"module\" src=\"../files/main.mjs\"></script>"));
@@ -729,7 +750,71 @@ async fn the_page_and_its_files_carry_the_security_headers() {
         "/checkout/files/checkout.test.mjs",
         "/checkout/files/index.html",
         "/checkout/files/",
+        "/checkout/files/vendor/",
+        "/checkout/files/vendor/LICENSE",
+        "/checkout/files/vendor/NOTES.md",
+        "/checkout/files/vendor/base-account.min.js.map",
+        "/checkout/files/link.mjs",
+        "/checkout/files/test/checkout.test.mjs",
     ] {
         assert_eq!(get(&api, missing).await.reply.status, 404, "{missing}");
     }
+}
+
+/// Both pages get the pinned file of Base Account's SDK, byte for byte the file of
+/// `@base-org/account` 2.6.0, from the engine's own origin.
+#[tokio::test]
+async fn both_pages_get_the_pinned_base_account_file() {
+    let api = TestApi::with_page(settings()).await;
+    for path in [
+        format!("/checkout/files/{BASE_ACCOUNT_FILE}"),
+        format!("/v1/link-page/files/{BASE_ACCOUNT_FILE}"),
+    ] {
+        let served = get(&api, &path).await;
+        assert_eq!(served.reply.status, 200, "{path}");
+        assert_eq!(served.reply.body.len(), BASE_ACCOUNT_BYTES, "{path}");
+        assert_eq!(
+            hex::encode(Sha256::digest(&served.reply.body)),
+            BASE_ACCOUNT_SHA256,
+            "{path}"
+        );
+    }
+}
+
+/// The engine serves the pinned file only when its bytes have the pinned SHA-256: the check passes
+/// the bytes it serves, and refuses those bytes less their last byte, and the same bytes against
+/// another hash.
+#[tokio::test]
+async fn only_the_pinned_bytes_of_the_base_account_file_are_served() {
+    let api = TestApi::with_page(settings()).await;
+    let served = get(&api, &format!("/checkout/files/{BASE_ACCOUNT_FILE}")).await;
+    let file = String::from_utf8(served.reply.body).expect("the file is UTF-8");
+    assert_eq!(
+        hex::encode(honist_api::BASE_ACCOUNT_SHA256),
+        BASE_ACCOUNT_SHA256
+    );
+    assert_eq!(
+        pinned_file(&file, honist_api::BASE_ACCOUNT_SHA256),
+        Some(file.as_str())
+    );
+    let shorter = &file[..file.len() - 1];
+    assert_eq!(pinned_file(shorter, honist_api::BASE_ACCOUNT_SHA256), None);
+    let other = B256::from(<[u8; 32]>::from(Sha256::digest(shorter.as_bytes())));
+    assert_eq!(pinned_file(&file, other), None);
+}
+
+/// The binary holds the pinned file once, though both pages serve it: the start of the file the
+/// engine serves occurs exactly once in this test binary, which links the engine's library.
+#[tokio::test]
+async fn the_binary_holds_one_copy_of_the_base_account_file() {
+    let api = TestApi::with_page(settings()).await;
+    let served = get(&api, &format!("/checkout/files/{BASE_ACCOUNT_FILE}")).await;
+    let needle = &served.reply.body[..NEEDLE_BYTES];
+    let binary = std::fs::read(std::env::current_exe().expect("test binary")).expect("read binary");
+    let copies = binary
+        .iter()
+        .enumerate()
+        .filter(|(at, byte)| **byte == needle[0] && binary[*at..].starts_with(needle))
+        .count();
+    assert_eq!(copies, 1);
 }

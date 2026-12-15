@@ -1,0 +1,25 @@
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 40rem;
+  margin: 2rem auto;
+  padding: 0 1rem;
+  line-height: 1.5;
+}
+
+pre {
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: #f3f3f3;
+  padding: 1rem;
+}
+
+button {
+  display: block;
+  margin: 0.5rem 0;
+  font-size: 1rem;
+  padding: 0.5rem 1rem;
+}
+
+[hidden] {
+  display: none;
+}

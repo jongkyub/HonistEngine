@@ -42,9 +42,9 @@ check-api-mutants: db-up
     node crates/honist-api/tests/pages/mutate.js
     python3 -I crates/honist-api/tests/mutate.py
 
-# Runs the inline scripts of the link page and the payout page in Node's vm module, with a stand-in
-# wallet and a stand-in engine, and checks what each posts, asks the wallet, and shows
-# (crates/honist-api/tests/pages). Needs Node 20 or later on PATH.
+# Runs the link page's module (checkout-page/link.mjs) and the payout page's inline script in Node,
+# with a stand-in wallet and a stand-in engine, and checks what each posts, asks the wallet, and
+# shows (crates/honist-api/tests/pages). Needs Node 20 or later on PATH.
 [doc('Runs the link page and payout page scripts against a stand-in wallet and engine')]
 check-pages:
     node --test crates/honist-api/tests/pages/*.test.js
@@ -89,7 +89,7 @@ check-contract-mutants:
 [doc('Runs the checkout page script tests under Node')]
 [working-directory: 'checkout-page']
 check-checkout-page:
-    node --test test/
+    node --test test/*.test.mjs
 
 # Reruns test-vectors/generate.sh and fails when its output differs from test-vectors/checkout.json
 # or test-vectors/checkout-page.json. It runs on a copy, because generate.sh rewrites the files next

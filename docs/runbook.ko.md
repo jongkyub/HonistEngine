@@ -37,6 +37,18 @@ USDC가 움직이지 않을 때, 노드 제공자에 문제가 생겼을 때, �
 | 알림: 웹훅 시크릿을 열 수 없음 | 엔진이 앱의 웹훅 시크릿을 복호화하지 못해서 그 시도에서는 아무것도 보내지 않음. 그 시도는 실패로 세고, 메시지는 일정대로 재시도. | 엔진이 웹훅 시크릿을 암호화할 때 쓴 키로 열고 있는지 확인. 그 키는 배포에 설정한 AWS KMS 키 또는 키 파일. 메시지는 저장돼 있고, 시크릿이 열리면 나감. |
 | 알림: 전달 중 DB 에러 | 전달 poll이 메시지를 claim하거나 시도 결과를 기록하다가 DB 에러가 남. 알림은 poll당 한 번이고, 다음 poll부터 전달이 이어짐. claim이나 기록이 실패한 메시지는 60초 뒤 다시 보낼 차례가 되므로 앱이 같은 메시지를 두 번 받을 수 있음. | DB 상태를 확인하고, worker role이 DB에 연결되는지 확인. 앱은 이벤트 ID(`webhook-id` 헤더)로 다시 온 메시지를 구분. |
 
+## Base Account의 pinned 파일 바꾸기
+
+결제 페이지와 연결 페이지는 엔진 바이너리에 든 pinned 파일 하나로 Base Account를 불러옴. 엔진은 그 파일 바이트의 SHA-256이 엔진 코드에 적힌 값과 같을 때만 파일을 줌. 값이 다르면 엔진은 "the embedded Base Account file is not the pinned one; it is not served" 로그를 남기고, 결제 페이지는 "Base Account could not be loaded."를 보여 줌. `@base-org/account` 패키지의 새 버전으로 바꾸는 순서:
+
+1. npm registry에서 그 버전의 tarball을 받고, tarball이 registry 기록의 `dist.integrity`와 맞는지 확인. tarball 안의 `package/dist/base-account.min.js`를 고치지 않고 패키지 자체의 `LICENSE`와 함께 가져옴.
+2. 새 파일의 SHA-256을 엔진 코드의 그 파일용 상수에 씀.
+3. 두 페이지 CSP의 style hash 두 개를 다시 확인. 이 hash는 파일이 페이지에 쓰는 style 두 개를 허용함. 브라우저가 창을 막았을 때 보여 주는 dialog의 style과 그 dialog 글꼴의 style. 파일에서 각 hash를 계산하는 방법과, hash가 틀리면 실패하는 테스트는 메모 파일에 있음.
+4. pinned 파일 옆의 메모 파일을 고침. 버전, tarball 주소와 SHA-512, 파일 크기와 SHA-256, 라이선스, 파일에 번들된 패키지 각각과 그 버전(같은 tarball의 source map에서 읽음).
+5. 바이너리가 파일을 담고 있으므로 엔진을 다시 빌드.
+
+이 순서에 나오는 이름은 [requirements.ko.md](requirements.ko.md) 부록의 결제 페이지 route 항목에 있음.
+
 ## 부록: 구현 메모 (Claude 참고용)
 
 - USDC pause와 blacklist, 2026-12-09 KST(2026-12-08 17:31 UTC) Base Sepolia에서 확인. USDC `0x036CbD53842c5426634e7929541eC2318f3dCF7e`, `https://sepolia.base.org`로 읽기 전용 `eth_call`, `latest` 블록 기준(시작 시 69146236):

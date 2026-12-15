@@ -29,6 +29,7 @@ import {
   MaybeSent,
   ON_CHAIN,
   PAYMENT_REVERTS,
+  RECEIVER_CHECK_LIFETIME_SECONDS,
   RECEIVER_CHECK_WINDOW,
   RequestRefused,
   SIGNING_KEY_ROTATED,
@@ -51,7 +52,9 @@ import {
   spendCheck,
   splitSignature,
   timeLeftText,
+  timeUp,
   waitForApproval,
+  walletAppLinks,
 } from "../checkout.mjs";
 import { domainSeparator, permitTypedData } from "../eip712.mjs";
 import { NodeError, Reverted } from "../rpc.mjs";
@@ -103,6 +106,9 @@ const SEPARATOR = domainSeparator({
   chainId: order.chainId,
   verifyingContract: order.token,
 });
+/** The seconds from the newest block of `readsOk` to the order's deadline: time to confirm a
+ * request is left at a check's read (`timeUp`), and the deadline has not come. */
+const DEADLINE_AFTER_BLOCK_SECONDS = 60n;
 const readsOk = {
   paidBy: ZERO_ADDRESS,
   paused: false,
@@ -111,7 +117,7 @@ const readsOk = {
   checkoutBlacklisted: false,
   retired: false,
   balance: order.amount,
-  blockTime: order.deadline - 1n,
+  blockTime: order.deadline - DEADLINE_AFTER_BLOCK_SECONDS,
   allowance: 0n,
   nonce: 3n,
   name: TOKEN_NAME,
@@ -139,14 +145,19 @@ const PENDING = "still pending";
 const settledNow = (promise) =>
   Promise.race([promise, new Promise((resolve) => setImmediate(() => resolve(PENDING)))]);
 
-/** A wallet that answers each method by `answers` (a value, an error to throw, or a promise to
- * answer with once it settles) and records every request in `log`. */
+/** A wallet error that is a plain object with a code, as Base Account's SDK gives its errors,
+ * as an answer of `standInWallet`. */
+const plainError = (code) => ({ thrown: { code, message: `plain wallet error ${code}` } });
+
+/** A wallet that answers each method by `answers` (a value, an error to throw, a `plainError`, or
+ * a promise to answer with once it settles) and records every request in `log`. */
 function standInWallet(log, answers) {
   return {
     request: async (method, params) => {
       log.push({ method, params });
       const answer = answers[method];
       if (answer instanceof Error) throw answer;
+      if (answer?.thrown !== undefined) throw answer.thrown;
       return answer;
     },
   };
@@ -158,6 +169,13 @@ const vectorCheck = vectors.receiver_checks.find((check) => check.name === pageV
 const RECEIVER_CHECK = { checkedAt: BigInt(vectorCheck.checked_at), signature: vectorCheck.signature };
 
 const CHECK = "check";
+
+/** The browser's two clocks when the node answers, in milliseconds: 5 seconds of the monotonic
+ * clock, and 2026-12-13 00:00:00 UTC on the wall clock. The stand-ins below read them as now. */
+const READ_AT = { monotonic: 5_000, wall: 1_765_584_000_000 };
+/** The window `standInCheck` gives every check: the receiver check's 120 seconds from the newest
+ * block of `readsOk`, read at READ_AT, so 114 seconds are left to confirm at READ_AT. */
+const TIME_ENOUGH_WINDOW = { end: readsOk.blockTime + 120n, blockTime: readsOk.blockTime, readAt: READ_AT };
 
 /** A check that builds the request it guards with the receiver check `checks(n)` of its n-th
  * engine answer (from 0), records itself in `log` with that request, and answers by `verdict`:
@@ -171,7 +189,7 @@ function standInCheck(log, verdict, checks = () => RECEIVER_CHECK) {
     log.push({ method: CHECK, params: request });
     const answer = verdict(request);
     if (answer instanceof Error) throw answer;
-    return { reads: answer, request, window: null };
+    return { reads: answer, request, window: TIME_ENOUGH_WINDOW };
   };
 }
 
@@ -206,6 +224,7 @@ async function pay({
       await approval(hash);
     },
     timeLimit,
+    now: () => READ_AT,
     start,
   }).catch((error) => ({ error }));
   return { result, requests: log, approvals };
@@ -264,6 +283,27 @@ for (const status of ["supported", "ready"]) {
 test("atomic listed for every chain under 0x0 pays by one batch", async () => {
   const { result } = await pay({ answers: { wallet_getCapabilities: { "0x0": { atomic: { status: "supported" } } } } });
   assert.equal(result.method, "batch");
+});
+
+test("atomic supported: true, Base Account's form, pays by one batch, checked right before it", async () => {
+  const { result, requests } = await pay({ answers: { wallet_getCapabilities: { [CHAIN]: { atomic: { supported: true } } } } });
+  assert.equal(result.method, "batch");
+  assert.deepEqual(requests, [...click, checkBefore(batch), batch]);
+});
+
+test("atomic counts in either form for the order's chain or 0x0 only, and supported only as true", () => {
+  assert.equal(atomicReady({ "0x0": { atomic: { supported: true } } }, CHAIN), true);
+  for (const capabilities of [
+    { "0x2105": { atomic: { supported: true } } },
+    { "0x1": { atomic: { supported: true } }, [CHAIN]: {} },
+    { [CHAIN]: { atomic: { supported: false } } },
+    { [CHAIN]: { atomic: { supported: "true" } } },
+    { [CHAIN]: { atomic: { supported: 1 } } },
+    { [CHAIN]: { atomicBatch: { supported: true } } },
+    { [CHAIN]: { atomic: {} } },
+  ]) {
+    assert.equal(atomicReady(capabilities, CHAIN), false, JSON.stringify(capabilities));
+  }
 });
 
 test("the chain's own entry wins over 0x0, in any letter case", () => {
@@ -364,7 +404,7 @@ test("a domain that differs from the token's leads to exact approval, checked be
 
 for (const [bytes, signature] of [
   [67, `${SIGNATURE_65}0000`],
-  [64, SIGNATURE_65.slice(0, -2)],
+  [64, `${SIGNATURE_65.slice(0, -4)}1b`],
 ]) {
   test(`a ${bytes}-byte permit signature leads to exact approval`, async () => {
     const { result, requests } = await pay({ answers: { ...unsupported, eth_signTypedData_v4: signature } });
@@ -382,9 +422,9 @@ test("an answer to the permit signature that is no 65-byte signature leads to ex
 });
 
 // The errors the review saw wallets give at the permit signature: invalid params, an internal
-// error, unauthorized, disconnected, and a code no standard lists; then the two codes of a method
-// the wallet does not know.
-for (const code of [-32602, -32603, 4100, 4900, 5101, 4200, -32601]) {
+// error, disconnected, and a code no standard lists; then the two codes of a method the wallet
+// does not know.
+for (const code of [-32602, -32603, 4900, 5101, 4200, -32601]) {
   test(`a permit signature that fails with ${code} leads to exact approval`, async () => {
     const { result, requests, approvals } = await pay({ answers: { ...unsupported, eth_signTypedData_v4: walletError(code) } });
     assert.equal(result.method, "approval");
@@ -570,6 +610,10 @@ test("a signature splits into v, r, and s only at 65 bytes and v 27, 28, 0, or 1
   assert.equal(splitSignature(`${SIGNATURE_65.slice(0, -2)}1d`), null);
   assert.equal(splitSignature(`${SIGNATURE_65}00`), null);
   assert.equal(splitSignature(null), null);
+  // 64 bytes whose last byte is a recovery id: no permit, like every other length.
+  for (const last of ["00", "01", "1b", "1c"]) {
+    assert.equal(splitSignature(`${SIGNATURE_65.slice(0, -4)}${last}`), null, `64 bytes ending in ${last}`);
+  }
 });
 
 test("each read that stands in the way is named, a payment on the chain first, and none when all pass", () => {
@@ -641,9 +685,6 @@ const CURRENT = { current: true, check: checkAged(10n) };
 const CHANGED = { current: false, check: null };
 /** The engine's refusal of an order whose checkout contract names another signing key. */
 const KEY_ROTATED = { check: null, keyRotated: true };
-/** The browser's two clocks of `check`'s stand-in when the node answers, in milliseconds: 5 seconds
- * of the monotonic clock, and 2026-12-13 00:00:00 UTC on the wall clock. */
-const READ_AT = { monotonic: 5_000, wall: 1_765_584_000_000 };
 
 /** `spendCheck` against a stand-in engine (`receiver`: a parsed receiver answer, an Error for no
  * answer, a promise of one, or a function of the answer's index from 0 that gives one), node
@@ -686,7 +727,7 @@ const allThree = [...engineAndNode, chainId];
 
 test("a check that finds nothing in the way asks the engine, the node, and the wallet's chain", async () => {
   const { log, fn } = check();
-  // The order's deadline is one second after the newest block, before the check's end 110
+  // The order's deadline is 60 seconds after the newest block, before the check's end 110
   // seconds after it, so the deadline ends the time to confirm.
   assert.deepEqual(await fn(), {
     reads: readsOk,
@@ -1348,6 +1389,353 @@ test("the time-left text gives the seconds, and once none are left tells the use
   assert.equal(timeLeftText(1), "Confirm the payment in your wallet within 1 second.");
   assert.equal(timeLeftText(0), TIME_UP);
   assert.equal(timeLeftText(secondsLeft(window, after(104_000))), TIME_UP);
+});
+
+test("no time left at a check's read stops it: with the deadline when the deadline ends the time to confirm, with the check's window when the check's end does", () => {
+  const margin = BigInt(CONFIRM_MARGIN_SECONDS);
+  const at = (endsAt, blockTime) => ({ end: endsAt, blockTime, readAt: READ_AT });
+  // The order's deadline less its pay cutoff of 20 seconds ends the time, before the check's end.
+  const cutoffOrder = { deadline: BLOCK_TIME + 100n, payCutoff: 20n };
+  const deadlineEnd = cutoffOrder.deadline - cutoffOrder.payCutoff;
+  assert.equal(timeUp(cutoffOrder, at(deadlineEnd, deadlineEnd - margin - 1n), READ_AT), null);
+  assert.equal(timeUp(cutoffOrder, at(deadlineEnd, deadlineEnd - margin), READ_AT), "deadline");
+  assert.equal(timeUp(cutoffOrder, at(deadlineEnd, deadlineEnd - margin + 1n), READ_AT), "deadline");
+  // The check's end comes before the order's deadline.
+  const checkEnd = CHECKED_AT + 120n;
+  const lateOrder = { deadline: checkEnd + 1_000n, payCutoff: 0n };
+  assert.equal(timeUp(lateOrder, at(checkEnd, checkEnd - margin - 1n), READ_AT), null);
+  assert.equal(timeUp(lateOrder, at(checkEnd, checkEnd - margin), READ_AT), RECEIVER_CHECK_WINDOW);
+  // Both ends at once: a new check cannot move the deadline.
+  const sameOrder = { deadline: checkEnd, payCutoff: 0n };
+  assert.equal(timeUp(sameOrder, at(checkEnd, checkEnd - margin), READ_AT), "deadline");
+});
+
+// `payOrder` with the real checks of `spendCheck`, at the edge of the time to confirm, with clocks
+// that stand still: the order's deadline ends it, 1 second left at a check's read asks the wallet,
+// and none stops the payment before the wallet is asked anything more that signs or sends.
+const ONE_SECOND_LEFT = order.deadline - order.payCutoff - BigInt(CONFIRM_MARGIN_SECONDS) - 1n;
+const NO_TIME_LEFT = ONE_SECOND_LEFT + 1n;
+const TIME_ENOUGH = readsOk.blockTime;
+/** The answers of the three ways to pay: a batch; a permit, from a wallet with no atomic batch;
+ * and the exact approval, from a wallet that gives no signature either. */
+const WAYS = {
+  batch: {},
+  permit: { wallet_getCapabilities: {} },
+  approval: { wallet_getCapabilities: {}, eth_signTypedData_v4: null },
+};
+
+/** Pays the order with the answers `WAYS[way]` through `spendCheck`, against a stand-in engine
+ * whose receiver check is dated 10 seconds before each read's newest block and a node whose n-th
+ * read (from 0) gives the newest block's time `blockTimes[n]`, the last one for every later read.
+ * Returns the payment's result, or its error as `{ error }`, and the wallet's requests by method. */
+async function payAt(way, blockTimes) {
+  const log = [];
+  let reads = 0;
+  const blockTime = () => blockTimes[Math.min(reads, blockTimes.length - 1)];
+  const wallet = standInWallet(log, { eth_chainId: CHAIN, ...answersWith(WAYS[way]) });
+  const check = spendCheck({
+    order,
+    payer: PAYER,
+    wallet,
+    receiverAnswer: async () => ({ current: true, check: { checkedAt: blockTime() - 10n, signature: SIGNATURE_65 } }),
+    readNode: async (calls) => {
+      const answers = nodeAnswers({ ...readsOk, blockTime: blockTime() }, calls.length > CHECK_BATCH.length ? "0x" : undefined);
+      reads += 1;
+      return answers;
+    },
+    timeLimit: never,
+    now: () => READ_AT,
+  });
+  const result = await payOrder({
+    order,
+    payer: PAYER,
+    wallet,
+    check,
+    waitForApproval: async () => {},
+    timeLimit: never,
+    now: () => READ_AT,
+  }).catch((error) => ({ error }));
+  return { result, methods: log.map((request) => request.method) };
+}
+
+/** The wallet's requests of each way to pay, by method, up to the payment: each check asks the
+ * wallet's chain. */
+const WAY_REQUESTS = {
+  batch: ["eth_chainId", "wallet_getCapabilities", "eth_chainId", "wallet_sendCalls"],
+  permit: ["eth_chainId", "wallet_getCapabilities", "eth_signTypedData_v4", "eth_chainId", "eth_sendTransaction"],
+  approval: [
+    "eth_chainId",
+    "wallet_getCapabilities",
+    "eth_signTypedData_v4",
+    "eth_chainId",
+    "eth_sendTransaction",
+    "eth_chainId",
+    "eth_sendTransaction",
+  ],
+};
+
+for (const way of Object.keys(WAYS)) {
+  test(`one second left at each check's read pays by ${way === "approval" ? "the exact approval" : `the ${way}`}`, async () => {
+    const { result, methods } = await payAt(way, [ONE_SECOND_LEFT]);
+    assert.equal(result.method, way, String(result.error));
+    assert.deepEqual(methods, WAY_REQUESTS[way]);
+  });
+
+  test(`no time left at the pay click of the ${way} way stops it with the deadline, after the check's read of the wallet's chain`, async () => {
+    const { result, methods } = await payAt(way, [NO_TIME_LEFT]);
+    assert.equal(result.error?.reason, "deadline", String(result.error));
+    assert.deepEqual(methods, ["eth_chainId"]);
+  });
+
+  // Each check before a request that sends: the reads before it leave time, its own leaves none.
+  const sends = WAY_REQUESTS[way].flatMap((method, at) => (at > 0 && method === "eth_chainId" ? [at] : []));
+  sends.forEach((at, index) => {
+    test(`no time left at the check before request ${index + 1} that sends of the ${way} way stops it with the deadline`, async () => {
+      const { result, methods } = await payAt(way, [...Array(index + 1).fill(TIME_ENOUGH), NO_TIME_LEFT]);
+      assert.equal(result.error?.reason, "deadline", String(result.error));
+      assert.deepEqual(methods, WAY_REQUESTS[way].slice(0, at + 1));
+    });
+  });
+}
+
+// The time left to confirm, read at the moment the page asks the wallet for a request that signs
+// or sends, with clocks that move while one step is slow.
+
+/** The wallet requests that sign or send. */
+const SIGNS_OR_SENDS = ["wallet_sendCalls", "eth_signTypedData_v4", "eth_sendTransaction"];
+/** The approval's wait for the chain, as a slow step. */
+const APPROVAL_WAIT = "approval wait";
+/** A slow step of 9 seconds, under the 10 seconds a wallet request the user does not confirm may
+ * take, on both clocks. */
+const SLOW_MILLISECONDS = 9_000;
+const SLOW_SECONDS = 9n;
+const MILLISECONDS_PER_SECOND = 1_000;
+/** How long before its newest block the stand-in engine dates each receiver check, as the engine
+ * does. */
+const CHECK_AGE_SECONDS = 10n;
+const MARGIN = BigInt(CONFIRM_MARGIN_SECONDS);
+/** The seconds left to confirm at a check's read with a receiver check CHECK_AGE_SECONDS old:
+ * 120 - 10 - 6 = 104. */
+const CHECK_SECONDS_LEFT = RECEIVER_CHECK_LIFETIME_SECONDS - CHECK_AGE_SECONDS - MARGIN;
+
+/**
+ * Pays with the answers `WAYS[way]` through `spendCheck` and `payOrder`, against clocks that move
+ * only in the one slow step `slow`: the `nth` request (from 1) of `slow.method`, or the approval's
+ * wait when `slow.method` is APPROVAL_WAIT, moves the monotonic clock by `slow.monotonic` and the
+ * wall clock by `slow.wall` milliseconds before it answers. A slow `eth_chainId` moves them once
+ * the node's answer to the same check has come. The node's newest block is `blockTime(seconds)`,
+ * with `seconds` the whole seconds the larger clock has moved, and the engine dates each receiver
+ * check CHECK_AGE_SECONDS before it. Returns the payment's result, or its error as `{ error }`, the
+ * wallet's requests by method, and each request that signs or sends as its place among them
+ * (`at`) and the seconds left at its ask, read against the window of the newest check that passed.
+ */
+async function payMoving(way, { slow, blockTime }) {
+  const clocks = { ...READ_AT };
+  const now = () => ({ ...clocks });
+  const moved = () =>
+    BigInt(Math.floor(Math.max(clocks.monotonic - READ_AT.monotonic, clocks.wall - READ_AT.wall) / MILLISECONDS_PER_SECOND));
+  const move = () => {
+    clocks.monotonic += slow.monotonic;
+    clocks.wall += slow.wall;
+  };
+  const answers = { eth_chainId: CHAIN, ...answersWith(WAYS[way]) };
+  const methods = [];
+  const asked = [];
+  const counts = {};
+  let newest = null;
+  const wallet = {
+    request: async (method) => {
+      methods.push(method);
+      counts[method] = (counts[method] ?? 0) + 1;
+      if (method === slow.method && counts[method] === slow.nth) {
+        await new Promise((resolve) => setImmediate(resolve));
+        move();
+      }
+      if (SIGNS_OR_SENDS.includes(method)) asked.push({ at: methods.length - 1, left: secondsLeft(newest, now()) });
+      return answers[method];
+    },
+  };
+  const spend = spendCheck({
+    order,
+    payer: PAYER,
+    wallet,
+    receiverAnswer: async () => ({ current: true, check: { checkedAt: blockTime(moved()) - CHECK_AGE_SECONDS, signature: SIGNATURE_65 } }),
+    readNode: async (calls) =>
+      nodeAnswers({ ...readsOk, blockTime: blockTime(moved()) }, calls.length > CHECK_BATCH.length ? "0x" : undefined),
+    timeLimit: never,
+    now,
+  });
+  const result = await payOrder({
+    order,
+    payer: PAYER,
+    wallet,
+    check: async (build) => {
+      const passed = await spend(build);
+      newest = passed.window;
+      return passed;
+    },
+    waitForApproval: async () => {
+      if (slow.method === APPROVAL_WAIT) move();
+    },
+    timeLimit: never,
+    now,
+  }).catch((error) => ({ error }));
+  return { result, methods, asked };
+}
+
+const slowly = (method, nth) => ({ method, nth, monotonic: SLOW_MILLISECONDS, wall: SLOW_MILLISECONDS });
+/** The computer slept through the step: the wall clock moved `seconds` on, and the monotonic
+ * clock stood. */
+const asleep = (method, nth, seconds) => ({ method, nth, monotonic: 0, wall: seconds * MILLISECONDS_PER_SECOND });
+const DEADLINE_END = order.deadline - order.payCutoff;
+
+// The review's cases: a node whose newest block stays 1 second short of no time left, and a wallet
+// slow at its first answer that the pay click waits for.
+for (const way of Object.keys(WAYS)) {
+  test(`one second left at the pay click's node read and an eth_chainId 9 seconds slow stop the ${way} way at the pay click, with the deadline and nothing asked after`, async () => {
+    const { result, methods, asked } = await payMoving(way, {
+      slow: slowly("eth_chainId", 1),
+      blockTime: () => DEADLINE_END - MARGIN - 1n,
+    });
+    assert.equal(result.error?.reason, "deadline", String(result.error));
+    assert.deepEqual(methods, ["eth_chainId"]);
+    assert.deepEqual(asked, []);
+  });
+}
+
+test("one second left at the pay click and a wallet_getCapabilities 9 seconds slow ask for no permit signature, and stop with the deadline", async () => {
+  const { result, methods, asked } = await payMoving("permit", {
+    slow: slowly("wallet_getCapabilities", 1),
+    blockTime: () => DEADLINE_END - MARGIN - 1n,
+  });
+  assert.equal(result.error?.reason, "deadline", String(result.error));
+  assert.deepEqual(methods, ["eth_chainId", "wallet_getCapabilities"]);
+  assert.deepEqual(asked, []);
+});
+
+// Each slow step, the way it slows, and the place in `WAY_REQUESTS[way]` of the request that signs
+// or sends whose ask comes right after it. The n-th eth_chainId is the one of the check right
+// before that request.
+const SLOW_STEPS = [
+  ["batch", "eth_chainId", 2, 3, "the batch"],
+  ["batch", "wallet_getCapabilities", 1, 3, "the batch"],
+  ["permit", "wallet_getCapabilities", 1, 2, "the permit signature"],
+  ["permit", "eth_chainId", 2, 4, "payWithPermit"],
+  ["approval", "wallet_getCapabilities", 1, 2, "the permit signature"],
+  ["approval", "eth_chainId", 2, 4, "the approval"],
+  ["approval", APPROVAL_WAIT, 1, 6, "pay"],
+];
+
+/** Checks the payment of `way` whose ask at `target` had `left` seconds: with time left the wallet
+ * is asked every request and the payment goes out; with none the payment stops with `reason`
+ * before that ask. No request that signs or sends is ever asked with no time left. */
+function askedOnlyInTime(way, { result, methods, asked }, target, left, reason) {
+  for (const request of asked) {
+    assert.ok(request.left > 0, `${methods[request.at]} asked with ${request.left} seconds left`);
+  }
+  if (left > 0) {
+    assert.equal(result.method, way, String(result.error));
+    assert.deepEqual(methods, WAY_REQUESTS[way]);
+    assert.equal(asked.find((request) => request.at === target)?.left, left);
+  } else {
+    assert.equal(result.error?.reason, reason, String(result.error));
+    assert.deepEqual(methods, WAY_REQUESTS[way].slice(0, target));
+  }
+}
+
+for (const [way, method, nth, target, name] of SLOW_STEPS) {
+  const slowText = { [APPROVAL_WAIT]: "an approval wait", eth_chainId: "an eth_chainId" }[method] ?? `a ${method}`;
+  for (const left of [1n, 0n]) {
+    test(`${way} way, ${slowText} 9 seconds slow before ${name}: ${left} second${left === 1n ? "" : "s"} left to the deadline at its ask ${left > 0n ? "asks" : "stops with the deadline"}`, async () => {
+      // The node's newest block moves with the clocks, so the time left at the ask is the
+      // deadline's end less the margin, the slow step, and the block at the start.
+      const start = DEADLINE_END - MARGIN - SLOW_SECONDS - left;
+      const paid = await payMoving(way, { slow: slowly(method, nth), blockTime: (seconds) => start + seconds });
+      askedOnlyInTime(way, paid, target, Number(left), "deadline");
+    });
+  }
+  // The receiver check's end comes first, which only a computer asleep between the check's node
+  // read and the ask reaches: a check that reads after the step gets a new receiver check.
+  if (method === APPROVAL_WAIT || (way === "batch" && method === "wallet_getCapabilities")) continue;
+  for (const left of [1n, 0n]) {
+    test(`${way} way, ${slowText} that the computer slept through before ${name}: ${left} second${left === 1n ? "" : "s"} left to the receiver check's end at its ask ${left > 0n ? "asks" : "stops with the receiver check's retry"}`, async () => {
+      const start = order.deadline - 1_000n;
+      const slow = asleep(method, nth, Number(CHECK_SECONDS_LEFT - left));
+      const paid = await payMoving(way, { slow, blockTime: (seconds) => start + seconds });
+      askedOnlyInTime(way, paid, target, Number(left), RECEIVER_CHECK_WINDOW);
+    });
+  }
+}
+
+// An error 4100 at a request that does not send: the wallet ended its connection, so the try ends
+// with that error (which the page shows as an ended connection, with the wallets offered again),
+// and a later try in the same page load starts at the batch again.
+for (const [form, error] of [
+  ["an Error", walletError(4100)],
+  ["a plain object", plainError(4100)],
+]) {
+  for (const [step, answers, before, next, way] of [
+    ["wallet_getCapabilities", { wallet_getCapabilities: error }, click, {}, "batch"],
+    ["eth_signTypedData_v4", { ...unsupported, eth_signTypedData_v4: error }, [...click, permitSignature()], unsupported, "permit"],
+  ]) {
+    test(`a 4100 as ${form} at ${step} ends the try with that error, never as a way the wallet lacks, and the next try pays`, async () => {
+      const start = { way: "batch" };
+      const { result, requests } = await pay({ answers, start });
+      assert.equal(result.error?.code, 4100, String(result.error));
+      assert.equal(result.error, error instanceof Error ? error : error.thrown);
+      assert.deepEqual(requests, before);
+      assert.equal(start.way, "batch");
+      const again = await pay({ answers: next, start });
+      assert.equal(again.result.method, way, String(again.result.error));
+    });
+  }
+}
+
+test("atomic counts only for a status of exactly supported or ready, and any other status text means no batch, whatever supported says", () => {
+  for (const status of ["supported", "ready"]) {
+    assert.equal(atomicReady({ [CHAIN]: { atomic: { status } } }, CHAIN), true, status);
+    assert.equal(atomicReady({ [CHAIN]: { atomic: { status, supported: true } } }, CHAIN), true, status);
+  }
+  for (const status of ["Supported", "READY", "Ready", " supported", "ready ", "unsupported", ""]) {
+    assert.equal(atomicReady({ [CHAIN]: { atomic: { status } } }, CHAIN), false, JSON.stringify(status));
+    assert.equal(atomicReady({ [CHAIN]: { atomic: { status, supported: true } } }, CHAIN), false, `${JSON.stringify(status)} beside supported: true`);
+  }
+});
+
+test("a wallet error that is a plain object with a code reads by its code: a rejection ends the payment, a declined batch leads to the permit, any other error after a send may have sent", async () => {
+  const rejected = await pay({ answers: { wallet_sendCalls: plainError(4001) } });
+  assert.equal(rejected.result.error.code, 4001);
+  assert.deepEqual(rejected.requests, [...click, checkBefore(batch), batch]);
+  const declined = await pay({ answers: { wallet_sendCalls: plainError(5760) } });
+  assert.equal(declined.result.method, "permit");
+  assert.deepEqual(declined.requests, [...click, checkBefore(batch), batch, ...permitTail]);
+  const capabilitiesRejected = await pay({ answers: { wallet_getCapabilities: plainError(4001) } });
+  assert.equal(capabilitiesRejected.result.error.code, 4001);
+  assert.deepEqual(capabilitiesRejected.requests, click);
+  const failed = await pay({ answers: { ...unsupported, eth_sendTransaction: plainError(-32603) } });
+  assert.ok(failed.result.error instanceof MaybeSent, String(failed.result.error));
+  assert.equal(failed.result.error.cause.code, -32603);
+});
+
+test("each wallet-app link carries the page's origin and path, encoded as its app's documentation asks, and nothing else of its address", () => {
+  const page = "https://pay.example/checkout/0193a6b2-7c1e-7000-8000-000000000001/018f3a2c-7b1e-7000-8000-000000000002";
+  const location = new URL(`${page}?app_id=x&token=y#hl_secret`);
+  assert.deepEqual(walletAppLinks(location), [
+    {
+      name: "MetaMask",
+      href: "https://link.metamask.io/dapp/pay.example/checkout/0193a6b2-7c1e-7000-8000-000000000001/018f3a2c-7b1e-7000-8000-000000000002",
+    },
+    {
+      name: "Trust Wallet",
+      href: `https://link.trustwallet.com/open_url?coin_id=60&url=${encodeURIComponent(page)}`,
+    },
+    {
+      name: "Phantom",
+      href: `https://phantom.com/ul/browse/${encodeURIComponent(page)}?ref=${encodeURIComponent("https://pay.example")}`,
+    },
+  ]);
+  // A port stays in the address.
+  assert.equal(walletAppLinks(new URL("http://127.0.0.1:8080/checkout/a/b?c#d"))[0].href, "https://link.metamask.io/dapp/127.0.0.1:8080/checkout/a/b");
 });
 
 test("a checked wallet never forwards a refused request", async () => {

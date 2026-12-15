@@ -9,7 +9,11 @@
 //!
 //! The token rides in the page address's fragment, which a browser never sends to a server, so it
 //! reaches no request line, log, or `Referer`; the page's script sends it in the body of its two
-//! requests.
+//! requests, and takes it out of the address before any wallet is found or loaded.
+//!
+//! The page's script and style are files of `checkout-page/` (`link.mjs`, `link.css`), served at
+//! `/v1/link-page/files/`, with the module that finds the wallets and the pinned file of Base
+//! Account's SDK, which the checkout page loads too (`checkout_page::shared_file`).
 
 use std::fmt;
 use std::sync::Arc;
@@ -34,10 +38,10 @@ use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Api;
+use crate::checkout_page::{self, CSS, JAVASCRIPT};
 use crate::key::authenticate;
 use crate::payout_page::{
-    self, NONCE_BYTES, PAGE_POLICY, TOKEN_BYTES, contract_address, proof_refusal, sha256,
-    wallet_address,
+    self, NONCE_BYTES, TOKEN_BYTES, contract_address, proof_refusal, sha256, wallet_address,
 };
 use crate::refusal::{Refusal, internal};
 use crate::request::{UserId, read_body};
@@ -71,6 +75,24 @@ const RFC3339_MICROS: &str = "YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"";
 const WALLET_LINKED: &str = "wallet_linked";
 
 const PAGE_HTML: &str = include_str!("page.html");
+/// The text in `PAGE_HTML` that the page's chain id replaces: the chain whose node proves a
+/// signature, for which Base Account signs.
+const CHAIN_ID_MARKER: &str = "{chain_id}";
+/// `GET`: one of the page's files.
+pub const FILES_PATH: &str = "/v1/link-page/files/{*name}";
+/// The page's own files, by name, besides the two it shares with the checkout page.
+const FILES: [(&str, &str, &str); 2] = [
+    (
+        "link.mjs",
+        JAVASCRIPT,
+        include_str!("../../../../checkout-page/link.mjs"),
+    ),
+    (
+        "link.css",
+        CSS,
+        include_str!("../../../../checkout-page/link.css"),
+    ),
+];
 
 /// A page's key, shown once in the page address. `Debug` shows none of it.
 struct PageToken(String);
@@ -109,6 +131,7 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
     Router::new()
         .route(OPEN_PATH, post(open))
         .route(PAGE_PATH, get(page))
+        .route(FILES_PATH, get(file))
         .route(MESSAGE_PATH, post(message))
         .route(PROOF_PATH, post(proof))
 }
@@ -176,21 +199,47 @@ async fn insert_page(
     Ok((token, expires_at))
 }
 
-/// `GET /v1/link-page`: one HTML file with its script inline. The script reads the app id from the
-/// address's query and the token from its fragment, asks the wallet for an account, fetches the
-/// message for it, asks the wallet to sign that message, and posts the signature.
-async fn page() -> impl IntoResponse {
+/// The headers of the page and of each of its files: no inline script or style but Base
+/// Account's dialog styles, and connections to the engine's origin only
+/// (`checkout_page::page_policy`).
+fn page_headers(content_type: &'static str) -> [(axum::http::HeaderName, String); 6] {
+    [
+        (CONTENT_TYPE, content_type.to_owned()),
+        (CACHE_CONTROL, "no-store".to_owned()),
+        (REFERRER_POLICY, "no-referrer".to_owned()),
+        (
+            CONTENT_SECURITY_POLICY,
+            checkout_page::page_policy("'self'"),
+        ),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (X_FRAME_OPTIONS, "DENY".to_owned()),
+    ]
+}
+
+/// `GET /v1/link-page`: the page, with the chain id of the engine's checkout deployment. Its
+/// script (`link.mjs`) reads the app id from the address's query and the token from its
+/// fragment, offers the wallets, asks the one the user picks for an account, fetches the message
+/// for it, asks the wallet to sign that message, and posts the signature.
+async fn page(State(api): State<Arc<Api>>) -> impl IntoResponse {
+    let chain_id = api.signer.deployment().chain_id.get().to_string();
     (
-        [
-            (CONTENT_TYPE, "text/html; charset=utf-8"),
-            (CACHE_CONTROL, "no-store"),
-            (REFERRER_POLICY, "no-referrer"),
-            (CONTENT_SECURITY_POLICY, PAGE_POLICY),
-            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (X_FRAME_OPTIONS, "DENY"),
-        ],
-        PAGE_HTML,
+        page_headers("text/html; charset=utf-8"),
+        PAGE_HTML.replacen(CHAIN_ID_MARKER, &chain_id, 1),
     )
+}
+
+/// `GET /v1/link-page/files/{name}`: one of the page's files.
+async fn file(name: Result<Path<String>, PathRejection>) -> Result<impl IntoResponse, Refusal> {
+    let Ok(Path(name)) = name else {
+        return Err(Refusal::NotFound);
+    };
+    let (content_type, body) = FILES
+        .iter()
+        .find(|(file, _, _)| *file == name)
+        .map(|(_, content_type, body)| (*content_type, *body))
+        .or_else(|| checkout_page::shared_file(&name))
+        .ok_or(Refusal::NotFound)?;
+    Ok((page_headers(content_type), body))
 }
 
 #[derive(Deserialize)]
