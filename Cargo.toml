@@ -14,3 +14,9 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 wildcard_enum_match_arm = "deny"
 match_wildcard_for_single_variants = "deny"
+
+# `crates/honist-keys` turns a panic of `eth-keystore` 0.5.0 on a damaged key file into a refusal at
+# start: it decrypts on a blocking thread and reads the panic from the failed join. That needs the
+# panic to unwind, so the release build keeps unwinding, Cargo's default, here in so many words.
+[profile.release]
+panic = "unwind"

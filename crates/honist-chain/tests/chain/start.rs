@@ -1,7 +1,7 @@
 //! Where reading starts, and what the reader refuses at start.
 
 use alloy_primitives::Address;
-use honist_chain::{Endpoints, Polled, ProviderName, SameEndpoint, StartError};
+use honist_chain::{Endpoints, Polled, ProviderName, SameOrigin, StartError};
 use serde_json::json;
 use url::Url;
 
@@ -52,16 +52,63 @@ async fn a_chain_below_its_deployed_block_stores_nothing_yet() {
     assert_eq!(db.stored(CHAIN).await, chain.blocks(MINED + 2).await);
 }
 
+/// Two endpoints of one scheme, host, and port are one provider, whatever their paths, queries,
+/// fragments, or user names: one provider read twice is not two providers that agree. Two
+/// endpoints that differ only in the port are two providers.
 #[test]
-fn equal_endpoints_are_refused() {
-    let url: Url = "http://127.0.0.1:8545/".parse().expect("url");
-    let same: Url = "http://127.0.0.1:8545".parse().expect("url");
-    let other: Url = "http://127.0.0.1:8546/".parse().expect("url");
-    assert_eq!(
-        Endpoints::new(url.clone(), same).map(|_| ()),
-        Err(SameEndpoint)
-    );
-    assert!(Endpoints::new(url, other).is_ok());
+fn endpoints_of_one_origin_are_refused() {
+    let primary = "http://127.0.0.1:8545/v2/key0?apikey=one";
+    for (name, primary, secondary) in [
+        ("identical", primary, primary),
+        (
+            "a / before the query",
+            primary,
+            "http://127.0.0.1:8545/v2/key0/?apikey=one",
+        ),
+        (
+            "an empty fragment",
+            primary,
+            "http://127.0.0.1:8545/v2/key0?apikey=one#",
+        ),
+        (
+            "a & at the end of the query",
+            primary,
+            "http://127.0.0.1:8545/v2/key0?apikey=one&",
+        ),
+        (
+            "another path",
+            primary,
+            "http://127.0.0.1:8545/v2/key1?apikey=one",
+        ),
+        (
+            "another query",
+            primary,
+            "http://127.0.0.1:8545/v2/key0?apikey=two",
+        ),
+        (
+            "another user name",
+            primary,
+            "http://user@127.0.0.1:8545/v2/key0?apikey=one",
+        ),
+        (
+            "the scheme's default port written out",
+            "http://node.example/v2/key0",
+            "http://node.example:80/v2/key1",
+        ),
+    ] {
+        let primary: Url = primary.parse().expect("url");
+        let secondary: Url = secondary.parse().expect("url");
+        assert_eq!(
+            Endpoints::new(primary, secondary).map(|_| ()),
+            Err(SameOrigin),
+            "{name}"
+        );
+    }
+    let primary: Url = primary.parse().expect("url");
+    let other_port: Url = "http://127.0.0.1:8546/v2/key0?apikey=one"
+        .parse()
+        .expect("url");
+    assert!(Endpoints::new(primary, other_port).is_ok());
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use alloy_signer_local::PrivateKeySigner;
 use honist_api::PublicOrigin;
 use honist_api::wallet_proof::{
     ERC6492_SUFFIX, MIN_NONCE_LEN, Nonce, PROVIDER_CALL_TIMEOUT, Proof, ProofError, ProviderName,
-    Providers, SameEndpoint, SignInMessage, SignInTime, Statement, VALIDATOR_INIT_CODE, prove,
+    Providers, SameOrigin, SignInMessage, SignInTime, Statement, VALIDATOR_INIT_CODE, prove,
 };
 use serde_json::json;
 use tracing::Level;
@@ -64,8 +64,8 @@ const LONG_ANSWER_BYTES: usize = 64 * 1024;
 /// add about 200: some 1,260 in all. Two whole answers of `LONG_ANSWER_BYTES` take 256 KiB of hex.
 const LONGEST_DISAGREEMENT_LINE: usize = 2 * 1024;
 const DISAGREEMENT: &str = "the node providers gave two answers to one wallet proof call";
-/// An endpoint written twice, as a deployment's settings could name it.
-const ENDPOINT: &str = "https://node.example/v1/key-0123";
+/// A provider's endpoint, as a deployment's settings could name it.
+const ENDPOINT: &str = "https://node.example/v1/key-0123?apikey=one";
 
 /// A change to one proxy that makes its provider give no answer.
 pub type ProviderFailure = fn(&Proxy);
@@ -702,14 +702,46 @@ async fn a_validator_answer_other_than_the_byte_1_proves_nothing() {
     );
 }
 
-/// One endpoint written twice is not two providers.
+/// Two endpoints of one scheme, host, and port are one provider, whatever their paths, queries,
+/// fragments, or user names. Two endpoints that differ only in the port are two providers.
 #[test]
-fn one_endpoint_twice_is_not_two_providers() {
+fn endpoints_of_one_origin_are_not_two_providers() {
     let endpoint: url::Url = ENDPOINT.parse().expect("url");
-    assert!(matches!(
-        Providers::new(endpoint.clone(), endpoint),
-        Err(SameEndpoint)
-    ));
+    for (name, other) in [
+        ("identical", ENDPOINT.to_owned()),
+        (
+            "a / before the query",
+            "https://node.example/v1/key-0123/?apikey=one".to_owned(),
+        ),
+        ("an empty fragment", format!("{ENDPOINT}#")),
+        ("a & at the end of the query", format!("{ENDPOINT}&")),
+        (
+            "another path",
+            "https://node.example/v1/key-4567?apikey=one".to_owned(),
+        ),
+        (
+            "another query",
+            "https://node.example/v1/key-0123?apikey=two".to_owned(),
+        ),
+        (
+            "another user name",
+            "https://user@node.example/v1/key-0123?apikey=one".to_owned(),
+        ),
+        (
+            "the scheme's default port written out",
+            "https://node.example:443/v1/key-4567".to_owned(),
+        ),
+    ] {
+        let other: url::Url = other.parse().expect("url");
+        assert!(
+            matches!(Providers::new(endpoint.clone(), other), Err(SameOrigin)),
+            "{name}"
+        );
+    }
+    let other_port: url::Url = "https://node.example:8443/v1/key-0123?apikey=one"
+        .parse()
+        .expect("url");
+    assert!(Providers::new(endpoint, other_port).is_ok());
 }
 
 /// The two providers are asked at once: two answers that each take `HELD_CALL` take less than

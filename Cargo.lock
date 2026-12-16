@@ -2707,6 +2707,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad320b3b96fb2a455a0726d16efe0a5afdbd34b71dea5bc53b05ea057714d4e"
 
 [[package]]
+name = "honist"
+version = "0.1.0"
+dependencies = [
+ "alloy-json-rpc",
+ "alloy-primitives",
+ "alloy-rpc-client",
+ "alloy-signer",
+ "alloy-signer-local",
+ "alloy-sol-types",
+ "alloy-transport",
+ "alloy-transport-http",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "honist-api",
+ "honist-chain",
+ "honist-checkout",
+ "honist-db",
+ "honist-dispatch",
+ "honist-keys",
+ "http-body 1.1.0",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rand 0.8.8",
+ "reqwest",
+ "serde_json",
+ "sqlx",
+ "standardwebhooks",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid 1.29.3",
+]
+
+[[package]]
 name = "honist-api"
 version = "0.1.0"
 dependencies = [
@@ -2847,11 +2886,15 @@ dependencies = [
  "aws-smithy-types",
  "eth-keystore",
  "honist-checkout",
+ "honist-db",
+ "honist-dispatch",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "uuid 1.29.3",
+ "zeroize",
 ]
 
 [[package]]
@@ -5513,6 +5556,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+ "valuable",
+]
+
+[[package]]
+name = "tracing-serde"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704b1aeb7be0d0a84fc9828cae51dab5970fee5088f83d1dd7ee6f6246fc6ff1"
+dependencies = [
+ "serde",
+ "tracing-core",
 ]
 
 [[package]]
@@ -5521,9 +5575,12 @@ version = "0.3.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
 dependencies = [
+ "serde",
+ "serde_json",
  "sharded-slab",
  "thread_local",
  "tracing-core",
+ "tracing-serde",
 ]
 
 [[package]]

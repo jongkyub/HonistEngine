@@ -26,7 +26,7 @@ use alloy_sol_types::{SolCall, SolValue, sol};
 
 pub use erc6492::VALIDATOR_INIT_CODE;
 pub use message::{MIN_NONCE_LEN, Nonce, SignInMessage, SignInTime, Statement};
-pub use providers::{PROVIDER_CALL_TIMEOUT, ProviderName, Providers, SameEndpoint};
+pub use providers::{PROVIDER_CALL_TIMEOUT, ProviderName, Providers, SameOrigin};
 
 use providers::CallAnswer;
 

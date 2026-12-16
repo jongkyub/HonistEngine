@@ -192,6 +192,16 @@ pub enum Alert {
         safe: u64,
         finalized: u64,
     },
+    /// `provider` answered null for the header of a block below its own newest block, the number
+    /// its `eth_blockNumber` answered in the same poll, in each of `polls` polls in a row, which
+    /// is `NULL_HEADER_ALERT_POLLS`. Raised once per such stretch: a poll in which the provider
+    /// answers every header it is asked for below its newest block ends the stretch. The steps
+    /// that need such a block wait for it, as in any poll.
+    ProviderNullHeaders {
+        chain: ChainId,
+        provider: ProviderName,
+        polls: u32,
+    },
     /// The highest stored block `tip` lies more than `MAX_SAFE_LAG_BLOCKS` blocks above the lower
     /// of the two providers' `safe` numbers, or more than `MAX_FINALIZED_LAG_BLOCKS` above the lower
     /// of their `finalized` numbers: a provider's number at `level` stopped rising, and the steps at
@@ -334,6 +344,7 @@ impl Alert {
             Self::FinalizedPaymentBlockReplaced { .. } => "finalized_block_replaced",
             Self::SafeBelowFinalized { .. } => "safe_below_finalized",
             Self::LevelBehind { .. } => "level_behind",
+            Self::ProviderNullHeaders { .. } => "provider_null_headers",
         }
     }
 }
@@ -630,6 +641,18 @@ pub(crate) fn raise(alert: &Alert) {
             primary_number,
             secondary_number,
             "a provider's number at a level stopped rising; the steps at that level wait for it"
+        ),
+        Alert::ProviderNullHeaders {
+            chain,
+            provider,
+            polls,
+        } => tracing::error!(
+            alert = name,
+            chain = chain.get(),
+            provider = provider.as_str(),
+            polls,
+            "a node provider answers null for blocks below its own newest block; the steps that \
+             need those blocks wait"
         ),
         Alert::SafeBelowFinalized {
             chain,

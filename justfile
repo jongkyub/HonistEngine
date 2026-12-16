@@ -67,6 +67,15 @@ check-dispatch-mutants: db-up
 check-test-db-mutants:
     python3 -I crates/honist-test-db/tests/mutate.py
 
+# Applies one wrong version of the honist binary's source (crates/honist/src) at a time and fails
+# when a wrong version passes the binary's tests (crates/honist/tests/mutate.py). Not part of
+# `just check`: it builds a copy of the workspace under target/honist-mutants and runs the binary's
+# tests once per wrong version, one at a time, against the throwaway Postgres of `db-up` and anvil
+# and forge on PATH.
+[doc('Applies each wrong version of the honist binary in turn and fails when its tests still pass')]
+check-honist-mutants: db-up
+    python3 -I crates/honist/tests/mutate.py
+
 [working-directory: 'contracts']
 check-contracts:
     forge fmt --check

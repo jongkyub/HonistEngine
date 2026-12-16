@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use alloy_primitives::{Address, B256, Bloom, Bytes};
 use alloy_rpc_client::RpcClient;
@@ -15,7 +16,7 @@ use honist_checkout::{ChainId, ORDER_PAID_TOPIC0, OrderId};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
-use url::Url;
+use url::{Host, Url};
 
 use crate::facts::{BlockFacts, ChainLog};
 use crate::store::Contracts;
@@ -45,14 +46,22 @@ impl fmt::Debug for Endpoints {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("the primary and the secondary provider are the same endpoint")]
-pub struct SameEndpoint;
+#[error("the primary and the secondary provider have one scheme, host, and port")]
+pub struct SameOrigin;
+
+/// The scheme, the host, and the port of `url`, with the scheme's default port when the URL names
+/// none. Two providers differ in these. A path, a query, a fragment, or a user name does not make
+/// another provider: one provider reached with two API keys on one host is still one provider.
+fn origin(url: &Url) -> (&str, Option<Host<&str>>, Option<u16>) {
+    (url.scheme(), url.host(), url.port_or_known_default())
+}
 
 impl Endpoints {
-    /// Refuses two equal endpoints: one provider read twice is not two providers that agree.
-    pub fn new(primary: Url, secondary: Url) -> Result<Self, SameEndpoint> {
-        if primary == secondary {
-            return Err(SameEndpoint);
+    /// Refuses two endpoints of one origin: one provider read twice is not two providers that
+    /// agree.
+    pub fn new(primary: Url, secondary: Url) -> Result<Self, SameOrigin> {
+        if origin(&primary) == origin(&secondary) {
+            return Err(SameOrigin);
         }
         Ok(Self { primary, secondary })
     }
@@ -239,6 +248,34 @@ pub(crate) struct Provider {
     pub name: ProviderName,
     client: RpcClient,
     url: UrlParts,
+    /// The block number of the provider's last `eth_blockNumber` answer, 0 before one.
+    newest: AtomicU64,
+    /// A `HeaderAnswers` as its number: what the provider's header answers for blocks below
+    /// `newest` said since [`Provider::take_header_answers`] last ran.
+    header_answers: AtomicU8,
+}
+
+/// What a provider's header answers for blocks below its own newest block said over one poll, in
+/// rising order: a null answer outweighs any number of headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HeaderAnswers {
+    /// The provider was asked for no header below its newest block.
+    NotAsked = 0,
+    /// The provider answered every header it was asked for below its newest block.
+    Answered = 1,
+    /// The provider answered null for at least one header below its newest block.
+    Null = 2,
+}
+
+impl HeaderAnswers {
+    fn from_number(number: u8) -> Self {
+        match number {
+            0 => Self::NotAsked,
+            1 => Self::Answered,
+            _ => Self::Null,
+        }
+    }
 }
 
 impl fmt::Debug for Provider {
@@ -256,7 +293,33 @@ impl Provider {
             name,
             url: UrlParts::of(&url),
             client: RpcClient::new_http(url),
+            newest: AtomicU64::new(0),
+            header_answers: AtomicU8::new(HeaderAnswers::NotAsked as u8),
         }
+    }
+
+    /// Notes the provider's answer for the header of block `number`: a header, or null. Only a
+    /// block below the provider's last newest block counts: the newest block itself may still be
+    /// on its way to the node that answers a header request.
+    fn saw_header(&self, number: u64, header: bool) {
+        if number >= self.newest.load(Ordering::Relaxed) {
+            return;
+        }
+        let answer = if header {
+            HeaderAnswers::Answered
+        } else {
+            HeaderAnswers::Null
+        };
+        self.header_answers
+            .fetch_max(answer as u8, Ordering::Relaxed);
+    }
+
+    /// What the provider's header answers below its newest block said since the last call.
+    pub(crate) fn take_header_answers(&self) -> HeaderAnswers {
+        HeaderAnswers::from_number(
+            self.header_answers
+                .swap(HeaderAnswers::NotAsked as u8, Ordering::Relaxed),
+        )
     }
 
     /// Runs `call` within `PROVIDER_CALL_TIMEOUT`. Every error of the provider leaves through
@@ -283,17 +346,21 @@ impl Provider {
         .await
     }
 
-    /// The number of the newest block.
+    /// The number of the newest block, which the provider's later header answers are measured
+    /// against.
     pub async fn head(&self) -> Result<u64, ProviderError> {
-        self.bounded(async {
-            let head: Quantity = self
-                .client
-                .request_noparams("eth_blockNumber")
-                .await
-                .map_err(rpc)?;
-            Ok(head.0)
-        })
-        .await
+        let head = self
+            .bounded(async {
+                let head: Quantity = self
+                    .client
+                    .request_noparams("eth_blockNumber")
+                    .await
+                    .map_err(rpc)?;
+                Ok(head.0)
+            })
+            .await?;
+        self.newest.store(head, Ordering::Relaxed);
+        Ok(head)
     }
 
     /// The numbers of the newest blocks at the `safe` and the `finalized` level, read in one
@@ -343,6 +410,7 @@ impl Provider {
             let mut hashes = Vec::with_capacity(headers.len());
             for (&number, header) in numbers.iter().zip(headers) {
                 let hash = header.await.map_err(rpc).and_then(|header| {
+                    self.saw_header(number, header.is_some());
                     Ok(header
                         .map(|h| checked(number, h))
                         .transpose()?
@@ -373,7 +441,9 @@ impl Provider {
             batch.send().await.map_err(rpc)?;
             let mut blocks: Vec<BlockFacts> = Vec::with_capacity(headers.len());
             for (number, header) in (from..=to).zip(headers) {
-                let Some(header) = header.await.map_err(rpc)? else {
+                let header = header.await.map_err(rpc)?;
+                self.saw_header(number, header.is_some());
+                let Some(header) = header else {
                     break;
                 };
                 let header = checked(number, header)?;
@@ -445,9 +515,9 @@ impl Provider {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             batch.send().await.map_err(rpc)?;
+            let header = header.await.map_err(rpc)?;
+            self.saw_header(number, header.is_some());
             let hash = header
-                .await
-                .map_err(rpc)?
                 .map(|header| checked(number, header))
                 .transpose()?
                 .map(|header| header.hash);

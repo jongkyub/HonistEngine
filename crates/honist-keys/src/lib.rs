@@ -2,6 +2,9 @@
 //! and decision 16): an AWS KMS key by default, an encrypted key file as the fallback, and a plain
 //! key on test chains only. `open_order_signer` opens the key for one checkout deployment and
 //! returns the `OrderSigner` of `honist-checkout`, which checks every signature that key returns.
+//!
+//! The key that opens the apps' webhook secrets (`docs/data-model.md`, appendix line on `apps`)
+//! comes from the same three kinds of source, and `open_webhook_secret_key` opens it.
 
 // A test cannot see a secret printed to the terminal, so this crate prints nothing.
 #![deny(clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro)]
@@ -12,15 +15,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use alloy_primitives::hex;
 use alloy_signer::Signer;
 use alloy_signer_aws::{AwsSigner, AwsSignerError};
 use alloy_signer_local::{LocalSignerError, PrivateKeySigner};
 use aws_config::{BehaviorVersion, SdkConfig};
 use aws_sdk_kms::config::timeout::TimeoutConfig;
-use aws_sdk_kms::error::DisplayErrorContext;
-use aws_sdk_kms::types::KeySpec;
+use aws_sdk_kms::error::{DisplayErrorContext, SdkError};
+use aws_sdk_kms::operation::decrypt::DecryptError;
+use aws_sdk_kms::primitives::Blob;
+use aws_sdk_kms::types::{EncryptionAlgorithmSpec, KeySpec};
 use eth_keystore::KeystoreError;
 use honist_checkout::{ChainId, CheckoutDeployment, OrderSigner, SignerMismatch};
+use honist_dispatch::{KEY_LEN, WebhookSecretKey};
+use zeroize::Zeroizing;
 
 /// The only chains on which a plain key opens: anvil (31337) and Base Sepolia (84532). No setting
 /// widens this list, so a plain key can never sign for a chain where payments are real.
@@ -96,15 +104,159 @@ pub async fn open_order_signer(
     Ok(OrderSigner::new(deployment, key)?)
 }
 
-/// Every call on the returned signer's client, `Sign` included, ends within `KMS_CALL_TIMEOUT`.
-async fn open_kms(key_id: String, aws: &SdkConfig) -> Result<AwsSigner, OpenKeyError> {
+/// Where the key that opens the apps' webhook secrets lives: the same three kinds of source as
+/// the signing key. The key is the 32 bytes of an AES-256 key.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "made once, when the engine starts"
+)]
+pub enum WebhookKeySource {
+    /// Envelope encryption: `encrypted_key` is a data key that the AWS KMS key `key_id` encrypted
+    /// (the `CiphertextBlob` of `GenerateDataKey` with key spec `AES_256`), and KMS decrypts it
+    /// when the key is opened. `aws` holds the credentials, region, and endpoint;
+    /// `WebhookKeySource::aws_kms` takes them from the AWS SDK's default chain.
+    AwsKms {
+        key_id: String,
+        encrypted_key: Vec<u8>,
+        aws: SdkConfig,
+    },
+    /// A Web3 Secret Storage file whose encrypted key is the 32 key bytes, decrypted with
+    /// `passphrase` when it is opened.
+    KeyFile { path: PathBuf, passphrase: Secret },
+    /// The 32 key bytes as 64 hex digits, with or without `0x` before them. Opens on test chains
+    /// only.
+    PlainKey(Secret),
+}
+
+impl WebhookKeySource {
+    /// `WebhookKeySource::AwsKms` with the credentials and region the AWS SDK's default chain
+    /// finds.
+    pub async fn aws_kms(key_id: String, encrypted_key: Vec<u8>) -> Self {
+        Self::AwsKms {
+            key_id,
+            encrypted_key,
+            aws: aws_config::load_defaults(BehaviorVersion::latest()).await,
+        }
+    }
+}
+
+/// Opens the key in `source` that opens the apps' webhook secrets on `chain`. A plain key is
+/// refused unless `chain` is a test chain, and any source whose key is not exactly 32 bytes is
+/// refused.
+pub async fn open_webhook_secret_key(
+    source: WebhookKeySource,
+    chain: ChainId,
+) -> Result<WebhookSecretKey, OpenKeyError> {
+    let bytes: Zeroizing<Vec<u8>> = match source {
+        WebhookKeySource::AwsKms {
+            key_id,
+            encrypted_key,
+            aws,
+        } => decrypt_data_key(key_id, encrypted_key, &aws).await?,
+        WebhookKeySource::KeyFile { path, passphrase } => {
+            open_webhook_key_file(path, passphrase).await?
+        }
+        WebhookKeySource::PlainKey(key) => {
+            if !TEST_CHAINS.contains(&chain) {
+                return Err(OpenKeyError::PlainKeyOutsideTestChain(chain));
+            }
+            let digits = key.0.strip_prefix("0x").unwrap_or(&key.0);
+            if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(OpenKeyError::PlainWebhookKeyInvalid);
+            }
+            // The decode error is dropped, because its text can quote part of the key.
+            let bytes = hex::decode(digits).map_err(|_| OpenKeyError::PlainWebhookKeyInvalid)?;
+            Zeroizing::new(bytes)
+        }
+    };
+    if bytes.len() != KEY_LEN {
+        return Err(OpenKeyError::WebhookKeyLength { bytes: bytes.len() });
+    }
+    let mut key = Zeroizing::new([0; KEY_LEN]);
+    key.copy_from_slice(&bytes);
+    Ok(WebhookSecretKey::from_bytes(*key))
+}
+
+/// A KMS client whose every call, retries included, ends within `KMS_CALL_TIMEOUT`.
+fn kms_client(aws: &SdkConfig) -> aws_sdk_kms::Client {
     let timeouts = TimeoutConfig::builder()
         .operation_timeout(KMS_CALL_TIMEOUT)
         .build();
     let config = aws_sdk_kms::config::Builder::from(aws)
         .timeout_config(timeouts)
         .build();
-    let kms = aws_sdk_kms::Client::from_conf(config);
+    aws_sdk_kms::Client::from_conf(config)
+}
+
+/// Asks KMS to decrypt `encrypted_key` with `key_id`. Naming the key makes KMS refuse a data key
+/// that another KMS key encrypted.
+async fn decrypt_data_key(
+    key_id: String,
+    encrypted_key: Vec<u8>,
+    aws: &SdkConfig,
+) -> Result<Zeroizing<Vec<u8>>, OpenKeyError> {
+    let decrypted = kms_client(aws)
+        .decrypt()
+        .key_id(&key_id)
+        .ciphertext_blob(Blob::new(encrypted_key))
+        .encryption_algorithm(EncryptionAlgorithmSpec::SymmetricDefault)
+        .send()
+        .await
+        .map_err(|source| OpenKeyError::KmsDecrypt {
+            key_id: key_id.clone(),
+            source: Box::new(source),
+        })?;
+    let plaintext = decrypted
+        .plaintext
+        .ok_or(OpenKeyError::KmsNoPlaintext { key_id })?;
+    Ok(Zeroizing::new(plaintext.into_inner()))
+}
+
+/// Decrypts on a blocking thread, as `open_key_file` does, and for the same reason a failed join
+/// means a damaged file.
+async fn open_webhook_key_file(
+    path: PathBuf,
+    passphrase: Secret,
+) -> Result<Zeroizing<Vec<u8>>, OpenKeyError> {
+    let file = path.clone();
+    tokio::task::spawn_blocking(move || {
+        read_key_file(&file)?;
+        eth_keystore::decrypt_key(&file, &passphrase.0)
+            .map(Zeroizing::new)
+            .map_err(|error| keystore_error(file, error))
+    })
+    .await
+    .unwrap_or(Err(OpenKeyError::KeyFileWrongPassphraseOrDamaged { path }))
+}
+
+/// Reads the file once for the OS error kind, which `eth-keystore` keeps only as text.
+fn read_key_file(path: &PathBuf) -> Result<(), OpenKeyError> {
+    std::fs::read(path)
+        .map(|_| ())
+        .map_err(|error| OpenKeyError::KeyFileUnreadable {
+            path: path.clone(),
+            kind: error.kind(),
+        })
+}
+
+/// Keeps no error text of `eth-keystore`, because a JSON error quotes values from the file. The
+/// file was read before, so `eth-keystore`'s own read fails on text that is not UTF-8.
+fn keystore_error(path: PathBuf, error: KeystoreError) -> OpenKeyError {
+    match error {
+        KeystoreError::SerdeJson(_) | KeystoreError::StdIo(_) => OpenKeyError::NotKeyFile { path },
+        KeystoreError::MacMismatch
+        | KeystoreError::ScryptInvalidParams(_)
+        | KeystoreError::ScryptInvalidOuputLen(_)
+        | KeystoreError::AesInvalidKeyNonceLength(_) => {
+            OpenKeyError::KeyFileWrongPassphraseOrDamaged { path }
+        }
+    }
+}
+
+/// Every call on the returned signer's client, `Sign` included, ends within `KMS_CALL_TIMEOUT`.
+async fn open_kms(key_id: String, aws: &SdkConfig) -> Result<AwsSigner, OpenKeyError> {
+    let kms = kms_client(aws);
     let public_key = kms
         .get_public_key()
         .key_id(&key_id)
@@ -142,38 +294,30 @@ async fn open_key_file(
         .unwrap_or(Err(OpenKeyError::KeyFileWrongPassphraseOrDamaged { path }))
 }
 
-/// Keeps no error text of `eth-keystore`, because a JSON error quotes values from the file.
+/// Keeps no error text of `eth-keystore` or of the key it decrypted.
 fn decrypt_key_file(path: PathBuf, passphrase: &Secret) -> Result<PrivateKeySigner, OpenKeyError> {
-    // Read once here for the OS error kind, which `eth-keystore` keeps only as text.
-    if let Err(error) = std::fs::read(&path) {
-        let kind = error.kind();
-        return Err(OpenKeyError::KeyFileUnreadable { path, kind });
-    }
+    read_key_file(&path)?;
     PrivateKeySigner::decrypt_keystore(&path, &passphrase.0).map_err(|error| match error {
-        // The file was read above, so `eth-keystore`'s own read fails on text that is not UTF-8.
-        LocalSignerError::EthKeystoreError(
-            KeystoreError::SerdeJson(_) | KeystoreError::StdIo(_),
-        ) => OpenKeyError::NotKeyFile { path },
-        LocalSignerError::EthKeystoreError(
-            KeystoreError::MacMismatch
-            | KeystoreError::ScryptInvalidParams(_)
-            | KeystoreError::ScryptInvalidOuputLen(_)
-            | KeystoreError::AesInvalidKeyNonceLength(_),
-        )
-        | LocalSignerError::EcdsaError(_)
+        LocalSignerError::EthKeystoreError(error) => keystore_error(path, error),
+        LocalSignerError::EcdsaError(_)
         | LocalSignerError::HexError(_)
         | LocalSignerError::IoError(_) => OpenKeyError::KeyFileWrongPassphraseOrDamaged { path },
     })
 }
 
-/// Why `open_order_signer` returned no signer. No variant holds or prints a passphrase, a private
-/// key, or anything read from a key file.
+/// Why `open_order_signer` returned no signer, or `open_webhook_secret_key` no key. No variant
+/// holds or prints a passphrase, a private key, a webhook secret key, or anything read from a key
+/// file.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenKeyError {
     #[error("a plain signing key is refused on chain {}, which is not a test chain", .0.get())]
     PlainKeyOutsideTestChain(ChainId),
     #[error("the plain signing key is not a secp256k1 private key in hex")]
     PlainKeyInvalid,
+    #[error("the plain webhook secret key is not hex")]
+    PlainWebhookKeyInvalid,
+    #[error("the webhook secret key is {bytes} bytes, and an AES-256 key is {KEY_LEN}")]
+    WebhookKeyLength { bytes: usize },
     #[error("cannot read key file {}: {kind}", path.display())]
     KeyFileUnreadable { path: PathBuf, kind: io::ErrorKind },
     #[error("{} is not a Web3 Secret Storage key file", path.display())]
@@ -190,6 +334,16 @@ pub enum OpenKeyError {
         key_id: String,
         source: Box<AwsSignerError>,
     },
+    #[error(
+        "KMS key {key_id} cannot decrypt the webhook secret key: {}",
+        DisplayErrorContext(source)
+    )]
+    KmsDecrypt {
+        key_id: String,
+        source: Box<SdkError<DecryptError>>,
+    },
+    #[error("KMS key {key_id} decrypted the webhook secret key and returned no plaintext")]
+    KmsNoPlaintext { key_id: String },
     #[error(transparent)]
     SignerMismatch(#[from] SignerMismatch),
 }

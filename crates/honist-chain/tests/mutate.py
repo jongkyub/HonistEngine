@@ -26,8 +26,9 @@ provider or the newest block, a retired state asked of a row below its deployed 
 retired answer that stops the other rows or steps or raises the wrong alert, a paidBy or
 retired() answer read with bytes after its value, a failed or
 unreadable paidBy, header, search, or log answer of one order or block read as no payer, taken
-from the other provider, or stopping the others, a level that stands still without its alert,
-and more.
+from the other provider, or stopping the others, a level that stands still without its alert, a
+provider whose null headers below its own newest block raise no alert, raise it at every poll, or
+are counted for the other provider, and more.
 WRONG_VERSIONS below lists them. EQUIVALENT_VERSIONS lists wrong versions that no test can tell
 from the reader, each with the reason; the script checks that their edits still apply and does
 not run them. `just check-chain-mutants` runs this script.
@@ -363,8 +364,12 @@ WRONG_VERSIONS = [
           (LOG_CHECK, LOG_CHECK.replace("        || log.removed\n", ""))),
     wrong("a log of an address not asked for is accepted", "provider.rs",
           (LOG_CHECK, LOG_CHECK.replace("        || !addresses.contains(&address)\n", ""))),
-    wrong("equal endpoints accepted", "provider.rs",
-          ("if primary == secondary {", "if false && primary == secondary {")),
+    wrong("endpoints of one origin accepted", "provider.rs",
+          ("if origin(&primary) == origin(&secondary) {", "if false && origin(&primary) == origin(&secondary) {")),
+    wrong("endpoints compared as whole URLs", "provider.rs",
+          ("if origin(&primary) == origin(&secondary) {", "if primary == secondary {")),
+    wrong("the port left out of an endpoint's origin", "provider.rs",
+          ("(url.scheme(), url.host(), url.port_or_known_default())", "(url.scheme(), url.host(), None)")),
     wrong("provider calls without a time bound", "provider.rs",
           ("tokio::time::timeout(PROVIDER_CALL_TIMEOUT, call)",
            "tokio::time::timeout(PROVIDER_CALL_TIMEOUT * 100, call)")),
@@ -425,10 +430,10 @@ WRONG_VERSIONS = [
                        "            self.write(None, pair, contracts, pair[0].number).await?;\n"
                        "            self.remember(pair, contracts);\n        }")),
     wrong("the contract rows are read once and kept", "reader.rs",
-          ("    rechecks: recheck::Rechecks,\n}",
-           "    rechecks: recheck::Rechecks,\n    contracts: Option<Contracts>,\n}"),
-          ("            rechecks: recheck::Rechecks::default(),\n        })",
-           "            rechecks: recheck::Rechecks::default(),\n            contracts: None,\n        })"),
+          ("    null_header_polls: Pair<u32>,\n}",
+           "    null_header_polls: Pair<u32>,\n    contracts: Option<Contracts>,\n}"),
+          ("                secondary: 0,\n            },\n        })",
+           "                secondary: 0,\n            },\n            contracts: None,\n        })"),
           (POLL_CONTRACTS,
            "        if self.contracts.is_none() {\n"
            "            self.contracts = self\n                .step(Waited::ContractRows, async |conn| {\n"
@@ -822,8 +827,8 @@ WRONG_VERSIONS = [
     wrong("safe is taken from the primary alone", "reader.rs",
           (SAFE_LEVEL, "        safe: read.primary.safe,\n")),
     wrong("the levels are read once per reader, not per poll", "reader.rs",
-          ("        self.levels = LevelRead::NotRead;\n        match self.poll_once().await {",
-           "        match self.poll_once().await {")),
+          ("        self.levels = LevelRead::NotRead;\n        let polled = self.poll_once().await;",
+           "        let polled = self.poll_once().await;")),
     wrong("the steps at the safe and the finalized level run before the poll's blocks", "reader.rs",
           (SETTLE_CALL, "        Ok(progress.polled)"),
           (ADVANCE_CALL, "        self.settle(&contracts, tip.map(|tip| tip.number)).await?;\n" + ADVANCE_CALL)),
@@ -1149,6 +1154,37 @@ WRONG_VERSIONS = [
            "                    Ok(block)\n                })\n"
            "                .collect::<Result<Vec<_>, ProviderError>>()?\n"
            "                .into_iter()\n                .map(Ok)\n                .collect())\n")),
+    # A provider that answers null for headers below its own newest block: provider_null_headers
+    # once per stretch of NULL_HEADER_ALERT_POLLS polls, with the provider's position.
+    wrong("a stretch of null headers raises no alert", "reader.rs",
+          ("                    if *polls == NULL_HEADER_ALERT_POLLS {\n",
+           "                    if false && *polls == NULL_HEADER_ALERT_POLLS {\n")),
+    wrong("a stretch of null headers alerts in every poll past its bound", "reader.rs",
+          ("                    if *polls == NULL_HEADER_ALERT_POLLS {\n",
+           "                    if *polls >= NULL_HEADER_ALERT_POLLS {\n")),
+    wrong("a poll that answers every header does not end the stretch", "reader.rs",
+          ("                HeaderAnswers::Answered => *polls = 0,\n",
+           "                HeaderAnswers::Answered => {}\n")),
+    wrong("a poll that asks for no header ends the stretch", "reader.rs",
+          ("                HeaderAnswers::NotAsked => {}\n",
+           "                HeaderAnswers::NotAsked => *polls = 0,\n")),
+    wrong("provider_null_headers names the secondary for either provider", "reader.rs",
+          ("                            provider: provider.name,\n                            polls: *polls,\n",
+           "                            provider: ProviderName::Secondary,\n                            polls: *polls,\n")),
+    wrong("a null for the newest block counts", "provider.rs",
+          ("        if number >= self.newest.load(Ordering::Relaxed) {\n",
+           "        if number > self.newest.load(Ordering::Relaxed) {\n")),
+    wrong("the newest block is not kept from the head read", "provider.rs",
+          ("        self.newest.store(head, Ordering::Relaxed);\n", "")),
+    wrong("a null in the read of new blocks counts for nothing", "provider.rs",
+          ("                let header = header.await.map_err(rpc)?;\n                self.saw_header(number, header.is_some());\n",
+           "                let header = header.await.map_err(rpc)?;\n")),
+    wrong("a null in the read of hashes counts for nothing", "provider.rs",
+          ("                    self.saw_header(number, header.is_some());\n                    Ok(header\n",
+           "                    Ok(header\n")),
+    wrong("a null in the read of the safe block counts for nothing", "provider.rs",
+          ("            let header = header.await.map_err(rpc)?;\n            self.saw_header(number, header.is_some());\n            let hash = header\n",
+           "            let header = header.await.map_err(rpc)?;\n            let hash = header\n")),
     # Each block's log answers of a recheck stand alone.
     wrong("a failed recheck log request takes the other provider's", "reader/recheck.rs",
           (RECHECK_PAIR, RECHECK_PAIR.replace("= (primary, secondary)", "= " + EITHER))),

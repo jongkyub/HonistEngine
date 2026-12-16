@@ -16,7 +16,7 @@ use alloy_primitives::{Address, Bytes, U64, hex};
 use alloy_rpc_client::RpcClient;
 use alloy_transport::TransportError;
 use serde::Serialize;
-use url::Url;
+use url::{Host, Url};
 
 use super::ProofError;
 
@@ -48,8 +48,15 @@ impl fmt::Display for ProviderName {
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("the primary and the secondary provider are the same endpoint")]
-pub struct SameEndpoint;
+#[error("the primary and the secondary provider have one scheme, host, and port")]
+pub struct SameOrigin;
+
+/// The scheme, the host, and the port of `url`, with the scheme's default port when the URL names
+/// none. Two providers differ in these. A path, a query, a fragment, or a user name does not make
+/// another provider: one provider reached with two API keys on one host is still one provider.
+fn origin(url: &Url) -> (&str, Option<Host<&str>>, Option<u16>) {
+    (url.scheme(), url.host(), url.port_or_known_default())
+}
 
 /// The JSON-RPC endpoints of the two node providers, `RPC_URL_PRIMARY` and `RPC_URL_SECONDARY` in
 /// the deployment settings. Its `Debug` output shows neither URL.
@@ -87,10 +94,11 @@ impl CallAnswer {
 }
 
 impl Providers {
-    /// Refuses two equal endpoints: one provider read twice is not two providers that agree.
-    pub fn new(primary: Url, secondary: Url) -> Result<Self, SameEndpoint> {
-        if primary == secondary {
-            return Err(SameEndpoint);
+    /// Refuses two endpoints of one origin: one provider read twice is not two providers that
+    /// agree.
+    pub fn new(primary: Url, secondary: Url) -> Result<Self, SameOrigin> {
+        if origin(&primary) == origin(&secondary) {
+            return Err(SameOrigin);
         }
         Ok(Self {
             primary: Node::new(ProviderName::Primary, primary),

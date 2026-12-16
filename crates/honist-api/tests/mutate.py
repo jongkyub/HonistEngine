@@ -10,12 +10,12 @@ as sent, a reply that takes a field from the request's own reads instead of the 
 check that lets a wrong key in, a body read before the key is checked in full, a key replaced while
 the body was held back and not checked again, a reply that is not JSON, a list that shows another
 user's orders, a wallet proof that checks a message other than the engine's own or takes one node
-provider's word, a payout page or a link page that works twice or after its expiry, a used mark
-outside the proof's transaction, a link without its `wallet_linked` message or a message without
-its link, a link route on the worker role, a send signed for a wallet other than the receiving
-user's current link, a send's transaction held open while the signer signs, a relink during a
-send answered with another code or with the signature, a body read past its limit, a secret in a
-log line, and so on. MUTANTS below lists them, each with what it gets wrong.
+provider's word, a payout page or a link page that works twice or after its expiry, a payout
+change page that works after a newer payout change of its app, a used mark outside the proof's
+transaction, a link without its `wallet_linked` message or a message without its link, a link
+route on the worker role, a send signed for a wallet other than the receiving user's current link,
+a send's transaction held open while the signer signs, a relink during a send answered with
+another code or with the signature, a body read past its limit, a secret in a log line, and so on. MUTANTS below lists them, each with what it gets wrong.
 `just check-api-mutants` runs this script, after tests/pages/mutate.js, which holds the wrong
 versions of the link page's and the payout page's scripts.
 
@@ -331,6 +331,35 @@ INSERT_AFTER_SIGNING = "transactions::an_insert_refused_after_signing_ends_its_t
 PAGE_ROUTES = "transactions::every_page_route_ends_its_transactions_before_it_replies"
 OPERATOR_FUNCTIONS = "transactions::an_operator_function_ends_its_transaction_before_it_returns"
 CHECKOUT_PAGE_ROUTES = "transactions::every_checkout_page_route_ends_its_transactions_before_it_replies"
+# A payout change's lock on its app, its closing of the app's open change pages, and its new page,
+# in operator.rs, one after the other.
+CHANGE_PAGE_LOCK = ('    sqlx::query("SELECT pg_advisory_xact_lock(hashtext(\'payout_pages\'), hashtext($1::uuid::text))")\n'
+                    "        .bind(Db(app))\n"
+                    "        .execute(&mut **tx)\n"
+                    "        .await?;\n")
+CLOSE_CHANGE_PAGES = ("    sqlx::query(\n"
+                      '        "UPDATE payout_pages SET used_at = now() \\\n'
+                      '         WHERE app_id = $1 AND name IS NULL AND used_at IS NULL AND expires_at > now()",\n'
+                      "    )\n"
+                      "    .bind(Db(app))\n"
+                      "    .execute(&mut **tx)\n"
+                      "    .await?;\n")
+INSERT_CHANGE_PAGE = ("    let inserted = sqlx::query(\n"
+                      '        "INSERT INTO payout_pages (token_hash, app_id, created_at, expires_at) \\\n'
+                      "         SELECT $1, apps.id, created_at, created_at + $3 * interval '1 second' \\\n"
+                      "         FROM apps, date_trunc('second', now()) AS created_at \\\n"
+                      '         WHERE apps.id = $2",\n'
+                      "    )\n"
+                      "    .bind(Db(token.hash()))\n"
+                      "    .bind(Db(app))\n"
+                      "    .bind(seconds)\n"
+                      "    .execute(&mut **tx)\n"
+                      "    .await?;\n")
+# The tests of a payout change's closing of older change pages.
+OLDER_CHANGE_PAGES = "payout_pages::a_payout_change_closes_the_older_change_pages_of_its_app"
+REGISTRATION_PAGE_KEPT = "payout_pages::a_payout_change_leaves_a_registration_page_of_its_app_id_open"
+CHANGES_AT_ONE_MOMENT = "payout_pages::two_payout_changes_at_one_moment_leave_one_open_page"
+FAILED_CHANGE = "payout_pages::a_payout_change_that_fails_leaves_the_older_page_open"
 # The end of the read's transaction in the checkout page's order route and receiver route.
 CHECKOUT_ORDER_END = "    let row = roll_back(tx, row).await?;\n"
 CHECKOUT_RECEIVER_END = "    let read = roll_back(tx, read).await?;\n"
@@ -734,6 +763,10 @@ def stop_watch_left_out_after_pay() -> tuple[str, str]:
            .replace(PAGE_APPROVAL_WAIT, landed, 1)
            .replace(PAGE_MAYBE_SENT_SEEN, PAGE_MAYBE_SENT_SEEN + "  start.afterPay = start.landed === true;\n", 1))
     return old, new
+
+
+# The test of the rule that two node providers differ in scheme, host, or port.
+ONE_ORIGIN_TEST = "wallet_proof::endpoints_of_one_origin_are_not_two_providers"
 
 
 @dataclass
@@ -1182,7 +1215,13 @@ MUTANTS = [Mutant(*m) for m in [
     ("a provider's error answer counted as a revert", PROVIDERS,
      "            Err(error) if reverted(&error) => CallAnswer::Reverted,\n            Err(_) => return Err(Failure::NoAnswer),",
      "            Err(_) => CallAnswer::Reverted,"),
-    ("two equal endpoints accepted as two providers", PROVIDERS, "if primary == secondary {", "if false {"),
+    ("two endpoints of one origin accepted as two providers", PROVIDERS,
+     "if origin(&primary) == origin(&secondary) {", "if false {", (ONE_ORIGIN_TEST,)),
+    ("two endpoints compared as whole URLs", PROVIDERS,
+     "if origin(&primary) == origin(&secondary) {", "if primary == secondary {", (ONE_ORIGIN_TEST,)),
+    ("the port left out of an endpoint's origin", PROVIDERS,
+     "(url.scheme(), url.host(), url.port_or_known_default())", "(url.scheme(), url.host(), None)",
+     (ONE_ORIGIN_TEST,)),
     ("the time limit holds the primary only", PROVIDERS,
      "let read = tokio::time::timeout(PROVIDER_CALL_TIMEOUT, self.read(request))",
      "let limit = if self.name == ProviderName::Primary { PROVIDER_CALL_TIMEOUT } else { Duration::MAX };\n"
@@ -1296,6 +1335,23 @@ MUTANTS = [Mutant(*m) for m in [
      LIFETIME_BOUNDS.replace("..=MAX_PAGE_LIFETIME", "..MAX_PAGE_LIFETIME")),
     ("a page lifetime a fraction of a second over a day accepted", OPERATOR, LIFETIME_BOUNDS,
      LIFETIME_BOUNDS.replace(".contains(&lifetime)", ".contains(&Duration::from_secs(lifetime.as_secs()))")),
+    # A payout change closes the app's older open change pages, in its own transaction.
+    ("a payout change leaves the app's older change pages open", OPERATOR, CLOSE_CHANGE_PAGES, "",
+     (OLDER_CHANGE_PAGES,)),
+    ("a payout change closes the change pages of every app", OPERATOR,
+     "WHERE app_id = $1 AND name IS NULL AND used_at IS NULL",
+     "WHERE (app_id = $1 OR true) AND name IS NULL AND used_at IS NULL", (OLDER_CHANGE_PAGES,)),
+    ("a payout change closes registration pages too", OPERATOR,
+     "WHERE app_id = $1 AND name IS NULL AND used_at IS NULL", "WHERE app_id = $1 AND used_at IS NULL",
+     (REGISTRATION_PAGE_KEPT,)),
+    ("a payout change closes its own new page with the others", OPERATOR,
+     CLOSE_CHANGE_PAGES + INSERT_CHANGE_PAGE, INSERT_CHANGE_PAGE + CLOSE_CHANGE_PAGES,
+     (OLDER_CHANGE_PAGES, CHANGES_AT_ONE_MOMENT)),
+    ("two payout changes of one app at one moment do not wait for each other", OPERATOR,
+     CHANGE_PAGE_LOCK, "", (CHANGES_AT_ONE_MOMENT,)),
+    ("a payout change commits its closing apart from its new page", OPERATOR, CLOSE_CHANGE_PAGES,
+     CLOSE_CHANGE_PAGES + '    sqlx::raw_sql("COMMIT; BEGIN").execute(&mut **tx).await?;\n',
+     (FAILED_CHANGE,)),
     ("a host that ends in localhost is loopback", ORIGIN,
      "name.eq_ignore_ascii_case(LOCALHOST)", "name.ends_with(LOCALHOST)"),
     ("0.0.0.0 is loopback", ORIGIN,

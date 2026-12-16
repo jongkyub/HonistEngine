@@ -22,7 +22,9 @@ pub const WORKER_ROLE: &str = "honist_worker";
 /// The setting each row-level security policy compares a row's app with.
 const APP_SETTING: &str = "app.app_id";
 
-static MIGRATOR: Migrator = sqlx::migrate!();
+/// The migrations in `migrations/`. The engine compares their versions and checksums with the
+/// migration history of the database it runs on.
+pub static MIGRATOR: Migrator = sqlx::migrate!();
 
 /// Applies every migration the database does not have yet. `owner` logs in as the role that
 /// owns the database, `honist_owner` in `roles.sql`.

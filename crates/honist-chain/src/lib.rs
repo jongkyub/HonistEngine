@@ -20,7 +20,7 @@ mod write;
 use std::time::Duration;
 
 pub use alert::{Alert, Level, PaymentAlert, Step, Waited};
-pub use provider::{Endpoints, ProviderError, ProviderName, SameEndpoint};
+pub use provider::{Endpoints, ProviderError, ProviderName, SameOrigin};
 pub use reader::{ChainReader, Polled, ReaderError, StartError};
 
 /// The most blocks one read asks a provider for, the re-read stored tip included, and the most
@@ -108,6 +108,17 @@ pub const MAX_REFETCH_ORDERS_PER_POLL: usize = 20;
 /// stores at most `MAX_BLOCKS_PER_POLL` blocks, so a prune of as many keeps pace with the reader
 /// and catches up after a pause.
 pub const MAX_PRUNED_PER_POLL: u64 = MAX_BLOCKS_PER_POLL;
+
+/// How many polls in a row a provider answers null for the header of a block below its own newest
+/// block before the reader raises `provider_null_headers`: ten, ten seconds at `POLL_INTERVAL`. A
+/// provider behind a load balancer can answer `eth_blockNumber` from one node and a header request
+/// from another that lacks the newest blocks for a moment, and the next poll asks again. While a
+/// provider answers so, every step that needs that block waits: the reader stores no block from
+/// that height on, or holds back expiry, finality, or the prune, and no other alert sounds until
+/// the stored tip is `MAX_BLOCKS_PER_POLL` blocks behind. Ten seconds is the longest of
+/// `LOG_RECHECK_DELAYS`, the time the reader gives a provider to index a block. A starting value
+/// until unit U15 measures the providers.
+pub const NULL_HEADER_ALERT_POLLS: u32 = 10;
 
 /// How long Base and Base Sepolia take per block: 1,000 blocks span 200 s on each (measured on
 /// 2026-12-12).

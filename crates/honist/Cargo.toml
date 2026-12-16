@@ -1,0 +1,58 @@
+[package]
+name = "honist"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+alloy-json-rpc = "2"
+alloy-primitives = { version = "1", features = ["serde"] }
+alloy-rpc-client = { version = "2", default-features = false, features = ["reqwest"] }
+alloy-sol-types = "1"
+alloy-transport = "2"
+# The provider endpoints are https in production.
+alloy-transport-http = { version = "2", default-features = false, features = ["reqwest", "reqwest-rustls-tls"] }
+axum = { version = "0.8.9", default-features = false }
+base64 = "0.23"
+bytes = "1"
+honist-api = { path = "../honist-api" }
+honist-chain = { path = "../honist-chain" }
+honist-checkout = { path = "../honist-checkout" }
+honist-db = { path = "../honist-db" }
+honist-dispatch = { path = "../honist-dispatch" }
+honist-keys = { path = "../honist-keys" }
+http-body = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "service", "tokio"] }
+serde_json = "1"
+sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio"] }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tracing = "0.1"
+# No `tracing-log`, so records of the `log` crate, which reqwest writes with request URLs, are
+# dropped.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "registry", "std"] }
+url = "2"
+# `v4` gives the random key of the start check that both database URLs reach one database.
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# `k256` gives `Signature::recover_address_from_prehash`, which a test checks a signature with.
+alloy-primitives = { version = "1", features = ["k256"] }
+# `SignerSync` signs the payout page's and the link page's messages in the tests.
+alloy-signer = "2"
+alloy-signer-local = "2"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+# Checks each delivered message with the Standard Webhooks reference library.
+standardwebhooks = "1.4.2"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v7"] }
+
+[lints]
+workspace = true

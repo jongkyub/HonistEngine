@@ -199,7 +199,7 @@ This is a summary of how the 11 items below fit together. The numbers in bracket
 - **Extensibility.** Chain and token are explicit everywhere, so adding a chain or token is configuration plus a contract deployment.
 - **Separation.** Chain reading and contract code never depend on app-specific logic.
 - **Tests.** Contract tests with Foundry, including fuzz tests. Integration tests against a local chain that can force reorgs. Tests that prove one app can never read another app's data. Tests of the scripts of the pages the engine hosts.
-- **Operator runbook.** What the operator sees and does when USDC is paused, Circle blacklists an address, the node providers disagree, the signing key leaks, or the engine raises an alert is in [runbook.md](runbook.md).
+- **Operator runbook.** [runbook.md](runbook.md) says how the operator runs the engine: its commands, its settings, and the checks it makes before it starts. It also says what the operator sees and does when USDC is paused, Circle blacklists an address, the node providers disagree, the signing key leaks, or the engine raises an alert.
 
 ## Out of scope for V1
 

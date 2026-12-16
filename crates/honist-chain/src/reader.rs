@@ -16,11 +16,16 @@ use sqlx::PgConnection;
 use crate::alert::{Alert, Waited, raise};
 use crate::facts::{BlockFacts, agree};
 use crate::orders::{self, FinalizedDrop, Pending};
-use crate::provider::{Endpoints, Levels, Pair, Provider, ProviderError, ProviderName};
+use crate::provider::{
+    Endpoints, HeaderAnswers, Levels, Pair, Provider, ProviderError, ProviderName,
+};
 use crate::store::{
     self, CHECK_START, CheckPosition, Contracts, EXPIRY_START, ExpiryPosition, Tip,
 };
-use crate::{DATABASE_STEP_TIMEOUT, MAX_BLOCKS_PER_POLL, MAX_RECORDS_PER_CHECK, POLL_INTERVAL};
+use crate::{
+    DATABASE_STEP_TIMEOUT, MAX_BLOCKS_PER_POLL, MAX_RECORDS_PER_CHECK, NULL_HEADER_ALERT_POLLS,
+    POLL_INTERVAL,
+};
 
 /// Reads one chain. While it lives, no other reader of the chain can start.
 #[derive(Debug)]
@@ -43,6 +48,9 @@ pub struct ChainReader {
     levels: LevelRead,
     /// The stored blocks whose log answer may lack a payment, which the reader asks for again.
     rechecks: recheck::Rechecks,
+    /// For each provider, how many polls in a row it answered null for a header below its own
+    /// newest block.
+    null_header_polls: Pair<u32>,
 }
 
 /// The read of the `safe` and the `finalized` level, made once per poll, at its first use.
@@ -319,6 +327,10 @@ impl ChainReader {
             finality_from: CHECK_START,
             levels: LevelRead::NotRead,
             rechecks: recheck::Rechecks::default(),
+            null_header_polls: Pair {
+                primary: 0,
+                secondary: 0,
+            },
         })
     }
 
@@ -363,10 +375,17 @@ impl ChainReader {
     /// lack a payment and whose next delay of `LOG_RECHECK_DELAYS` has passed. Then it runs the
     /// steps at the `safe` and the `finalized` level: the order id used with other terms, the
     /// expiry for the deadline, the mark of a retired checkout contract, finality, and the prune.
+    ///
+    /// Last, it counts the polls in a row in which each provider answered null for the header of
+    /// a block below its own newest block, and raises `provider_null_headers` once such a stretch
+    /// reaches `NULL_HEADER_ALERT_POLLS` polls. A poll in which the provider answered every such
+    /// header ends the stretch; a poll that asked it for none leaves the count as it is.
     pub async fn poll(&mut self) -> Result<Polled, ReaderError> {
         self.disagreed.clear();
         self.levels = LevelRead::NotRead;
-        match self.poll_once().await {
+        let polled = self.poll_once().await;
+        self.count_null_headers();
+        match polled {
             Ok(polled) => Ok(polled),
             Err(Stop::Waited(statement)) => {
                 raise(&Alert::LockTimeout {
@@ -794,6 +813,33 @@ impl ChainReader {
             orders: drops.iter().map(|drop| drop.order).collect(),
         }
         .into())
+    }
+
+    /// Counts this poll's header answers of each provider into `null_header_polls`, and raises
+    /// `provider_null_headers` for a provider whose count reaches `NULL_HEADER_ALERT_POLLS`.
+    fn count_null_headers(&mut self) {
+        for (provider, polls) in [
+            (&self.providers.primary, &mut self.null_header_polls.primary),
+            (
+                &self.providers.secondary,
+                &mut self.null_header_polls.secondary,
+            ),
+        ] {
+            match provider.take_header_answers() {
+                HeaderAnswers::Null => {
+                    *polls = polls.saturating_add(1);
+                    if *polls == NULL_HEADER_ALERT_POLLS {
+                        raise(&Alert::ProviderNullHeaders {
+                            chain: self.chain,
+                            provider: provider.name,
+                            polls: *polls,
+                        });
+                    }
+                }
+                HeaderAnswers::Answered => *polls = 0,
+                HeaderAnswers::NotAsked => {}
+            }
+        }
     }
 
     /// Runs `call` on both providers at once. When one fails, raises its alert and returns `None`.

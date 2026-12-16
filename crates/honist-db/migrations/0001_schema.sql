@@ -209,6 +209,8 @@ CREATE TABLE payout_pages (
     created_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
     -- Set once, when a wallet proves itself on the page, and only before expires_at.
+    -- A later payout wallet change of the same app sets it too, on a page that is neither used nor
+    -- expired, which closes that page.
     used_at timestamptz,
     -- The new app's columns of a registration, all null for a change.
     name text,

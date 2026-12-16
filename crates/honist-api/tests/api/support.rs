@@ -44,10 +44,11 @@ const WORKER_CONNECTIONS: u32 = 10;
 const FIRST_ROW_ID: i64 = 1;
 /// Longer than any request takes, so a request that hangs fails its test.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Node provider endpoints where nothing listens (port 9, discard), for an engine whose tests read
-/// no chain: a wallet proof that reads the chain through them gets no answer.
+/// Node provider endpoints where nothing listens (port 9, discard, and port 7, echo), for an engine
+/// whose tests read no chain: a wallet proof that reads the chain through them gets no answer. Two
+/// providers differ in their port at least.
 const NO_PRIMARY_PROVIDER: &str = "http://127.0.0.1:9/primary";
-const NO_SECONDARY_PROVIDER: &str = "http://127.0.0.1:9/secondary";
+const NO_SECONDARY_PROVIDER: &str = "http://127.0.0.1:7/secondary";
 /// The checkout page's node, where nothing listens, for an engine whose tests load no page.
 const NO_PAGE_NODE: &str = "http://127.0.0.1:9/page-node";
 

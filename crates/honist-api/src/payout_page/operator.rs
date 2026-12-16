@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use honist_db::{AppId, Db, WorkerPool};
 use honist_dispatch::{SecretError, WebhookSecret, WebhookSecretKey, new_webhook_secret};
+use sqlx::{Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
 
@@ -120,7 +121,9 @@ pub async fn start_registration(
     })
 }
 
-/// Opens a page that makes the wallet proven on it `app`'s payout wallet, for `lifetime`.
+/// Opens a page that makes the wallet proven on it `app`'s payout wallet, for `lifetime`, and
+/// closes every other payout change page of `app`, so only the newest page's holder can set the
+/// payout wallet.
 pub async fn start_payout_change(
     pool: &WorkerPool,
     origin: &PublicOrigin,
@@ -130,6 +133,39 @@ pub async fn start_payout_change(
     let seconds = lifetime_seconds(lifetime)?;
     let token = PageToken::new()?;
     let mut tx = pool.begin().await?;
+    let inserted = replace_change_pages(&mut tx, &token, app, seconds).await;
+    commit_or_roll_back(tx, inserted).await?;
+    Ok(PageAddress::new(origin, &token))
+}
+
+/// In `tx`, closes each payout change page of `app` that is neither used nor expired, and opens
+/// the change page of `token` for `seconds`. A registration page is never closed here, and
+/// neither is a page of another app.
+async fn replace_change_pages(
+    tx: &mut Transaction<'static, Postgres>,
+    token: &PageToken,
+    app: AppId,
+    seconds: i64,
+) -> Result<(), StartError> {
+    // Two payout changes of one app take this lock in turn: the second waits here until the
+    // first commits. The transaction runs at READ COMMITTED, the level the engine's start checks
+    // hold the worker role to, where each statement reads the rows committed before it starts, so
+    // the second's update below reads the first's page and closes it. A lock on the app's row
+    // instead would take the app's row before the pages' rows, in the other order than the proof
+    // route takes them.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('payout_pages'), hashtext($1::uuid::text))")
+        .bind(Db(app))
+        .execute(&mut **tx)
+        .await?;
+    // A set `used_at` closes a page: the proof route answers a page that is used as it answers
+    // one that expired, and the database never clears `used_at`.
+    sqlx::query(
+        "UPDATE payout_pages SET used_at = now() \
+         WHERE app_id = $1 AND name IS NULL AND used_at IS NULL AND expires_at > now()",
+    )
+    .bind(Db(app))
+    .execute(&mut **tx)
+    .await?;
     let inserted = sqlx::query(
         "INSERT INTO payout_pages (token_hash, app_id, created_at, expires_at) \
          SELECT $1, apps.id, created_at, created_at + $3 * interval '1 second' \
@@ -139,18 +175,12 @@ pub async fn start_payout_change(
     .bind(Db(token.hash()))
     .bind(Db(app))
     .bind(seconds)
-    .execute(&mut *tx)
-    .await
-    .map_err(StartError::from)
-    .and_then(|inserted| {
-        if inserted.rows_affected() == 0 {
-            Err(StartError::NoSuchApp)
-        } else {
-            Ok(())
-        }
-    });
-    commit_or_roll_back(tx, inserted).await?;
-    Ok(PageAddress::new(origin, &token))
+    .execute(&mut **tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Err(StartError::NoSuchApp);
+    }
+    Ok(())
 }
 
 /// The page's lifetime in whole seconds, refused outside `PageLifetime`'s bounds.

@@ -546,8 +546,9 @@ async fn of_simultaneous_proofs_of_a_page_one_changes_anything() {
 }
 
 /// A message signed for one page proves nothing on another: a registration's message on a
-/// payout change, and one change page's message on another change page of the same app and on a
-/// change page of another app. Its own page then changes its own app only.
+/// payout change, and one change page's message on a later change page of the same app and on a
+/// change page of another app. The first change page's message is fetched while that page is
+/// open, before the later change page closes it. The later page then changes its own app only.
 #[tokio::test]
 async fn a_message_of_one_page_proves_nothing_on_another() {
     let chain = Chain::start().await;
@@ -555,24 +556,25 @@ async fn a_message_of_one_page_proves_nothing_on_another() {
     let registration = register(&api).await;
     let app = api.create_app().await;
     let other_app = api.create_app().await;
+    let key = PrivateKeySigner::random();
     let first_change = change(&api, app.id).await;
+    let registration_text = message(&api, &token(&registration.page), key.address()).await;
+    let first_text = message(&api, &first_change, key.address()).await;
     let second_change = change(&api, app.id).await;
     let other_app_change = change(&api, other_app.id).await;
-    let key = PrivateKeySigner::random();
-    for (signed_page, other_page) in [
-        (token(&registration.page), first_change.clone()),
-        (first_change.clone(), second_change.clone()),
-        (first_change.clone(), other_app_change.clone()),
+    for (text, other_page) in [
+        (&registration_text, &second_change),
+        (&first_text, &second_change),
+        (&first_text, &other_app_change),
     ] {
-        let text = message(&api, &signed_page, key.address()).await;
-        let reply = proof(&api, &other_page, key.address(), &sign(&key, &text)).await;
+        let reply = proof(&api, other_page, key.address(), &sign(&key, text)).await;
         assert_eq!(reply.code(422), "wallet_not_proven");
-        assert!(!used(&api, &other_page).await);
+        assert!(!used(&api, other_page).await);
     }
     assert_eq!(payout(&api, app.id).await.map(|(w, _)| w), Some(app.payout));
     assert_eq!(payout(&api, registration.app_id).await, None);
 
-    assert_eq!(prove_with(&api, &first_change, &key).await.status, 200);
+    assert_eq!(prove_with(&api, &second_change, &key).await.status, 200);
     assert_eq!(
         payout(&api, app.id).await.map(|(w, _)| w),
         Some(key.address())
@@ -582,6 +584,195 @@ async fn a_message_of_one_page_proves_nothing_on_another() {
         Some(other_app.payout)
     );
     assert_eq!(payout(&api, registration.app_id).await, None);
+}
+
+/// A change page's `used_at` and `expires_at`, as Unix seconds.
+async fn page_times(api: &TestApi, token: &str) -> (Option<f64>, f64) {
+    sqlx::query_as(
+        "SELECT extract(epoch FROM used_at)::float8, extract(epoch FROM expires_at)::float8 \
+         FROM payout_pages WHERE token_hash = $1",
+    )
+    .bind(Db(sha256(token)))
+    .fetch_one(&api.db.superuser)
+    .await
+    .expect("page")
+}
+
+/// The change pages of `app` that are neither used nor expired.
+async fn open_change_pages(api: &TestApi, app: AppId) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM payout_pages \
+         WHERE app_id = $1 AND name IS NULL AND used_at IS NULL AND expires_at > now()",
+    )
+    .bind(Db(app))
+    .fetch_one(&api.db.superuser)
+    .await
+    .expect("count")
+}
+
+/// A payout change closes the app's older change pages that are neither used nor expired. On
+/// both routes, the older page gets the reply an expired page gets, and its proof changes no
+/// wallet; the newer page works. A used page and an expired page of the app keep their times,
+/// and a change page of another app stays open.
+#[tokio::test]
+async fn a_payout_change_closes_the_older_change_pages_of_its_app() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let other_app = api.create_app().await;
+    let first = PrivateKeySigner::random();
+    let used_page = change(&api, app.id).await;
+    assert_eq!(prove_with(&api, &used_page, &first).await.status, 200);
+    let expired_page = change(&api, app.id).await;
+    expire(&api, &expired_page).await;
+    let other_app_page = change(&api, other_app.id).await;
+    let older = change(&api, app.id).await;
+    let second = PrivateKeySigner::random();
+    let older_text = message(&api, &older, second.address()).await;
+    let used_times = page_times(&api, &used_page).await;
+    let expired_times = page_times(&api, &expired_page).await;
+
+    let newer = change(&api, app.id).await;
+    let signature = sign(&second, &older_text);
+    let on_older = proof(&api, &older, second.address(), &signature).await;
+    let on_expired = proof(&api, &expired_page, second.address(), &signature).await;
+    assert_eq!(on_older.code(404), "page_unavailable");
+    assert_eq!(on_older, on_expired);
+    assert_eq!(
+        message_reply(&api, &older, second.address()).await,
+        message_reply(&api, &expired_page, second.address()).await
+    );
+    assert_eq!(
+        payout(&api, app.id).await.map(|(w, _)| w),
+        Some(first.address())
+    );
+    assert_eq!(page_times(&api, &used_page).await, used_times);
+    assert_eq!(page_times(&api, &expired_page).await, expired_times);
+    assert!(!used(&api, &other_app_page).await);
+    assert_eq!(open_change_pages(&api, other_app.id).await, 1);
+    assert_eq!(open_change_pages(&api, app.id).await, 1);
+
+    assert_eq!(prove_with(&api, &newer, &second).await.status, 200);
+    assert_eq!(
+        payout(&api, app.id).await.map(|(w, _)| w),
+        Some(second.address())
+    );
+    assert_eq!(
+        payout(&api, other_app.id).await.map(|(w, _)| w),
+        Some(other_app.payout)
+    );
+}
+
+/// A payout change never closes a registration page. The test writes an app row with the id of an
+/// open registration page, as only that page's proof would, and opens a change page for that app:
+/// the registration page stays open.
+#[tokio::test]
+async fn a_payout_change_leaves_a_registration_page_of_its_app_id_open() {
+    let api = TestApi::new().await;
+    let registration = register(&api).await;
+    let page = token(&registration.page);
+    sqlx::query(
+        "INSERT INTO apps (id, name, payout_wallet, payout_wallet_proven_at, webhook_url, \
+             api_key_hash, webhook_secret, webhook_secret_nonce) \
+         SELECT app_id, name, $2, now(), webhook_url, api_key_hash, webhook_secret, \
+             webhook_secret_nonce \
+         FROM payout_pages WHERE token_hash = $1",
+    )
+    .bind(Db(sha256(&page)))
+    .bind(Db(PrivateKeySigner::random().address()))
+    .execute(&api.db.superuser)
+    .await
+    .expect("an app row with the registration's id");
+    change(&api, registration.app_id).await;
+    assert!(!used(&api, &page).await);
+    let key = PrivateKeySigner::random();
+    assert_eq!(message_reply(&api, &page, key.address()).await.status, 200);
+}
+
+/// Two payout changes of one app at one moment leave one open change page of the app. The test
+/// holds a row lock on the app's open change page, and lets it go once both changes wait for a
+/// lock, so both are under way before either commits.
+#[tokio::test]
+async fn two_payout_changes_at_one_moment_leave_one_open_page() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let first = change(&api, app.id).await;
+    let mut holder = api.db.superuser.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM payout_pages WHERE token_hash = $1 FOR UPDATE")
+        .bind(Db(sha256(&first)))
+        .execute(&mut *holder)
+        .await
+        .expect("lock the page's row");
+    let release = async {
+        let deadline = tokio::time::Instant::now() + READ_WAIT;
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND usename = $1 \
+                     AND wait_event_type = 'Lock'",
+            )
+            .bind(honist_db::WORKER_ROLE)
+            .fetch_one(&api.db.superuser)
+            .await
+            .expect("pg_stat_activity");
+            if waiting == 2 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{waiting} payout changes wait for a lock after {READ_WAIT:?}"
+            );
+            tokio::time::sleep(POLL).await;
+        }
+        holder.rollback().await.expect("rollback");
+    };
+    let (one, two, ()) = tokio::join!(
+        start_payout_change(
+            &api.db.worker_pool,
+            &api.origin,
+            DEFAULT_PAGE_LIFETIME,
+            app.id
+        ),
+        start_payout_change(
+            &api.db.worker_pool,
+            &api.origin,
+            DEFAULT_PAGE_LIFETIME,
+            app.id
+        ),
+        release,
+    );
+    one.expect("the first payout change");
+    two.expect("the second payout change");
+    assert_eq!(open_change_pages(&api, app.id).await, 1);
+    assert!(used(&api, &first).await);
+}
+
+/// A payout change whose new page the database refuses closes nothing: the older page stays open
+/// and works.
+#[tokio::test]
+async fn a_payout_change_that_fails_leaves_the_older_page_open() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let older = change(&api, app.id).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_page() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'this test refuses a new payout page'; END $$; \
+         CREATE TRIGGER refuse_page BEFORE INSERT ON payout_pages FOR EACH ROW \
+         EXECUTE FUNCTION refuse_page()",
+    )
+    .execute(&api.db.superuser)
+    .await
+    .expect("refuse new pages");
+    let refused = start_payout_change(
+        &api.db.worker_pool,
+        &api.origin,
+        DEFAULT_PAGE_LIFETIME,
+        app.id,
+    )
+    .await;
+    assert!(refused.is_err(), "the database refused no page");
+    assert!(!used(&api, &older).await);
+    let key = PrivateKeySigner::random();
+    assert_eq!(prove_with(&api, &older, &key).await.status, 200);
 }
 
 /// A failed proof changes no row: no app row and no used mark, for a signature by another key, a
@@ -1293,9 +1484,10 @@ async fn a_token_of_any_other_shape_gets_the_reply_of_a_missing_page() {
     let api = TestApi::new().await;
     let app = api.create_app().await;
     let used_page = change(&api, app.id).await;
-    let expired_page = change(&api, app.id).await;
     let key = PrivateKeySigner::random();
     assert_eq!(prove_with(&api, &used_page, &key).await.status, 200);
+    // Opened after the proof, since a new change page closes the app's open ones.
+    let expired_page = change(&api, app.id).await;
     expire(&api, &expired_page).await;
     let signature = sign(&key, "anything");
     let zeros = "0".repeat(TOKEN_HEX_DIGITS);
@@ -1346,9 +1538,10 @@ async fn a_proof_without_a_live_page_reaches_no_provider_and_keeps_no_connection
     let api = TestApi::with_providers(chain.providers()).await;
     let app = api.create_app().await;
     let used_page = change(&api, app.id).await;
-    let expired_page = change(&api, app.id).await;
     let key = PrivateKeySigner::random();
     assert_eq!(prove_with(&api, &used_page, &key).await.status, 200);
+    // Opened after the proof, since a new change page closes the app's open ones.
+    let expired_page = change(&api, app.id).await;
     expire(&api, &expired_page).await;
     let never = format!("{TOKEN_PREFIX}{}", "1".repeat(TOKEN_HEX_DIGITS));
     let wallet = chain.deploy_wallet(key.address()).await;

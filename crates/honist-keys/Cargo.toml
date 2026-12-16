@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+alloy-primitives = "1"
 alloy-signer = "2"
 alloy-signer-aws = "2"
 alloy-signer-local = { version = "2", features = ["keystore"] }
@@ -14,12 +15,18 @@ aws-sdk-kms = { version = "1", default-features = false, features = ["default-ht
 # The version `alloy-signer-local` decrypts with, named here for its error type.
 eth-keystore = "=0.5.0"
 honist-checkout = { path = "../honist-checkout" }
+# `WebhookSecretKey`, the type `open_webhook_secret_key` returns.
+honist-dispatch = { path = "../honist-dispatch" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }
+zeroize = "1"
 
 [dev-dependencies]
 alloy-primitives = { version = "1", features = ["k256"] }
 aws-smithy-types = "1"
+honist-db = { path = "../honist-db" }
+# The random source `eth_keystore::encrypt_key` takes, in the version `eth-keystore` 0.5.0 uses.
+rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
