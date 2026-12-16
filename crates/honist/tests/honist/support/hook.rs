@@ -65,6 +65,42 @@ impl Hook {
                 .unwrap_or_else(|_| panic!("no webhook request within {limit:?}"));
         }
     }
+
+    /// Every request received so far, in the order they came: its headers and body.
+    pub fn received(&self) -> Vec<(HeaderMap, Bytes)> {
+        self.shared
+            .received
+            .lock()
+            .expect("received")
+            .iter()
+            .map(|received| (received.headers.clone(), received.body.clone()))
+            .collect()
+    }
+
+    /// Waits for the first request that `matches` takes and returns its headers and body, or
+    /// `None` when none came within `limit`.
+    pub async fn wait_for(
+        &self,
+        limit: Duration,
+        matches: impl Fn(&HeaderMap, &Bytes) -> bool,
+    ) -> Option<(HeaderMap, Bytes)> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let changed = self.shared.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(found) = self
+                .received()
+                .into_iter()
+                .find(|(headers, body)| matches(headers, body))
+            {
+                return Some(found);
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return None;
+            }
+        }
+    }
 }
 
 async fn receive(

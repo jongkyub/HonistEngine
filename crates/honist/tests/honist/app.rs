@@ -27,20 +27,20 @@ const PAST_THE_LONGEST_LIFETIME: &str = "86401";
 const EXPIRED_BY: Duration = Duration::from_secs(2 * DEFAULT_PAGE_LIFETIME.as_secs());
 
 /// The one JSON object a command printed on standard output.
-fn printed(command: &Engine) -> Value {
+pub(crate) fn printed(command: &Engine) -> Value {
     let stdout = command.stdout();
     assert_eq!(stdout.len(), 1, "{stdout:?}");
     serde_json::from_str(&stdout[0]).expect("one JSON object")
 }
 
-fn text<'a>(object: &'a Value, name: &str) -> &'a str {
+pub(crate) fn text<'a>(object: &'a Value, name: &str) -> &'a str {
     object[name]
         .as_str()
         .unwrap_or_else(|| panic!("no {name} in {object}"))
 }
 
 /// The page token, the part of a page address after `#`.
-fn token(page_address: &str) -> &str {
+pub(crate) fn token(page_address: &str) -> &str {
     page_address
         .split_once('#')
         .unwrap_or_else(|| panic!("no # in the page address"))
@@ -72,7 +72,7 @@ async fn post(address: &str, path: &str, body: &Value) -> (u16, Value) {
 
 /// Proves `wallet` on the page of `message_path` and `proof_path`: fetches the message for the
 /// wallet with `fields`, signs it, and posts the proof.
-async fn prove(
+pub(crate) async fn prove(
     address: &str,
     paths: (&str, &str),
     fields: &Value,
@@ -92,7 +92,7 @@ async fn prove(
     post(address, paths.1, &body).await
 }
 
-const PAYOUT_PAGE: (&str, &str) = ("/v1/payout-page/message", "/v1/payout-page/proof");
+pub(crate) const PAYOUT_PAGE: (&str, &str) = ("/v1/payout-page/message", "/v1/payout-page/proof");
 const LINK_PAGE: (&str, &str) = ("/v1/link-page/message", "/v1/link-page/proof");
 
 async fn payout_wallet(deployment: &Deployment, app: &str) -> Address {

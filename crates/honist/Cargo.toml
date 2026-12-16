@@ -44,11 +44,15 @@ alloy-primitives = { version = "1", features = ["k256"] }
 # `SignerSync` signs the payout page's and the link page's messages in the tests.
 alloy-signer = "2"
 alloy-signer-local = "2"
+# `hmac` and `sha2` check the signature of each message the end-to-end test receives, with code of
+# the test's own.
+hmac = "0.13"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+sha2 = "0.11"
 # Checks each delivered message with the Standard Webhooks reference library.
 standardwebhooks = "1.4.2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }

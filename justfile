@@ -14,6 +14,17 @@ check-rust: db-up
     cargo clippy --workspace --all-targets --locked -- -D warnings
     cargo test --workspace --locked
 
+# The end-to-end test of V1 on a local chain (crates/honist/tests/honist/e2e.rs): the real `honist`
+# binary against anvil, the real checkout contract, and the throwaway Postgres of `db-up` walks the
+# five points of docs/implementation-plan.md, "When V1 counts as done", and prints one line per
+# point that holds. Its fifth point runs the grid tests of honist-order and honist-db through
+# cargo, so the recipe builds every test binary first. `just check-rust` runs the same test among
+# the binary's tests. Needs anvil and forge on PATH.
+[doc('Runs the end-to-end test of V1 on anvil and prints one line per point that holds')]
+e2e: db-up
+    cargo test --workspace --locked --no-run
+    cargo test --workspace --locked --test honist -- --exact e2e::the_five_points_of_v1_hold_on_a_local_chain --nocapture
+
 # Weakens each rule of the honist-db schema, roles, and codec one at a time and fails when no
 # database test notices (crates/honist-db/tests/mutate.py). Not part of `just check`: it builds a
 # copy of the workspace, starts throwaway Postgres 18 clusters of its own under target/db-mutants,

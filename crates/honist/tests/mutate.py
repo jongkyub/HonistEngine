@@ -21,7 +21,7 @@ Usage: python3 -I crates/honist/tests/mutate.py [WORD...]
 With words, it runs only the wrong versions whose name holds one of them.
 
 Work folder. The script copies the workspace's Cargo files, crates/, test-vectors/, contracts/src,
-contracts/test/utils, checkout-page/, and contracts/foundry.toml into
+contracts/test/utils, checkout-page/, docs/, and contracts/foundry.toml into
 target/honist-mutants/workspace, with fresh modification times, links contracts/dependencies
 there, and builds there with a target folder of its own. It never edits the repository's own
 files.
@@ -746,8 +746,9 @@ def copy_workspace():
     # honist-checkout reads the contract interface from contracts/src at compile time, and
     # honist-api embeds the checkout page's files from checkout-page. The tests build Checkout.sol
     # and the test token of contracts/test/utils with forge, which needs foundry.toml and the
-    # downloaded dependencies (`just setup`), linked rather than copied.
-    for directory in ["crates", "test-vectors", "contracts/src", "contracts/test/utils", "checkout-page"]:
+    # downloaded dependencies (`just setup`), linked rather than copied. The end-to-end test runs the
+    # grid tests through cargo in the copy, and honist-order's grid test reads docs/data-model.md.
+    for directory in ["crates", "test-vectors", "contracts/src", "contracts/test/utils", "checkout-page", "docs"]:
         shutil.copytree(REPO / directory, COPY / directory, copy_function=shutil.copy,
                         ignore=shutil.ignore_patterns("target"))
     shutil.copy(REPO / "contracts/foundry.toml", COPY / "contracts/foundry.toml")
