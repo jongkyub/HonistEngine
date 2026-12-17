@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use super::popup::{PAGE_BINDING, POPUP_ADDRESS, POPUP_BINDING, Popup, popup_document};
+use super::relay::{RELAY_HOST, WALLETCONNECT_FILE_VAR, relay};
 use super::wallet::{Announced, BINDING, TestWallet, provider_script};
 
 /// The browser to run, when set. Otherwise the newest Playwright headless shell in Playwright's
@@ -40,7 +41,7 @@ const PIPE_SCRIPT: &str = "exec 3<&0 4>&1 </dev/null >/dev/null; \"$0\" \"$@\"; 
 const PROFILE_VAR: &str = "HONIST_TEST_CHROME_PROFILE";
 /// No network traffic of Chrome's own: only the page's requests leave the browser. Every host name
 /// but 127.0.0.1 resolves to nothing, so no request of a page reaches another machine whatever a
-/// test intercepts.
+/// test intercepts. When `WALLETCONNECT_FILE_VAR` is set, `chrome_flags` replaces the host rule.
 const CHROME_FLAGS: [&str; 16] = [
     "--remote-debugging-pipe",
     "--headless",
@@ -56,9 +57,10 @@ const CHROME_FLAGS: [&str; 16] = [
     "--no-pings",
     "--metrics-recording-only",
     "--disable-features=Translate,OptimizationHints,MediaRouter,AutofillServerCommunication",
-    "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+    HOST_RULE,
     "about:blank",
 ];
+const HOST_RULE: &str = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1";
 /// The one host the tests' engines and nodes listen on.
 const LOCAL_HOST: &str = "127.0.0.1";
 const MESSAGE_END: u8 = 0;
@@ -133,6 +135,26 @@ fn chrome() -> PathBuf {
     })
 }
 
+/// Chrome's flags: `CHROME_FLAGS`, and when `WALLETCONNECT_FILE_VAR` is set, a host rule that
+/// also sends `RELAY_HOST` to the relay stand-in (`relay`) on 127.0.0.1, so WalletConnect's real
+/// file reaches the stand-in as it would the relay. `browser` then has Chrome take the stand-in's
+/// self-signed certificate.
+fn chrome_flags() -> Vec<String> {
+    let mut flags: Vec<String> = CHROME_FLAGS.iter().map(|flag| (*flag).to_owned()).collect();
+    if std::env::var_os(WALLETCONNECT_FILE_VAR).is_some() {
+        let port = relay().port();
+        for flag in &mut flags {
+            if flag == HOST_RULE {
+                *flag = format!(
+                    "--host-resolver-rules=MAP {RELAY_HOST} {LOCAL_HOST}:{port} , \
+                     MAP * ~NOTFOUND , EXCLUDE {LOCAL_HOST}"
+                );
+            }
+        }
+    }
+    flags
+}
+
 fn browser() -> &'static Browser {
     BROWSER.get_or_init(|| {
         let profile = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -140,7 +162,7 @@ fn browser() -> &'static Browser {
         let mut process = Command::new("bash")
             .args(["-c", PIPE_SCRIPT])
             .arg(chrome())
-            .args(CHROME_FLAGS)
+            .args(chrome_flags())
             .arg(format!("--user-data-dir={}", profile.display()))
             .env(PROFILE_VAR, &profile)
             .stdin(Stdio::piped())
@@ -158,6 +180,19 @@ fn browser() -> &'static Browser {
                 "params": {"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true},
             }),
         );
+        if std::env::var_os(WALLETCONNECT_FILE_VAR).is_some() {
+            // Every context takes the relay stand-in's self-signed certificate. A document the
+            // test answers itself (`Fetch.fulfillRequest`) is left out: Chrome closes its
+            // WebSocket to the stand-in right after the TLS handshake.
+            write(
+                &input,
+                &json!({
+                    "id": UNANSWERED_ID,
+                    "method": "Security.setIgnoreCertificateErrors",
+                    "params": {"ignore": true},
+                }),
+            );
+        }
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Answer>>>> = Arc::default();
         let sessions: Arc<Mutex<HashMap<String, Events>>> = Arc::default();
         let attached: Arc<Mutex<HashMap<String, Slot>>> = Arc::default();
@@ -315,8 +350,9 @@ pub enum Sent {
 /// scripts threw, and its requests to the network and to the wallet in the order Chrome reported
 /// them. While the page's requests are paused (`pause_requests`), and for each popup of a page
 /// with Base Account's window: every address the page or a popup asked for at a host other than
-/// 127.0.0.1. For a page with Base Account's window: each policy violation and each `window.open`
-/// its script reported, and each report of Base Account's window.
+/// 127.0.0.1. The address of each WebSocket the page opened. For a page with Base Account's window:
+/// each policy violation and each `window.open` its script reported, and each report of Base
+/// Account's window.
 #[derive(Default)]
 struct Seen {
     requests: Vec<String>,
@@ -324,6 +360,7 @@ struct Seen {
     exceptions: Vec<String>,
     sent: Vec<Sent>,
     outside: Vec<String>,
+    sockets: Vec<String>,
     violations: Vec<Value>,
     opens: Vec<String>,
     popup: Vec<Value>,
@@ -350,6 +387,15 @@ const ANSWER_HEADERS: [(&str, &str); 2] = [
     ("access-control-allow-origin", "*"),
 ];
 const HTTP_OK: u16 = 200;
+/// Reports each `securitypolicyviolation` of a document as `{violation}` through `PAGE_BINDING`.
+const VIOLATION_SCRIPT: &str = r#"document.addEventListener("securitypolicyviolation", (event) =>
+  window.PAGE_BINDING(JSON.stringify({ violation: {
+    directive: event.effectiveDirective,
+    blocked: event.blockedURI,
+    sample: event.sample,
+    source: event.sourceFile,
+    line: event.lineNumber,
+  } })), true);"#;
 /// The header of a module the page's network answers itself.
 const MODULE_CONTENT_TYPE: (&str, &str) = ("content-type", "text/javascript; charset=utf-8");
 
@@ -666,6 +712,13 @@ impl Page {
         self.pause_requests().await;
     }
 
+    /// From now on, the page's network refuses every request for a host other than 127.0.0.1 and
+    /// records its address (`outside`). A WebSocket is no request of the network's: `sockets`
+    /// records each.
+    pub async fn refuse_outside(&self) {
+        self.pause_requests().await;
+    }
+
     async fn pause_requests(&self) {
         command(
             self.session(),
@@ -678,6 +731,19 @@ impl Page {
     /// From now on, the page's network lets every new request through again.
     pub fn allow_requests(&self) {
         *self.rules.lock().expect("rules") = Rules::default();
+    }
+
+    /// From the page's next load on, reports each policy violation of its documents, Trusted
+    /// Types' included, to `violations`.
+    pub async fn report_violations(&self) {
+        let s = self.session();
+        command(s, "Runtime.addBinding", json!({"name": PAGE_BINDING})).await;
+        command(
+            s,
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": VIOLATION_SCRIPT.replace("PAGE_BINDING", PAGE_BINDING)}),
+        )
+        .await;
     }
 
     /// Every URL the page sent a request to, in order.
@@ -704,6 +770,11 @@ impl Page {
     /// window, which the test answered.
     pub fn outside(&self) -> Vec<String> {
         self.seen.lock().expect("seen").outside.clone()
+    }
+
+    /// The address of each WebSocket the page opened, in order.
+    pub fn sockets(&self) -> Vec<String> {
+        self.seen.lock().expect("seen").sockets.clone()
     }
 
     /// Each policy violation the page's script reported.
@@ -736,6 +807,19 @@ impl Page {
                 return value;
             }
             tokio::time::sleep(WAIT_PAUSE).await;
+        }
+    }
+
+    /// Closes each window the page opened, as the user closes it.
+    pub async fn close_popups(&self) {
+        let popups = self.shared.popups.lock().expect("popups").clone();
+        for (session, _) in popups {
+            command(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({"expression": "window.close()"}),
+            )
+            .await;
         }
     }
 
@@ -827,6 +911,11 @@ fn handle_event(shared: &Arc<Shared>, event: &Value) {
                     url: url.to_owned(),
                     body,
                 });
+            }
+        }
+        "Network.webSocketCreated" => {
+            if let Some(url) = params["url"].as_str() {
+                seen.lock().expect("seen").sockets.push(url.to_owned());
             }
         }
         "Network.responseReceived" => {

@@ -118,7 +118,7 @@ pub fn popup_document() -> String {
 }
 
 /// Base Account's window. It reports `{loaded}` with whether it has a `window.opener` and its
-/// address, then posts `PopupLoaded`; then each message from its opener: the SDK's configuration
+/// address, then posts `PopupLoaded`, and `PopupUnload` when it closes; then each message from its opener: the SDK's configuration
 /// as `{config}`, a handshake as `{handshake}`, which it answers with an empty result, and each
 /// encrypted request, decrypted, as `{request}`, which waits for `honistPopupAnswer` and posts
 /// that reply encrypted. Its key pair lives in its origin's localStorage, so a second window of
@@ -193,6 +193,9 @@ const POPUP_DOCUMENT: &str = r#"<!doctype html>
     }
   });
   say({ loaded: { opener: window.opener !== null, href: location.href } });
+  // Base Account's own window tells the SDK when it closes.
+  window.addEventListener("beforeunload", () =>
+    window.opener?.postMessage({ event: "PopupUnload", id: crypto.randomUUID() }, "*"));
   window.opener?.postMessage({ event: "PopupLoaded", id: crypto.randomUUID() }, "*");
 })();
 </script>

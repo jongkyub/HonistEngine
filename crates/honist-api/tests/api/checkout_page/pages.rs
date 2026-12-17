@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, FixedBytes, U256, hex};
 use alloy_sol_types::SolCall;
-use honist_api::PageNode;
+use honist_api::{PageNode, ProjectId, WalletConnect};
 use honist_checkout::CheckoutDeployment;
 use honist_keys::{KeySource, Secret, open_order_signer};
 use serde_json::{Value, json};
@@ -29,6 +29,19 @@ use crate::support::{
     PageSettings, SIGNER, SIGNER_KEY, TestApi, TestApp, insert_contract, insert_token,
     set_contract_time, unique_address,
 };
+
+/// The project ID the tests give the engine for WalletConnect: 32 hex digits.
+const WALLETCONNECT_PROJECT_ID: &str = "0123456789abcdef0123456789abcdef";
+/// The id the test wallet records for the phone wallet a page reaches through WalletConnect.
+const WALLETCONNECT_WALLET: &str = "walletconnect";
+
+/// WalletConnect as the engine gets it, with `file` and `WALLETCONNECT_PROJECT_ID`.
+fn walletconnect(file: Vec<u8>) -> WalletConnect {
+    WalletConnect::new(
+        file,
+        ProjectId::parse(WALLETCONNECT_PROJECT_ID).expect("a project ID"),
+    )
+}
 
 /// The order's amount: one token of 6 decimals, which the page shows as "1".
 const AMOUNT: u64 = 1_000_000;
@@ -278,6 +291,9 @@ struct Setup {
     /// Base Account's window, when the page offers it a test answers (`popup`); the user then
     /// picks Base Account.
     base_account: Option<BaseAccount>,
+    /// The file the engine serves as WalletConnect's, with `WALLETCONNECT_PROJECT_ID`, when the
+    /// page offers WalletConnect; the user then picks it.
+    walletconnect: Option<Vec<u8>>,
 }
 
 impl Default for Setup {
@@ -296,6 +312,7 @@ impl Default for Setup {
             spoiled_signature: false,
             send_lifetime: ORDER_LIFETIME_SECONDS,
             base_account: None,
+            walletconnect: None,
         }
     }
 }
@@ -343,6 +360,7 @@ impl Checkout {
         let api = TestApi::with_page(PageSettings {
             node: PageNode::parse(chain.anvil.url.as_str()).expect("node"),
             pay_cutoff: setup.pay_cutoff,
+            walletconnect: setup.walletconnect.clone().map(walletconnect),
         })
         .await;
         let token_id = insert_token(&api.db, CHAIN, chain.token).await;
@@ -399,9 +417,10 @@ impl Checkout {
         if setup.balance > 0 {
             chain.mint(chain.payer, setup.balance).await;
         }
-        let wallet_id = match setup.base_account {
-            Some(_) => BASE_ACCOUNT_WALLET,
-            None => setup
+        let wallet_id = match (&setup.base_account, &setup.walletconnect) {
+            (Some(_), _) => BASE_ACCOUNT_WALLET,
+            (None, Some(_)) => WALLETCONNECT_WALLET,
+            (None, None) => setup
                 .wallets
                 .get(setup.pick)
                 .map_or(FALLBACK_WALLET, |wallet| wallet.uuid),
@@ -512,6 +531,7 @@ impl Checkout {
                 PageSettings {
                     node: PageNode::parse(self.chain.anvil.url.as_str()).expect("node"),
                     pay_cutoff: Duration::ZERO,
+                    walletconnect: None,
                 },
             )
             .await;
@@ -4865,3 +4885,5 @@ async fn the_page_carries_its_headers_and_loads_nothing_from_another_origin() {
 }
 
 mod base_account;
+mod walletconnect;
+mod walletconnect_relay;

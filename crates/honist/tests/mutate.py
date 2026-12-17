@@ -107,6 +107,7 @@ APP = "src/app.rs"
 # The constructors of the two provider pairs, outside the binary's crate.
 ENDPOINTS = "../honist-chain/src/provider.rs"
 PROOF_PROVIDERS = "../honist-api/src/wallet_proof/providers.rs"
+CHECKOUT_PAGE = "../honist-api/src/checkout_page/mod.rs"
 
 
 @dataclass
@@ -193,6 +194,20 @@ WRONG_VERSIONS = [
     wrong("the start logs the primary provider URL's query", RUN,
           ("        listen = %settings.listen,\n",
            "        listen = %settings.listen,\n        primary_query = settings.chain.primary.0.query(),\n")),
+    # WalletConnect's two settings and its file.
+    wrong("one WalletConnect setting alone starts the engine without WalletConnect", SETTINGS,
+          ("        _ => Err(SettingError::BothOrNeither(\n            WALLETCONNECT_FILE,\n"
+           "            WALLETCONNECT_PROJECT_ID,\n        )),\n",
+           "        _ => Ok(None),\n")),
+    wrong("a WalletConnect project ID of other than 32 hex digits taken", CHECKOUT_PAGE,
+          ("        (text.len() == PROJECT_ID_DIGITS && text.bytes().all(|byte| byte.is_ascii_hexdigit()))",
+           "        (!text.is_empty())")),
+    wrong("WalletConnect's file served whatever its SHA-256", CHECKS,
+          ("    let file = pinned_walletconnect_file(bytes).ok_or_else(|| {",
+           "    let file = Some(bytes).ok_or_else(|| {")),
+    wrong("a WalletConnect file the engine cannot read starts it without WalletConnect", RUN,
+          ("    let walletconnect = walletconnect.map(checks::walletconnect_file).transpose()?;",
+           "    let walletconnect = walletconnect.map(checks::walletconnect_file).and_then(Result::ok);")),
     # Settings.
     wrong("a missing setting is not named", SETTINGS,
           ("optional(variable)?.ok_or(SettingError::Missing(variable))",

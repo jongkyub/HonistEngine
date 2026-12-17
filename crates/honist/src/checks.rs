@@ -8,8 +8,8 @@ use std::fmt;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256, address};
-use honist_api::PageNode;
 use honist_api::wallet_proof::Providers as ProofProviders;
+use honist_api::{PageNode, WALLETCONNECT_SHA256, WalletConnect, pinned_walletconnect_file};
 use honist_chain::{Endpoints, ProviderName};
 use honist_checkout::{
     Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderTerms,
@@ -23,7 +23,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::chain::{self, Both, Providers};
-use crate::settings::{ChainSettings, Hidden};
+use crate::settings::{ChainSettings, Hidden, WALLETCONNECT_FILE, WalletConnectSettings};
 use crate::tokens::KnownToken;
 
 /// The isolation level every transaction of the engine assumes it starts at, unless it sets
@@ -71,6 +71,7 @@ const PROBE_CHECKED_AT: u64 = 0x5152_5354_5556_5758;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check {
     Settings,
+    WalletConnect,
     Providers,
     ChainId,
     PageNode,
@@ -100,6 +101,7 @@ impl Check {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Settings => "settings",
+            Self::WalletConnect => "walletconnect",
             Self::Providers => "providers",
             Self::ChainId => "chain_id",
             Self::PageNode => "page_node",
@@ -208,6 +210,26 @@ pub async fn providers(
         }
     }
     Ok((endpoints, proof_providers, providers))
+}
+
+/// WalletConnect's file and project ID, once the engine has read the file at `settings.file` and
+/// found its SHA-256 to be `WALLETCONNECT_SHA256`. The engine serves these bytes and never reads
+/// the file again.
+pub fn walletconnect_file(settings: WalletConnectSettings) -> Result<WalletConnect, Refusal> {
+    let refused = |reason: String| Refusal::new(Check::WalletConnect, reason);
+    let bytes = std::fs::read(&settings.file).map_err(|error| {
+        refused(format!(
+            "the file {WALLETCONNECT_FILE} names cannot be read: {}",
+            error.kind()
+        ))
+    })?;
+    let file = pinned_walletconnect_file(bytes).ok_or_else(|| {
+        refused(format!(
+            "the file {WALLETCONNECT_FILE} names is not dist/index.umd.js of \
+             @walletconnect/universal-provider 2.26.1: its SHA-256 is not {WALLETCONNECT_SHA256:x}"
+        ))
+    })?;
+    Ok(WalletConnect::new(file, settings.project_id))
 }
 
 /// The checkout page's node is none of the two providers, whose addresses can carry keys, and it

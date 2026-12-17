@@ -7,6 +7,7 @@ mod browser;
 mod chain;
 mod pages;
 mod popup;
+mod relay;
 mod routes;
 mod scripts;
 mod wallet;

@@ -1304,10 +1304,12 @@ const LINK_PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; \
                                 form-action 'none'; frame-ancestors 'none'; \
                                 require-trusted-types-for 'script'; trusted-types 'none'";
 /// The link page's files under `/v1/link-page/files/`, each with its content type.
-const LINK_PAGE_FILES: [(&str, &str); 4] = [
+const LINK_PAGE_FILES: [(&str, &str); 6] = [
     ("link.mjs", "text/javascript; charset=utf-8"),
     ("link.css", "text/css; charset=utf-8"),
     ("wallets.mjs", "text/javascript; charset=utf-8"),
+    ("walletconnect.mjs", "text/javascript; charset=utf-8"),
+    ("qr.mjs", "text/javascript; charset=utf-8"),
     (
         "vendor/base-account.min.js",
         "text/javascript; charset=utf-8",
@@ -1382,6 +1384,7 @@ async fn the_link_page_loads_its_script_and_style_from_the_engine() {
         "/v1/link-page/files/main.mjs",
         "/v1/link-page/files/page.html",
         "/v1/link-page/files/vendor/NOTES.md",
+        "/v1/link-page/files/vendor/walletconnect.js",
     ] {
         let status = api
             .get_request(missing)

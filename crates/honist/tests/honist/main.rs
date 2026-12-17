@@ -14,3 +14,4 @@ mod server;
 mod start;
 mod support;
 mod time_outs;
+mod walletconnect;

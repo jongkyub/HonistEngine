@@ -38,15 +38,44 @@ export function discoverWallets(changed) {
 // The Base Account provider of this page load, once a click asked for it: one per page load, so a
 // second click connects the same provider again.
 let baseAccountProvider = null;
+// The requests that send a transaction or a batch.
+const SENDS = ["wallet_sendCalls", "eth_sendTransaction"];
+// EIP-1193: the user rejected the request in the wallet.
+const USER_REJECTED = 4001;
+// The message of the error the pinned file gives every request that waits when its window closes
+// (its communicator's `disconnect`, run on the window's unload), with the code USER_REJECTED. The
+// user may close the window after the wallet sent the payment, so this is no clear rejection.
+const WINDOW_CLOSED = "Request rejected";
+
+/** `provider`, the SDK's provider, with one change: a request that sends, which waited when Base
+ * Account's window closed, ends with an error that has no code, as an answer that does not say
+ * whether the wallet sent it. A rejection the window gives keeps its code. */
+function windowClosedIsNoRejection(provider) {
+  return {
+    async request(args) {
+      try {
+        return await provider.request(args);
+      } catch (error) {
+        if (SENDS.includes(args?.method) && error?.code === USER_REJECTED && error?.message === WINDOW_CLOSED) {
+          throw new Error("Base Account's window closed before it said whether the request was sent.");
+        }
+        throw error;
+      }
+    },
+    disconnect: () => provider.disconnect(),
+  };
+}
 
 /** The Base Account provider for the app `appName` on the chain `chainId` (a bigint) alone. The
  * first call loads the pinned file and creates its SDK with telemetry off: the SDK's telemetry
  * writes an inline script, which the policy refuses. */
 export function baseAccount({ appName, chainId }) {
   baseAccountProvider ??= import(BASE_ACCOUNT_FILE).then(() =>
-    window
-      .createBaseAccountSDK({ appName, appChainIds: [Number(chainId)], preference: { telemetry: false } })
-      .getProvider(),
+    windowClosedIsNoRejection(
+      window
+        .createBaseAccountSDK({ appName, appChainIds: [Number(chainId)], preference: { telemetry: false } })
+        .getProvider(),
+    ),
   );
   const provider = baseAccountProvider;
   // A load that failed leaves the next click free to load the file again.

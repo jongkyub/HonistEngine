@@ -104,6 +104,7 @@ PAGE_WALLETS = PAGE_DIR + "wallets.mjs"
 PAGE_RPC = PAGE_DIR + "rpc.mjs"
 PAGE_ABI = PAGE_DIR + "abi.mjs"
 PAGE_LINK = PAGE_DIR + "link.mjs"
+PAGE_WALLETCONNECT = PAGE_DIR + "walletconnect.mjs"
 
 # The proof route's body and its wallet proof, from the end of `ProofBody` to the proof's check.
 PROOF_ROUTE_START = "    signature: String,\n}\n\n#[derive(Serialize)]\nstruct ProofReply {"
@@ -666,6 +667,18 @@ BASE_ACCOUNT_4100_BATCH = BASE_ACCOUNT + "a_4100_at_base_accounts_batch_offers_t
 BASE_ACCOUNT_4100_PERMIT = BASE_ACCOUNT + "a_4100_at_base_accounts_permit_signature_offers_the_wallets_and_the_next_pick_pays"
 BASE_ACCOUNT_LINK = BASE_ACCOUNT + "the_link_page_links_the_wallet_base_account_signs_with"
 BASE_ACCOUNT_GUARD = BASE_ACCOUNT + "base_account_gets_no_request_the_pages_guard_refuses"
+BASE_ACCOUNT_CLOSED = BASE_ACCOUNT + "base_accounts_window_closed_while_the_batch_waits_is_watched_until_paid"
+# WalletConnect through a stand-in file (tests/api/checkout_page/pages/walletconnect.rs).
+WALLETCONNECT = PAGES + "walletconnect::"
+WALLETCONNECT_PAYS = WALLETCONNECT + "a_phone_wallet_pays_by_one_batch_through_walletconnect"
+WALLETCONNECT_LOST = WALLETCONNECT + "a_walletconnect_session_lost_while_the_batch_waits_is_watched_until_paid"
+WALLETCONNECT_CANCEL = (WALLETCONNECT
+                        + "a_cancel_at_the_walletconnect_code_ends_the_pairing_and_offers_the_wallets_again")
+WALLETCONNECT_LINK = WALLETCONNECT + "the_link_page_links_the_wallet_a_phone_signs_with_through_walletconnect"
+WALLETCONNECT_GUARD = WALLETCONNECT + "a_phone_wallet_gets_no_request_the_pages_guard_refuses"
+WALLETCONNECT_FINALIZED = WALLETCONNECT + "the_walletconnect_session_ends_when_the_order_is_first_seen_finalized"
+WALLETCONNECT_ROUTES = (RECEIVER_ROUTE_TEST
+                        + "walletconnect_on_names_the_project_serves_the_file_and_opens_the_policy_to_the_relay")
 CHECKOUT_ERROR_RUN = PAGES + "a_pay_with_permit_the_node_shows_reverting_with_a_checkout_error_asks_for_no_approval"
 WINDOW_ERROR_RUN = PAGES + "a_pay_with_permit_whose_check_the_node_shows_outside_the_window_asks_for_no_approval"
 SMART_ACCOUNT = PAGES + "a_permit_signed_by_a_smart_accounts_owner_key_falls_back_to_exact_approval"
@@ -1912,7 +1925,7 @@ MUTANTS = [Mutant(*m) for m in [
     ("the checkout page runs inline scripts", CHECKOUT_ROUTES,
      "script-src 'self'; style-src", "script-src 'self' 'unsafe-inline'; style-src"),
     ("the checkout page connects to any host", CHECKOUT_ROUTES,
-     "page_policy(&format!(\"'self' {}\", ", "page_policy(&format!(\"* {}\", "),
+     "&format!(\"'self' {}\", self.0.origin()", "&format!(\"* {}\", self.0.origin()"),
     ("the checkout page takes strings as HTML", CHECKOUT_ROUTES,
      "frame-ancestors 'none'; require-trusted-types-for 'script'; \\", "frame-ancestors 'none'; \\"),
     ("the policy carries the page node's path, where a ';' adds a directive", CHECKOUT_ROUTES,
@@ -2445,13 +2458,13 @@ MUTANTS = [Mutant(*m) for m in [
      "            \"same-origin\".to_owned(),\n        ),\n",
      (RECEIVER_ROUTE_TEST + "the_page_and_its_files_carry_the_security_headers", BASE_ACCOUNT_BATCH)),
     ("a same-origin opener policy on the link page", LINK,
-     "fn page_headers(content_type: &'static str) -> [(axum::http::HeaderName, String); 6] {\n    [\n",
-     "fn page_headers(content_type: &'static str) -> [(axum::http::HeaderName, String); 7] {\n    [\n"
+     "    walletconnect: Option<&WalletConnect>,\n) -> [(axum::http::HeaderName, String); 6] {\n    [\n",
+     "    walletconnect: Option<&WalletConnect>,\n) -> [(axum::http::HeaderName, String); 7] {\n    [\n"
      "        (\n            axum::http::HeaderName::from_static(\"cross-origin-opener-policy\"),\n"
      "            \"same-origin\".to_owned(),\n        ),\n",
      (LINK_PAGE_TEST, BASE_ACCOUNT_LINK)),
     ("the link page under the payout page's inline policy", LINK,
-     "            checkout_page::page_policy(\"'self'\"),\n",
+     "            checkout_page::page_policy(\"'self'\", walletconnect),\n",
      "            payout_page::PAGE_POLICY.to_owned(),\n", (LINK_PAGE_TEST,)),
     ("the link page names no chain for Base Account", LINK,
      "PAGE_HTML.replacen(CHAIN_ID_MARKER, &chain_id, 1)", "PAGE_HTML.to_owned()", (LINK_PAGE_TEST,)),
@@ -2480,12 +2493,12 @@ MUTANTS = [Mutant(*m) for m in [
      "  provider.catch(() => {\n    if (baseAccountProvider === provider) baseAccountProvider = null;\n  });\n", "",
      (PAGE_SCRIPTS,)),
     ("Base Account's provider used without the page's guard", PAGE_MAIN,
-     "  await connect(provider);\n}",
-     "  await connect(provider);\n"
+     "    refuse(\"base_account_unavailable\", showWallets);\n    return;\n  }\n  await connect(provider);\n}",
+     "    refuse(\"base_account_unavailable\", showWallets);\n    return;\n  }\n  await connect(provider);\n"
      "  wallet = { request: (method, params) => provider.request({ method, params }) };\n}",
      (BASE_ACCOUNT_GUARD,)),
     ("Base Account's connection not ended once paid", PAGE_MAIN,
-     "  if (PAID_STATUSES.includes(state)) endBaseAccount();\n", "", (BASE_ACCOUNT_BATCH,)),
+     "    endBaseAccount();\n", "", (BASE_ACCOUNT_BATCH,)),
     ("Base Account offered only when no wallet is found", PAGE_MAIN,
      "    button(BASE_ACCOUNT_NAME, connectBaseAccount),\n",
      "    ...(found.length === 0 ? [button(BASE_ACCOUNT_NAME, connectBaseAccount)] : []),\n",
@@ -2494,7 +2507,9 @@ MUTANTS = [Mutant(*m) for m in [
      "const links = found.length === 0 ? walletAppLinks(window.location) : [];",
      "const links = walletAppLinks(window.location);", (TWO_WALLETS,)),
     ("the link page's fragment still in its address when Base Account's file loads", PAGE_LINK,
-     "history.replaceState(history.state, \"\", location.pathname + location.search);\n", "",
+     "    sessionStorage.setItem(TOKEN_ITEM, inAddress);\n    location.replace(location.pathname + location.search);\n"
+     "    return null;\n",
+     "    return inAddress;\n",
      (BASE_ACCOUNT_LINK,)),
     ("a 4100 at the connect request shown as the wallet's error", PAGE_MAIN,
      "  if (error?.code === UNAUTHORIZED) return [\"disconnected\", showWallets];\n", "",
@@ -2502,6 +2517,122 @@ MUTANTS = [Mutant(*m) for m in [
     ("a 4100 at a sending request retried with the wallet that ended the connection", PAGE_MAIN,
      "const retry = cause?.code === UNAUTHORIZED ? showWallets : pay;", "const retry = pay;",
      (BASE_ACCOUNT_4100_BATCH,)),
+    # WalletConnect, while the operator has it on: the two pages' policy, the operator's file and
+    # the project ID served, the file loaded at the click alone and set up with telemetry off, the
+    # order's chain and the page's methods alone, the session's own answers, a lost session that
+    # never reads as a rejection, and the session ended once paid, once linked, and at a cancel.
+    ("WalletConnect's relay left out of the pages' policy", CHECKOUT_ROUTES,
+     "            format!(\" {WALLETCONNECT_RELAY}\"),\n", "            String::new(),\n",
+     (WALLETCONNECT_ROUTES,)),
+    ("WalletConnect's verify frames allowed with WalletConnect off", CHECKOUT_ROUTES,
+     "        None => (String::new(), String::new()),",
+     "        None => (String::new(), format!(\" frame-src {WALLETCONNECT_VERIFY};\")),",
+     (WALLETCONNECT_ROUTES, RECEIVER_ROUTE_TEST + "the_page_and_its_files_carry_the_security_headers")),
+    ("WalletConnect's file address answers with WalletConnect off", CHECKOUT_ROUTES,
+     "        WALLETCONNECT_PATH => walletconnect.map(|on| (JAVASCRIPT, on.file.clone())),",
+     "        WALLETCONNECT_PATH => Some((JAVASCRIPT, walletconnect.map_or_else(Bytes::new, |on| on.file.clone()))),",
+     (WALLETCONNECT_ROUTES,)),
+    ("the project ID left out of the pages", CHECKOUT_ROUTES,
+     "        walletconnect.map_or(\"\", |on| on.project_id.as_str()),", "        \"\",",
+     (WALLETCONNECT_ROUTES, WALLETCONNECT_PAYS, WALLETCONNECT_LINK)),
+    ("WalletConnect's file loaded with the pages' own modules", PAGE_WALLETCONNECT,
+     "const PROJECT_ID = /^[0-9a-fA-F]{32}$/;\n",
+     "const PROJECT_ID = /^[0-9a-fA-F]{32}$/;\nimport(FILE).catch(() => {});\n",
+     (WALLETCONNECT_PAYS, WALLETCONNECT_LINK)),
+    ("WalletConnect's telemetry on", PAGE_WALLETCONNECT,
+     "      telemetryEnabled: false,", "      telemetryEnabled: true,", (WALLETCONNECT_PAYS, PAGE_SCRIPTS)),
+    ("WalletConnect's metadata names the page's whole address", PAGE_WALLETCONNECT,
+     "url: location.origin,", "url: location.href,", (WALLETCONNECT_PAYS, PAGE_SCRIPTS)),
+    ("WalletConnect's file keeps its keys in the browser's own storage", PAGE_WALLETCONNECT,
+     "      telemetryEnabled: false,\n      storage,\n", "      telemetryEnabled: false,\n",
+     (WALLETCONNECT_PAYS, PAGE_SCRIPTS)),
+    ("WalletConnect asked for mainnet too", PAGE_WALLETCONNECT,
+     "chains: [chain], methods, events: []", "chains: [chain, \"eip155:1\"], methods, events: []",
+     (WALLETCONNECT_PAYS, PAGE_SCRIPTS)),
+    ("the phone wallet asked for personal_sign on the checkout page", PAGE_WALLETCONNECT,
+     "  \"eth_sendTransaction\",\n];", "  \"eth_sendTransaction\",\n  \"personal_sign\",\n];",
+     (WALLETCONNECT_PAYS,)),
+    ("a request the page does not name sent to the phone wallet", PAGE_WALLETCONNECT,
+     "      if (!methods.includes(method) || !(namespace.methods ?? []).includes(method)) {",
+     "      if (!(namespace.methods ?? []).includes(method)) {", (PAGE_SCRIPTS,)),
+    ("the account and the chain asked of the phone wallet over the relay", PAGE_WALLETCONNECT,
+     "        case \"eth_requestAccounts\":\n", "        case \"eth_requestAccounts_answered\":\n",
+     (WALLETCONNECT_PAYS, PAGE_SCRIPTS)),
+    ("a lost WalletConnect session read as the user's rejection", PAGE_WALLETCONNECT,
+     "{ code: UNAUTHORIZED });", "{ code: USER_REJECTED });", (WALLETCONNECT_LOST, PAGE_SCRIPTS)),
+    ("a request that waits when the WalletConnect session ends waits on", PAGE_WALLETCONNECT,
+     "    for (const reject of waiting) reject(lost());\n", "", (WALLETCONNECT_LOST, PAGE_SCRIPTS)),
+    ("WalletConnect's own rejection code read as an unclear answer", PAGE_WALLETCONNECT,
+     "    const rejected = error?.code === WALLETCONNECT_USER_REJECTED || error?.code === USER_REJECTED;",
+     "    const rejected = error?.code === USER_REJECTED;", (PAGE_SCRIPTS,)),
+    ("a phone wallet's refusal of wallet_getCapabilities read as the user's rejection", PAGE_WALLETCONNECT,
+     "    const code = CONFIRMED_ON_THE_PHONE.includes(method) ? USER_REJECTED : WALLETCONNECT_USER_REJECTED;",
+     "    const code = USER_REJECTED;", (PAGE_SCRIPTS,)),
+    ("a phone wallet's 4001 to wallet_getCapabilities kept as the user's rejection", PAGE_WALLETCONNECT,
+     "    const rejected = error?.code === WALLETCONNECT_USER_REJECTED || error?.code === USER_REJECTED;",
+     "    const rejected = error?.code === WALLETCONNECT_USER_REJECTED;", (PAGE_SCRIPTS,)),
+    ("a phone wallet's request sent for the first chain the session holds", PAGE_WALLETCONNECT,
+     "      return asked(method, client.request({ topic, chainId: chain, request: { method, params } }));",
+     "      return asked(method, client.request({ topic, chainId: chains[0], request: { method, params } }));",
+     (PAGE_SCRIPTS,)),
+    ("a phone wallet's request sent while the session holds no account on the order's chain", PAGE_WALLETCONNECT,
+     "      if (!chains.includes(chain) && method !== \"wallet_switchEthereumChain\") {",
+     "      if (false) {", (PAGE_SCRIPTS,)),
+    ("a phone wallet's switch to a chain the session lacks refused instead of sent", PAGE_WALLETCONNECT,
+     " && method !== \"wallet_switchEthereumChain\") {", ") {", (PAGE_SCRIPTS,)),
+    ("a phone wallet's switch to any chain answered by the page", PAGE_WALLETCONNECT,
+     "          if (chains.some((held) => BigInt(reference(held)) === BigInt(params?.[0]?.chainId))) return null;\n"
+     "          break;",
+     "          return null;", (PAGE_SCRIPTS,)),
+    ("a phone wallet's eth_chainId always the order's chain", PAGE_WALLETCONNECT,
+     "return `0x${BigInt(reference(current ?? chain)).toString(16)}`;",
+     "return `0x${BigInt(reference(chain)).toString(16)}`;", (PAGE_SCRIPTS,)),
+    ("a phone wallet's session left on at its expiry", PAGE_WALLETCONNECT,
+     "  client.on(\"session_expire\", endedHere);\n", "", (PAGE_SCRIPTS,)),
+    ("another topic's session end ends the phone wallet's session", PAGE_WALLETCONNECT,
+     "    if (endedTopic === topic) end();", "    end();", (PAGE_SCRIPTS,)),
+    ("every WalletConnect code from 5000 up read as the user's rejection", PAGE_WALLETCONNECT,
+     "    const rejected = error?.code === WALLETCONNECT_USER_REJECTED || error?.code === USER_REJECTED;",
+     "    const rejected = (error?.code >= WALLETCONNECT_USER_REJECTED && error?.code < 6000) "
+     "|| error?.code === USER_REJECTED;", (PAGE_SCRIPTS,)),
+    ("the checkout page uses the phone wallet without its guard", PAGE_MAIN,
+     "  await connect(provider);\n}\n\n/** Shows the `wc:` address",
+     "  await connect(provider);\n  wallet = { request: (method, params) => provider.request({ method, params }) };\n}"
+     "\n\n/** Shows the `wc:` address", (WALLETCONNECT_GUARD,)),
+    ("the checkout page's watch takes only a paid order as paid", PAGE_MAIN,
+     "    if (latest !== null && PAID_STATUSES.includes(latest.status)) {",
+     "    if (latest !== null && latest.status === \"paid\") {", (WALLETCONNECT_FINALIZED,)),
+    ("Base Account's rejection in its window at a send read as a closed window", PAGE_WALLETS,
+     " && error?.message === WINDOW_CLOSED", "", (PAGE_SCRIPTS,)),
+    ("Base Account's closed window at a request that sends nothing read as no rejection", PAGE_WALLETS,
+     "SENDS.includes(args?.method) && ", "", (PAGE_SCRIPTS,)),
+    ("WalletConnect's pairing kept at a cancel", PAGE_WALLETCONNECT,
+     "  ending = () => provider.cleanupPendingPairings({ deletePairings: true });\n",
+     "  ending = async () => {};\n", (WALLETCONNECT_CANCEL, PAGE_SCRIPTS)),
+    ("what WalletConnect's file stored kept once the session ends", PAGE_WALLETCONNECT,
+     "  storage.items.clear();\n", "", (WALLETCONNECT_PAYS, PAGE_SCRIPTS)),
+    ("an earlier WalletConnect session kept at a new connect", PAGE_WALLETCONNECT,
+     "  await endWalletConnect();\n  const provider = await loaded(projectId, appName);",
+     "  const provider = await loaded(projectId, appName);", (PAGE_SCRIPTS,)),
+    ("WalletConnect's session not ended once paid", PAGE_MAIN,
+     "    endWalletConnect();\n", "", (WALLETCONNECT_PAYS,)),
+    ("WalletConnect's session not ended once linked", PAGE_LINK,
+     "    endWalletConnect();\n", "", (WALLETCONNECT_LINK,)),
+    ("a cancel at the WalletConnect code shown as an error", PAGE_MAIN,
+     "    if (error instanceof Cancelled) {\n      showWallets();",
+     "    if (error instanceof Cancelled) {\n      refuse(\"walletconnect_unavailable\", showWallets);",
+     (WALLETCONNECT_CANCEL,)),
+    ("WalletConnect offered with no project ID", PAGE_MAIN,
+     "    ...(walletConnectProject === null ? [] : [button(WALLETCONNECT_NAME, connectPhoneWallet)]),",
+     "    button(WALLETCONNECT_NAME, connectPhoneWallet),", (TWO_WALLETS,)),
+    ("the link page's token in its navigation entry when WalletConnect's file loads", PAGE_LINK,
+     "    sessionStorage.setItem(TOKEN_ITEM, inAddress);\n    location.replace(location.pathname + location.search);\n"
+     "    return null;\n",
+     "    history.replaceState(history.state, \"\", location.pathname + location.search);\n    return inAddress;\n",
+     (WALLETCONNECT_LINK,)),
+    ("Base Account's closed window read as the user's rejection", PAGE_WALLETS,
+     "        if (SENDS.includes(args?.method) && error?.code === USER_REJECTED && error?.message === WINDOW_CLOSED) {",
+     "        if (false) {", (BASE_ACCOUNT_CLOSED,)),
     ("a node error answer taken as a result", PAGE_RPC,
      "    if (answer.error !== undefined || !Object.hasOwn(answer, \"result\")) {",
      "    if (!Object.hasOwn(answer, \"result\") && answer.error === undefined) {"),

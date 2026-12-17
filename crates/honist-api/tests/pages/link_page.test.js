@@ -74,8 +74,29 @@ test("a click posts the wallet's account and the engine's message, signed byte f
   assert.ok(page.status.textContent.startsWith(`Done: ${ACCOUNT} `), page.status.textContent);
 });
 
-test("the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts", async () => {
+test("the script loads the page again without the fragment before it finds or asks any wallet, and keeps the token for its posts", async () => {
   const page = await open();
+  assert.deepEqual(page.assigned, [], "the page loaded again in a new history entry, which keeps the token");
+  assert.deepEqual(page.loaded, [{ address: `/v1/link-page?app_id=${APP_ID}`, callsBefore: 0, walletsAskedBefore: 0 }]);
+  assert.deepEqual(page.replaced, [], "the page took the fragment out of a document's address in place of loading it again");
+  assert.equal(page.location.hash, "", "the fragment is still in the address");
+  assert.deepEqual([...page.sessionStorage.items], [], "the token stays in sessionStorage");
+  await page.buttons[0].click();
+  assert.deepEqual(
+    page.calls.filter((call) => call.to === "engine").map((call) => call.body.page),
+    [TOKEN, TOKEN],
+  );
+});
+
+test("where sessionStorage throws, the script takes the fragment out of the address of its document, and keeps the token for its posts", async () => {
+  const page = await loadLink({
+    search: `?app_id=${APP_ID}`,
+    hash: `#${TOKEN}`,
+    wallet: { accounts: [ACCOUNT, OTHER_ACCOUNT], signature: SIGNATURE },
+    answer: engine,
+    storageBlocked: true,
+  });
+  assert.deepEqual(page.loaded, []);
   assert.deepEqual(page.replaced, [{ address: `/v1/link-page?app_id=${APP_ID}`, callsBefore: 0, walletsAskedBefore: 0 }]);
   assert.equal(page.location.hash, "", "the fragment is still in the address");
   await page.buttons[0].click();
@@ -185,4 +206,91 @@ test("a wallet that throws a string, an object, null, or a number shows a refusa
     assert.ok(page.buttons.every((button) => !button.disabled), JSON.stringify(thrown));
     assert.deepEqual(page.calls.filter((call) => call.to === "engine"), []);
   }
+});
+
+const PHONE_BUTTON = "Connect WalletConnect and sign";
+// The stand-in phone's session topic (harness.js).
+const PHONE_TOPIC = "a".repeat(64);
+// The event-loop turns a test lets pass before it checks that the page waits: each step of the
+// page's script after the phone's approval takes a few turns.
+const SETTLE_TURNS = 50;
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+async function settle() {
+  for (let at = 0; at < SETTLE_TURNS; at++) await turn();
+}
+
+/** Waits, a turn at a time, until `condition()` holds, and fails after SETTLE_TURNS turns. */
+async function until(condition, what) {
+  for (let at = 0; at < SETTLE_TURNS; at++) {
+    if (condition()) return;
+    await turn();
+  }
+  assert.fail(`the page never reached: ${what}`);
+}
+
+/** Loads the link page with a phone wallet behind WalletConnect that approves with `accounts`,
+ * clicks WalletConnect, approves the pairing on the phone, and waits until the page asks whether
+ * the address is the user's wallet's. Returns the page, the click's promise, and the question's
+ * address text and its two buttons. */
+async function phoneConnected(accounts = [ACCOUNT, OTHER_ACCOUNT]) {
+  const page = await loadLink({
+    search: `?app_id=${APP_ID}`,
+    hash: `#${TOKEN}`,
+    phone: { accounts, signature: SIGNATURE },
+    answer: engine,
+  });
+  assert.deepEqual(texts(page), [BASE_ACCOUNT_BUTTON, PHONE_BUTTON]);
+  return { page, ...(await approvedOnThePhone(page)) };
+}
+
+async function approvedOnThePhone(page) {
+  page.phone.approve = null;
+  const linking = page.buttons.at(-1).click();
+  await until(() => page.phone.approve !== null, "the pairing's address");
+  page.phone.approve();
+  await until(
+    () => page.pairing.children.length === 4 || page.calls.length > 0,
+    "the question whether the address is the user's",
+  );
+  assert.deepEqual(steps(page.calls), [], "the page went on before the user's click");
+  const [, shown, yes, no] = page.pairing.children;
+  assert.deepEqual([yes.textContent, no.textContent], ["Yes, this is my wallet", "No, not mine"]);
+  assert.equal(page.pairing.hidden, false);
+  return { linking, shown, yes, no };
+}
+
+test("a phone wallet's address goes to the engine only after the user's click confirms it, and the page signs and posts the address it showed", async () => {
+  const { page, linking, shown, yes } = await phoneConnected();
+  await settle();
+  assert.deepEqual(page.calls, [], "the page went on before the user's click");
+  assert.deepEqual(page.phone.ended, []);
+
+  await yes.click();
+  await linking;
+  assert.deepEqual(steps(page.calls), [`post ${MESSAGE_PATH}`, "wallet personal_sign", `post ${PROOF_PATH}`]);
+  const [built, signing, proven] = page.calls;
+  assert.equal(built.body.address, shown.textContent, "the message is for another address than the one shown");
+  assert.deepEqual(signing.params, [utf8Hex(MESSAGE), shown.textContent], "the phone signs for another address than the one shown");
+  assert.equal(proven.body.address, shown.textContent, "the proof posts another address than the one shown");
+  assert.equal(shown.textContent, ACCOUNT, "the page shows another address than the phone's first account");
+  assert.equal(page.pairing.hidden, true);
+  assert.ok(page.status.textContent.startsWith(`Done: ${ACCOUNT} `), page.status.textContent);
+  assert.deepEqual(page.phone.ended, [{ disconnect: PHONE_TOPIC }]);
+});
+
+test("a phone wallet the user says is not theirs ends the connection, sends nothing to the engine, and leaves the page ready for another try", async () => {
+  const { page, linking, no } = await phoneConnected();
+  await no.click();
+  await linking;
+  assert.deepEqual(page.calls, [], "the page went on after the user said the wallet is not theirs");
+  assert.deepEqual(page.phone.ended, [{ disconnect: PHONE_TOPIC }], "the connection stayed open");
+  assert.match(page.status.textContent, /^Not done: you said the phone wallet is not yours/);
+  assert.equal(page.pairing.hidden, true);
+  assert.ok(page.buttons.every((button) => !button.disabled), "a button stays off after the answer");
+
+  const again = await approvedOnThePhone(page);
+  await again.yes.click();
+  await again.linking;
+  assert.deepEqual(steps(page.calls), [`post ${MESSAGE_PATH}`, "wallet personal_sign", `post ${PROOF_PATH}`]);
 });

@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use honist_api::link_page::DEFAULT_LINK_PAGE_LIFETIME;
 use honist_api::payout_page::{MAX_PAGE_LIFETIME, MIN_PAGE_LIFETIME, PageLifetime};
-use honist_api::{DEFAULT_PAY_CUTOFF, PageNode, PublicOrigin};
+use honist_api::{DEFAULT_PAY_CUTOFF, PageNode, ProjectId, PublicOrigin};
 use honist_checkout::ChainId;
 use honist_keys::{KeySource, Secret, WebhookKeySource};
 use sqlx::postgres::PgConnectOptions;
@@ -45,6 +45,8 @@ pub const WEBHOOK_KEY_KMS_CIPHERTEXT: &str = "WEBHOOK_KEY_KMS_CIPHERTEXT";
 pub const WEBHOOK_KEY_FILE: &str = "WEBHOOK_KEY_FILE";
 pub const WEBHOOK_KEY_PASSPHRASE: &str = "WEBHOOK_KEY_PASSPHRASE";
 pub const WEBHOOK_KEY_PLAIN: &str = "WEBHOOK_KEY_PLAIN";
+pub const WALLETCONNECT_FILE: &str = "WALLETCONNECT_FILE";
+pub const WALLETCONNECT_PROJECT_ID: &str = "WALLETCONNECT_PROJECT_ID";
 
 /// The log level when `LOG_LEVEL` is not set.
 pub const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
@@ -89,6 +91,8 @@ pub enum SettingError {
         variable: &'static str,
         only_with: &'static str,
     },
+    #[error("set both {0} and {1}, or neither")]
+    BothOrNeither(&'static str, &'static str),
 }
 
 /// A setting whose text a log line or a `Debug` output must not show: a URL, a database URL, or
@@ -176,6 +180,17 @@ pub struct RunSettings {
     pub link_page_lifetime: PageLifetime,
     pub pay_cutoff: Duration,
     pub reader_lock_alert_after: Duration,
+    /// WalletConnect on the checkout page and the link page, when the operator set both of its
+    /// settings.
+    pub walletconnect: Option<WalletConnectSettings>,
+}
+
+/// `WALLETCONNECT_FILE` and `WALLETCONNECT_PROJECT_ID`: the path of WalletConnect's file, which the
+/// start reads once and checks (`checks::walletconnect_file`), and the operator's project ID.
+#[derive(Debug)]
+pub struct WalletConnectSettings {
+    pub file: PathBuf,
+    pub project_id: ProjectId,
 }
 
 impl RunSettings {
@@ -197,6 +212,7 @@ impl RunSettings {
                 READER_LOCK_ALERT_AFTER,
                 DEFAULT_READER_LOCK_ALERT_AFTER,
             )?,
+            walletconnect: walletconnect()?,
         })
     }
 }
@@ -323,6 +339,28 @@ fn page_node() -> Result<Hidden<PageNode>, SettingError> {
         return Err(malformed);
     }
     PageNode::parse(&text).map(Hidden).map_err(|_| malformed)
+}
+
+/// `WALLETCONNECT_FILE` and `WALLETCONNECT_PROJECT_ID`, both or neither: WalletConnect is off
+/// unless the operator set both.
+fn walletconnect() -> Result<Option<WalletConnectSettings>, SettingError> {
+    match (
+        optional(WALLETCONNECT_FILE)?,
+        optional(WALLETCONNECT_PROJECT_ID)?,
+    ) {
+        (None, None) => Ok(None),
+        (Some(file), Some(project_id)) => Ok(Some(WalletConnectSettings {
+            file: PathBuf::from(file),
+            project_id: ProjectId::parse(&project_id).ok_or(SettingError::Malformed {
+                variable: WALLETCONNECT_PROJECT_ID,
+                expected: "32 hex digits",
+            })?,
+        })),
+        _ => Err(SettingError::BothOrNeither(
+            WALLETCONNECT_FILE,
+            WALLETCONNECT_PROJECT_ID,
+        )),
+    }
 }
 
 /// `LINK_PAGE_TTL`, in whole seconds within the bounds of `PageLifetime`.
@@ -540,6 +578,7 @@ mod tests {
             link_page_lifetime: PageLifetime::new(DEFAULT_LINK_PAGE_LIFETIME).expect("lifetime"),
             pay_cutoff: DEFAULT_PAY_CUTOFF,
             reader_lock_alert_after: DEFAULT_READER_LOCK_ALERT_AFTER,
+            walletconnect: None,
         };
         let debug = format!("{settings:?}");
         assert!(!debug.contains(MARKER), "{debug}");

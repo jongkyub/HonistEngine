@@ -25,6 +25,24 @@ e2e: db-up
     cargo test --workspace --locked --no-run
     cargo test --workspace --locked --test honist -- --exact e2e::the_five_points_of_v1_hold_on_a_local_chain --nocapture
 
+# The tests with WalletConnect's real file, which the repository does not hold: the checkout page
+# pays and the link page links through the file, the relay stand-in on 127.0.0.1, and a second
+# page that plays the phone wallet (crates/honist-api/tests/api/checkout_page/pages/
+# walletconnect_relay.rs), and `honist run` starts with the file and serves it as read
+# (crates/honist/tests/honist/walletconnect.rs). HONIST_TEST_WALLETCONNECT_FILE names the file,
+# `dist/index.umd.js` of `@walletconnect/universal-provider` 2.26.1. Not part of `just check`.
+# Needs anvil on PATH and Playwright's chromium-headless-shell.
+[doc("Runs the tests with WalletConnect's real file, which HONIST_TEST_WALLETCONNECT_FILE names")]
+walletconnect: db-up
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -z "${HONIST_TEST_WALLETCONNECT_FILE:-}" ]; then
+        echo "Set HONIST_TEST_WALLETCONNECT_FILE to dist/index.umd.js of @walletconnect/universal-provider 2.26.1." >&2
+        exit 1
+    fi
+    cargo test -p honist-api --locked --test api -- --ignored walletconnect_relay
+    cargo test -p honist --locked --test honist -- --ignored walletconnect
+
 # Weakens each rule of the honist-db schema, roles, and codec one at a time and fails when no
 # database test notices (crates/honist-db/tests/mutate.py). Not part of `just check`: it builds a
 # copy of the workspace, starts throwaway Postgres 18 clusters of its own under target/db-mutants,

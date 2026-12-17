@@ -9,12 +9,13 @@
 <script type="module" src="link-page/files/link.mjs"></script>
 </head>
 <body>
-<main id="link" data-chain-id="{chain_id}">
+<main id="link" data-chain-id="{chain_id}" data-walletconnect="{walletconnect_project_id}">
 <h1>Link your wallet</h1>
 <p>Every send to your account in the app pays the wallet you link here, in place of any wallet
 you linked before. Connect the wallet that should receive the sends and sign the message this
 page shows. Signing sends no transaction and costs nothing.</p>
 <div id="wallets"></div>
+<div id="pairing" hidden></div>
 <pre id="message" hidden></pre>
 <p id="status" role="status"></p>
 </main>

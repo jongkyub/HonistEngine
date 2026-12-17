@@ -42,7 +42,8 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 pub use checkout_page::{
-    BASE_ACCOUNT_SHA256, DEFAULT_PAY_CUTOFF, PageNode, PageNodeError, pinned_file,
+    BASE_ACCOUNT_SHA256, DEFAULT_PAY_CUTOFF, PageNode, PageNodeError, ProjectId,
+    WALLETCONNECT_SHA256, WalletConnect, pinned_file, pinned_walletconnect_file,
 };
 pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
 pub use origin::{OriginError, PublicOrigin};
@@ -84,6 +85,8 @@ pub struct ApiState {
     pub pay_cutoff: Duration,
     /// The node the checkout page reads the chain through from the user's browser.
     pub page_node: PageNode,
+    /// WalletConnect on the checkout page and the link page, when the operator turned it on.
+    pub walletconnect: Option<WalletConnect>,
 }
 
 struct Api {
@@ -97,6 +100,7 @@ struct Api {
     link_page_lifetime: PageLifetime,
     pay_cutoff_seconds: u64,
     page_node: PageNode,
+    walletconnect: Option<WalletConnect>,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -111,6 +115,7 @@ pub fn router(state: ApiState) -> Router {
         link_page_lifetime: state.link_page_lifetime,
         pay_cutoff_seconds: state.pay_cutoff.as_secs(),
         page_node: state.page_node,
+        walletconnect: state.walletconnect,
     };
     Router::new()
         .route("/v1/orders", post(create_order))

@@ -492,13 +492,13 @@ async fn base_account_with_no_batch_and_a_long_permit_signature_pays_by_the_exac
 }
 
 /// The page's own modules, as the engine serves them.
-const CHECKOUT_MODULE: &str = "/files/checkout.mjs";
-const CHECKOUT_SCRIPT: &str = include_str!(concat!(
+pub(super) const CHECKOUT_MODULE: &str = "/files/checkout.mjs";
+pub(super) const CHECKOUT_SCRIPT: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../checkout-page/checkout.mjs"
 ));
 /// The first line of the page's guard (`allowedRequest` of `checkout-page/checkout.mjs`).
-const GUARD_START: &str = "export function allowedRequest(method, params, order, { payer, batchId = null, check = null }) {\n";
+pub(super) const GUARD_START: &str = "export function allowedRequest(method, params, order, { payer, batchId = null, check = null }) {\n";
 
 /// Base Account's provider sits behind the page's guard: with the guard's check made to refuse
 /// every batch (the page's `checkout.mjs` with one line more), the page stops at its own refusal
@@ -631,6 +631,44 @@ async fn a_4100_at_base_accounts_batch_offers_the_wallets_again() {
         vec![connect_request(), checkout.batch()]
     );
     checkout.nothing_paid().await;
+    checkout.base_account_checks(0);
+    checkout.close().await;
+}
+
+/// The user closes Base Account's window while the batch waits there, and the wallet sends the
+/// batch after all. The SDK rejects the request with 4001 "Request rejected" then, which is no
+/// clear rejection: the page never says the user rejected it, says the payment may have been sent,
+/// keeps watching, and shows the payment that landed, then paid.
+#[tokio::test]
+async fn base_accounts_window_closed_while_the_batch_waits_is_watched_until_paid() {
+    let checkout = Checkout::open(picks_base_account(base_account(atomic_on_the_chain(
+        json!({"status": "supported"}),
+    ))))
+    .await;
+    checkout.ready_with_no_wallet().await;
+    let (state, reason) = checkout.pick_base_account().await;
+    assert_eq!((state.as_str(), reason.as_str()), ("connected", ""));
+    checkout.wallet.hold("wallet_sendCalls");
+    checkout.page.click("#pay").await;
+    checkout.wallet.requested("wallet_sendCalls", 1).await;
+    checkout.page.close_popups().await;
+    let (state, reason) = checkout.page.settled(&SETTLED).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("maybe_sent", "wallet_error"),
+        "the page after Base Account's window closed"
+    );
+    let status = checkout.page.text("#status").await;
+    assert!(
+        status
+            .as_str()
+            .is_some_and(|text| text.starts_with(MAYBE_SENT_TEXT) && !text.contains(REJECTED_TEXT)),
+        "{status}"
+    );
+    watches_the_maybe_sent_payment(&checkout).await;
+    checkout.wallet.release("wallet_sendCalls");
+    the_stop_shows_the_payment_on_the_chain(&checkout).await;
+    checkout.paid_on_chain().await;
     checkout.base_account_checks(0);
     checkout.close().await;
 }

@@ -6,7 +6,8 @@
 // Usage: node crates/honist-api/tests/pages/mutate.js [WORD...]
 // With words, it runs only the wrong versions whose name holds one of them.
 //
-// The script copies the two scripts, the module the link page imports (checkout-page/wallets.mjs),
+// The script copies the two scripts, the modules the link page imports (checkout-page/wallets.mjs,
+// walletconnect.mjs, and qr.mjs),
 // and this folder into target/page-mutants, in the repository's layout, and edits only the copy.
 // One wrong version replaces one text of a page (the text must occur exactly once), runs the tests
 // of the copy, and writes the page back. A wrong version is caught when at least one test fails; a
@@ -30,13 +31,13 @@ const PAGES = {
   payout: path.join("crates", "honist-api", "src", "payout_page", "page.html"),
 };
 // The files a page script imports, copied beside it.
-const IMPORTED = [path.join("checkout-page", "wallets.mjs")];
+const IMPORTED = ["wallets.mjs", "walletconnect.mjs", "qr.mjs"].map((name) => path.join("checkout-page", name));
 // One run of the page tests takes under a second.
 const RUN_TIMEOUT_MS = 60 * 1000;
 const FAILED_TEST = /^\s*not ok \d+ - (.+)$/gm;
 
 // The texts each page writes in its own way, by page.
-const TOKEN_LINE = { link: "const token = location.hash.slice(1);", payout: "  var token = location.hash.slice(1);" };
+const TOKEN_LINE = { link: "  const inAddress = location.hash.slice(1);", payout: "  var token = location.hash.slice(1);" };
 const SIGN_PARAMS = "params: [hexOf(built.message), address]";
 const PROOF_FIELDS = {
   link: "      page: token,\n      address: address,\n      signature: signature",
@@ -95,18 +96,28 @@ const ON_ONE_PAGE = [
     "  for (const button of wallets.children) button.disabled = true;\n", "",
     "the buttons are off from the click until the engine has answered each post"],
   // The link page takes its wallets from wallets.mjs and offers no wallet-app link.
-  ["the fragment stays in the address when the page loads, so Base Account's file gets the token", "link",
-    'history.replaceState(history.state, "", location.pathname + location.search);\n', "",
-    "the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts"],
-  ["the fragment taken out of the address only at the first click", "link",
-    'history.replaceState(history.state, "", location.pathname + location.search);\n',
-    'window.addEventListener("click", () => history.replaceState(history.state, "", location.pathname + location.search), '
-      + "{ once: true, capture: true });\n",
-    "the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts"],
-  ["the fragment taken out of the address only after the script has asked the wallets", "link",
-    'history.replaceState(history.state, "", location.pathname + location.search);\n',
-    'queueMicrotask(() => history.replaceState(history.state, "", location.pathname + location.search));\n',
-    "the script takes the fragment out of the address before it finds or asks any wallet, and keeps the token for its posts"],
+  ["the page runs on with the token in its address and its navigation entry, so Base Account's file gets the token", "link",
+    "    sessionStorage.setItem(TOKEN_ITEM, inAddress);\n    location.replace(location.pathname + location.search);\n    return null;\n",
+    "    return inAddress;\n",
+    "the script loads the page again without the fragment before it finds or asks any wallet, and keeps the token for its posts"],
+  ["the page loads again without the fragment only after the script has asked the wallets", "link",
+    "    location.replace(location.pathname + location.search);\n    return null;\n",
+    "    queueMicrotask(() => location.replace(location.pathname + location.search));\n    return inAddress;\n",
+    "the script loads the page again without the fragment before it finds or asks any wallet, and keeps the token for its posts"],
+  ["the page loads again in a new history entry, which keeps the address with the token", "link",
+    "    location.replace(location.pathname + location.search);\n    return null;\n",
+    "    location.assign(location.pathname + location.search);\n    return null;\n",
+    "the script loads the page again without the fragment before it finds or asks any wallet, and keeps the token for its posts"],
+  ["the token stays in sessionStorage once the page loaded again", "link",
+    "      sessionStorage.removeItem(TOKEN_ITEM);\n", "",
+    "the script loads the page again without the fragment before it finds or asks any wallet, and keeps the token for its posts"],
+  ["where sessionStorage throws, the fragment stays in the address", "link",
+    '    history.replaceState(history.state, "", location.pathname + location.search);\n', "",
+    "where sessionStorage throws, the script takes the fragment out of the address of its document, and keeps the token for its posts"],
+  ["where sessionStorage throws, the fragment leaves the address only after the script has asked the wallets", "link",
+    '    history.replaceState(history.state, "", location.pathname + location.search);\n',
+    '    queueMicrotask(() => history.replaceState(history.state, "", location.pathname + location.search));\n',
+    "where sessionStorage throws, the script takes the fragment out of the address of its document, and keeps the token for its posts"],
   ["only the first wallet that announces itself is offered", "link",
     "    ...found.map(({ name, provider }) => button(name, async () => provider)),",
     "    ...found.slice(0, 1).map(({ name, provider }) => button(name, async () => provider)),",
@@ -126,6 +137,19 @@ const ON_ONE_PAGE = [
     '    headers: { "content-type": "application/json" },',
     '    headers: { "content-type": "application/json", "x-link-page": token },',
     "the token leaves the page only in the bodies of its two posts: in no address, no header, and no wallet request"],
+  // A phone wallet's address goes on only after the user's click on the page confirms it.
+  ["a phone wallet's address goes to the engine without the user's click", "link",
+    "      if (!(await ownerConfirms(address))) {", "      if (!(ownerConfirms(address), true)) {",
+    "a phone wallet's address goes to the engine only after the user's click confirms it, and the page signs and posts the address it showed"],
+  ["a phone wallet the user says is not theirs goes on to the engine", "link",
+    "answer(OWNER_NO, false)", "answer(OWNER_NO, true)",
+    "a phone wallet the user says is not theirs ends the connection, sends nothing to the engine, and leaves the page ready for another try"],
+  ["the page asks about one phone account and signs and posts another", "link",
+    "await ownerConfirms(address)", "await ownerConfirms(accounts.at(-1))",
+    "a phone wallet's address goes to the engine only after the user's click confirms it, and the page signs and posts the address it showed"],
+  ["a phone wallet the user says is not theirs keeps its connection", "link",
+    "        await endWalletConnect();\n        throw new Error(NOT_MINE_TEXT);", "        throw new Error(NOT_MINE_TEXT);",
+    "a phone wallet the user says is not theirs ends the connection, sends nothing to the engine, and leaves the page ready for another try"],
   ["a wallet that throws something other than an Error shows no reason (P14)", "link",
     "(error && error.message ? error.message : String(error))", "(error.message)",
     "a wallet that throws a string, an object, null, or a number shows a refusal"],

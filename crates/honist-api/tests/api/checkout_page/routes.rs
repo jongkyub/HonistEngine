@@ -7,7 +7,7 @@ use std::time::Duration;
 use alloy_primitives::{Address, B256, FixedBytes, Signature, address, hex};
 use alloy_sol_types::{SolStruct, eip712_domain};
 use honist_api::wallet_proof::Providers;
-use honist_api::{PageNode, PageNodeError, pinned_file};
+use honist_api::{PageNode, PageNodeError, ProjectId, WalletConnect, pinned_file};
 use honist_checkout::CheckoutDeployment;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,7 +29,7 @@ const PROVIDER_KEY: &str = "k3y-of-the-engine-provider";
 const PAY_CUTOFF_SECONDS: u64 = 45;
 /// The files the page loads, each with its content type: its own, the module that finds the
 /// wallets, and the pinned file of Base Account's SDK, which the page loads at a click alone.
-const FILES: [(&str, &str); 10] = [
+const FILES: [(&str, &str); 12] = [
     ("main.mjs", "text/javascript; charset=utf-8"),
     ("checkout.mjs", "text/javascript; charset=utf-8"),
     ("abi.mjs", "text/javascript; charset=utf-8"),
@@ -38,6 +38,8 @@ const FILES: [(&str, &str); 10] = [
     ("eip712.mjs", "text/javascript; charset=utf-8"),
     ("rpc.mjs", "text/javascript; charset=utf-8"),
     ("wallets.mjs", "text/javascript; charset=utf-8"),
+    ("walletconnect.mjs", "text/javascript; charset=utf-8"),
+    ("qr.mjs", "text/javascript; charset=utf-8"),
     ("page.css", "text/css; charset=utf-8"),
     (BASE_ACCOUNT_FILE, "text/javascript; charset=utf-8"),
 ];
@@ -49,6 +51,37 @@ const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; \
                            connect-src 'self' https://node.example; base-uri 'none'; \
                            form-action 'none'; frame-ancestors 'none'; \
                            require-trusted-types-for 'script'; trusted-types 'none'";
+/// `PAGE_POLICY` with WalletConnect on: its relay in `connect-src`, and its verify page as the one
+/// frame source.
+const WALLETCONNECT_PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; \
+                           style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+                           'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
+                           font-src data:; img-src data:; \
+                           connect-src 'self' https://node.example wss://relay.walletconnect.org; \
+                           frame-src https://verify.walletconnect.org; base-uri 'none'; \
+                           form-action 'none'; frame-ancestors 'none'; \
+                           require-trusted-types-for 'script'; trusted-types 'none'";
+/// The link page's policy with WalletConnect on.
+const WALLETCONNECT_LINK_POLICY: &str = "default-src 'none'; script-src 'self'; \
+                           style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+                           'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
+                           font-src data:; img-src data:; \
+                           connect-src 'self' wss://relay.walletconnect.org; \
+                           frame-src https://verify.walletconnect.org; base-uri 'none'; \
+                           form-action 'none'; frame-ancestors 'none'; \
+                           require-trusted-types-for 'script'; trusted-types 'none'";
+/// The link page's policy with WalletConnect off.
+const LINK_POLICY_OFF: &str = "default-src 'none'; script-src 'self'; \
+                           style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
+                           'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
+                           font-src data:; img-src data:; connect-src 'self'; base-uri 'none'; \
+                           form-action 'none'; frame-ancestors 'none'; \
+                           require-trusted-types-for 'script'; trusted-types 'none'";
+/// A project ID and a file the tests give the engine as WalletConnect's.
+const PROJECT_ID: &str = "00112233445566778899aabbccddeeff";
+const WALLETCONNECT_BYTES: &[u8] = b"globalThis.walletconnectStandIn = 1;\n";
+const WALLETCONNECT_FILE: &str = "vendor/walletconnect.js";
+
 /// The pinned file of Base Account's SDK in a page's file folder, its size in bytes, and its
 /// SHA-256 (`checkout-page/vendor/NOTES.md`).
 pub const BASE_ACCOUNT_FILE: &str = "vendor/base-account.min.js";
@@ -63,6 +96,7 @@ fn settings() -> PageSettings {
     PageSettings {
         node: PageNode::parse(PAGE_NODE).expect("node"),
         pay_cutoff: Duration::from_secs(PAY_CUTOFF_SECONDS),
+        walletconnect: None,
     }
 }
 
@@ -801,6 +835,69 @@ async fn only_the_pinned_bytes_of_the_base_account_file_are_served() {
     assert_eq!(pinned_file(shorter, honist_api::BASE_ACCOUNT_SHA256), None);
     let other = B256::from(<[u8; 32]>::from(Sha256::digest(shorter.as_bytes())));
     assert_eq!(pinned_file(&file, other), None);
+}
+
+/// With WalletConnect on, the checkout page and the link page name the project ID, serve the
+/// operator's file as the engine read it, under the pages' headers, and their policy adds the relay
+/// to `connect-src` and the verify page as `frame-src`, and nothing else. With it off, no page
+/// names a project ID, the file's address answers 404 on both pages, and the policy is
+/// `PAGE_POLICY`.
+#[tokio::test]
+async fn walletconnect_on_names_the_project_serves_the_file_and_opens_the_policy_to_the_relay() {
+    let on = TestApi::with_page(PageSettings {
+        walletconnect: Some(WalletConnect::new(
+            WALLETCONNECT_BYTES.to_vec(),
+            ProjectId::parse(PROJECT_ID).expect("a project ID"),
+        )),
+        ..settings()
+    })
+    .await;
+    let off = TestApi::with_page(settings()).await;
+    for (api, policy, link_policy, project) in [
+        (
+            &on,
+            WALLETCONNECT_PAGE_POLICY,
+            WALLETCONNECT_LINK_POLICY,
+            PROJECT_ID,
+        ),
+        (&off, PAGE_POLICY, LINK_POLICY_OFF, ""),
+    ] {
+        let app = api.create_app().await;
+        let order = purchase(api, &app.key, "user-1").await;
+        let page = fetch(&page_url(api, &order)).await;
+        assert_eq!(page.header("content-security-policy"), policy);
+        let html = String::from_utf8(page.reply.body.clone()).expect("the page is UTF-8");
+        assert!(
+            html.contains(&format!("data-walletconnect=\"{project}\"")),
+            "{html}"
+        );
+        let link = fetch(&format!("{}/v1/link-page", api.origin)).await;
+        assert_eq!(link.header("content-security-policy"), link_policy);
+        let html = String::from_utf8(link.reply.body.clone()).expect("the page is UTF-8");
+        assert!(
+            html.contains(&format!("data-walletconnect=\"{project}\"")),
+            "{html}"
+        );
+        for path in [
+            format!("/checkout/files/{WALLETCONNECT_FILE}"),
+            format!("/v1/link-page/files/{WALLETCONNECT_FILE}"),
+        ] {
+            let served = get(api, &path).await;
+            if project.is_empty() {
+                assert_eq!(served.reply.status, 404, "{path}");
+            } else {
+                assert_eq!(served.reply.status, 200, "{path}");
+                assert_eq!(served.reply.body, WALLETCONNECT_BYTES, "{path}");
+                assert_eq!(
+                    served.header("content-type"),
+                    "text/javascript; charset=utf-8",
+                    "{path}"
+                );
+                assert_eq!(served.header("cache-control"), "no-store", "{path}");
+                assert_eq!(served.header("x-content-type-options"), "nosniff", "{path}");
+            }
+        }
+    }
 }
 
 /// The binary holds the pinned file once, though both pages serve it: the start of the file the

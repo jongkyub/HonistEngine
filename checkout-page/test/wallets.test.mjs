@@ -21,7 +21,7 @@ writeFileSync(join(COPY, "vendor", "base-account.min.js"), "globalThis.calls.loa
 const ORDER_CHAIN = 84532n;
 const SDK_OPTIONS = { appName: "Shop", appChainIds: [Number(ORDER_CHAIN)], preference: { telemetry: false } };
 
-const calls = { loads: 0, sdk: [], failures: 0 };
+const calls = { loads: 0, sdk: [], failures: 0, answer: async () => null };
 globalThis.calls = calls;
 globalThis.window = Object.assign(new EventTarget(), {
   createBaseAccountSDK(options) {
@@ -30,7 +30,7 @@ globalThis.window = Object.assign(new EventTarget(), {
       calls.failures -= 1;
       throw new Error("the SDK does not start");
     }
-    return { getProvider: () => ({ request: async () => null, disconnect: async () => {} }) };
+    return { getProvider: () => ({ request: (args) => calls.answer(args), disconnect: async () => {} }) };
   },
 });
 const { baseAccount } = await import(pathToFileURL(join(COPY, "wallets.mjs")).href);
@@ -50,4 +50,29 @@ test("a Base Account load that failed is forgotten, so the next click loads agai
   assert.equal(await baseAccount({ appName: "Shop", chainId: ORDER_CHAIN }), provider);
   assert.equal(calls.sdk.length, 2, "a load that worked ran again");
   assert.equal(calls.loads, 1);
+});
+
+test("Base Account's closed window at a send is no rejection, and the user's rejection in its window and a closed window at a request that sends nothing stay rejections", async () => {
+  const provider = await baseAccount({ appName: "Shop", chainId: ORDER_CHAIN });
+  const answer = (message) => async () => {
+    throw Object.assign(new Error(message), { code: 4001 });
+  };
+  calls.answer = answer("Request rejected");
+  for (const method of ["wallet_sendCalls", "eth_sendTransaction"]) {
+    await assert.rejects(provider.request({ method, params: [] }), (error) => error.code === undefined, `a closed window at ${method}`);
+  }
+  await assert.rejects(
+    provider.request({ method: "eth_signTypedData_v4", params: [] }),
+    (error) => error.code === 4001,
+    "a closed window at a request that sends nothing is no rejection",
+  );
+  calls.answer = answer("User rejected the request.");
+  for (const method of ["wallet_sendCalls", "eth_sendTransaction"]) {
+    await assert.rejects(
+      provider.request({ method, params: [] }),
+      (error) => error.code === 4001,
+      `the user's rejection in the window at ${method} is no rejection`,
+    );
+  }
+  calls.answer = async () => null;
 });

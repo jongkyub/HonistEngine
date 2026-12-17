@@ -323,6 +323,8 @@ const toPermit = [
   ["the chain is missing", { wallet_getCapabilities: {} }],
   ["wallet_getCapabilities is unsupported (4200)", { wallet_getCapabilities: walletError(4200) }],
   ["wallet_getCapabilities does not exist (-32601)", { wallet_getCapabilities: walletError(-32601) }],
+  // walletconnect.mjs gives a phone wallet's refusal of wallet_getCapabilities WalletConnect's code.
+  ["a phone wallet refused wallet_getCapabilities (5000)", { wallet_getCapabilities: walletError(5000) }],
 ];
 for (const [why, answers] of toPermit) {
   test(`${why}: the page pays by permit, checked right before payWithPermit`, async () => {

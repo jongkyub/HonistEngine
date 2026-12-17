@@ -2,7 +2,8 @@
 //! embedded in the binary from `checkout-page/` and served from the engine's own origin at the
 //! address an order's `checkout_url` names, and the two JSON routes the page's script calls. The
 //! files the link page shares with it, the module that finds the wallets and the pinned file of
-//! Base Account's SDK, are embedded here once and served to both pages.
+//! Base Account's SDK, are embedded here once and served to both pages, and so is WalletConnect's
+//! file when the operator supplied one (`WalletConnect`).
 //!
 //! The routes take no API key, because the user's browser calls them. Each runs as
 //! `honist_http` in a transaction begun for the app its address names, so row-level security
@@ -13,6 +14,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256, b256, hex};
+use axum::body::Bytes;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, State};
 use axum::http::header::{
@@ -72,9 +74,84 @@ const WALLETS_PATH: &str = "wallets.mjs";
 /// `data:` addresses.
 const BASE_ACCOUNT_STYLES: &str = "'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
                                    'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='";
+/// The module that connects a phone wallet through WalletConnect's file, and the module that draws
+/// the QR code of the address the phone scans, for both pages.
+static WALLETCONNECT_MODULE: &str = include_str!("../../../../checkout-page/walletconnect.mjs");
+const WALLETCONNECT_MODULE_PATH: &str = "walletconnect.mjs";
+static QR_MODULE: &str = include_str!("../../../../checkout-page/qr.mjs");
+const QR_MODULE_PATH: &str = "qr.mjs";
+
+/// The SHA-256 of WalletConnect's file, the one file the operator may supply: `dist/index.umd.js`
+/// of `@walletconnect/universal-provider` 2.26.1, 468,545 bytes, from the tarball
+/// `https://registry.npmjs.org/@walletconnect/universal-provider/-/universal-provider-2.26.1.tgz`,
+/// whose SHA-512 equals the registry's `dist.integrity`. `honist run` refuses to start with any
+/// other file.
+pub const WALLETCONNECT_SHA256: B256 =
+    b256!("d9bd07b591a00652e40f2d4008fe96fb6ec3728457464d42087b0cead4456a84");
+/// The file's path in a page's file folder, as `checkout-page/walletconnect.mjs` imports it.
+const WALLETCONNECT_PATH: &str = "vendor/walletconnect.js";
+/// The hosts WalletConnect's file reaches from a page: the relay, through one WebSocket, and the
+/// verify server, in a hidden frame the file adds to the page.
+const WALLETCONNECT_RELAY: &str = "wss://relay.walletconnect.org";
+const WALLETCONNECT_VERIFY: &str = "https://verify.walletconnect.org";
+/// The number of hex digits of a WalletConnect project ID.
+const PROJECT_ID_DIGITS: usize = 32;
+/// The text in each page's HTML that the project ID replaces, or nothing when WalletConnect is off.
+pub(crate) const PROJECT_ID_MARKER: &str = "{walletconnect_project_id}";
+
+/// The ID of the operator's project at WalletConnect: 32 hex digits. Every page that offers
+/// WalletConnect sends it to the relay, so it is no secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectId(String);
+
+impl ProjectId {
+    /// `text` when it is 32 hex digits, and None otherwise.
+    pub fn parse(text: &str) -> Option<Self> {
+        (text.len() == PROJECT_ID_DIGITS && text.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// WalletConnect, when the operator turned it on: the bytes of the file the engine read once at
+/// start, which it serves to both pages from its own origin, and the project ID. The start of
+/// `honist run` checks the file's SHA-256 against `WALLETCONNECT_SHA256` before it builds this.
+#[derive(Clone)]
+pub struct WalletConnect {
+    file: Bytes,
+    project_id: ProjectId,
+}
+
+impl WalletConnect {
+    pub fn new(file: Vec<u8>, project_id: ProjectId) -> Self {
+        Self {
+            file: Bytes::from(file),
+            project_id,
+        }
+    }
+}
+
+/// `bytes` when their SHA-256 is `WALLETCONNECT_SHA256`, and None for any other bytes: the check
+/// the start of `honist run` makes on the file the operator names before the engine serves it.
+pub fn pinned_walletconnect_file(bytes: Vec<u8>) -> Option<Vec<u8>> {
+    (sha256(&bytes) == WALLETCONNECT_SHA256).then_some(bytes)
+}
+
+/// The text each page's HTML holds in place of `PROJECT_ID_MARKER`: the project ID when
+/// WalletConnect is on, which makes the page offer it, and nothing when it is off.
+pub(crate) fn with_project_id(html: &str, walletconnect: Option<&WalletConnect>) -> String {
+    html.replacen(
+        PROJECT_ID_MARKER,
+        walletconnect.map_or("", |on| on.project_id.as_str()),
+        1,
+    )
+}
 
 const PAGE_HTML: &str = include_str!("../../../../checkout-page/index.html");
-/// The files the page loads, by name, besides the two it shares with the link page
+/// The files the page loads, by name, besides those it shares with the link page
 /// (`shared_file`): its modules and its style. The page's route serves no other file in
 /// `checkout-page/`. The link page's route serves two more from there, `link.mjs` and `link.css`
 /// (`link_page::FILES`).
@@ -154,20 +231,31 @@ impl PageNode {
     }
 
     /// The content security policy of the page and its files (`page_policy`), with connections
-    /// to the engine's origin and this node only.
-    fn page_policy(&self) -> String {
-        page_policy(&format!("'self' {}", self.0.origin().ascii_serialization()))
+    /// to the engine's origin and this node only, and WalletConnect's hosts when it is on.
+    fn page_policy(&self, walletconnect: Option<&WalletConnect>) -> String {
+        page_policy(
+            &format!("'self' {}", self.0.origin().ascii_serialization()),
+            walletconnect,
+        )
     }
 }
 
 /// The content security policy of the checkout page and the link page, and of their files:
 /// scripts and styles from the engine's own origin only, besides the styles of Base Account's
 /// dialog by their hashes, no inline script, connections to `connect` only, no framing, and no
-/// string written into the page as HTML.
-pub(crate) fn page_policy(connect: &str) -> String {
+/// string written into the page as HTML. With WalletConnect on, connections to its relay too, and
+/// frames from its verify server; nothing else changes.
+pub(crate) fn page_policy(connect: &str, walletconnect: Option<&WalletConnect>) -> String {
+    let (relay, frames) = match walletconnect {
+        Some(_) => (
+            format!(" {WALLETCONNECT_RELAY}"),
+            format!(" frame-src {WALLETCONNECT_VERIFY};"),
+        ),
+        None => (String::new(), String::new()),
+    };
     format!(
         "default-src 'none'; script-src 'self'; style-src 'self' {BASE_ACCOUNT_STYLES}; \
-         font-src data:; img-src data:; connect-src {connect}; base-uri 'none'; \
+         font-src data:; img-src data:; connect-src {connect}{relay};{frames} base-uri 'none'; \
          form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; \
          trusted-types 'none'"
     )
@@ -196,12 +284,24 @@ fn base_account_file() -> Option<&'static str> {
 }
 
 /// A file both pages load, by its path in a page's file folder, with its content type: the
-/// module that finds the wallets, and the pinned file of Base Account's SDK once its bytes are
-/// checked.
-pub(crate) fn shared_file(name: &str) -> Option<(&'static str, &'static str)> {
+/// module that finds the wallets, the pinned file of Base Account's SDK once its bytes are
+/// checked, the modules of WalletConnect and the QR code, and WalletConnect's file, the bytes the
+/// engine read at start, only while `walletconnect` is on.
+pub(crate) fn shared_file(
+    name: &str,
+    walletconnect: Option<&WalletConnect>,
+) -> Option<(&'static str, Bytes)> {
     match name {
-        WALLETS_PATH => Some((JAVASCRIPT, WALLETS_FILE)),
-        BASE_ACCOUNT_PATH => base_account_file().map(|file| (JAVASCRIPT, file)),
+        WALLETS_PATH => Some((JAVASCRIPT, Bytes::from_static(WALLETS_FILE.as_bytes()))),
+        BASE_ACCOUNT_PATH => {
+            base_account_file().map(|file| (JAVASCRIPT, Bytes::from_static(file.as_bytes())))
+        }
+        WALLETCONNECT_MODULE_PATH => Some((
+            JAVASCRIPT,
+            Bytes::from_static(WALLETCONNECT_MODULE.as_bytes()),
+        )),
+        QR_MODULE_PATH => Some((JAVASCRIPT, Bytes::from_static(QR_MODULE.as_bytes()))),
+        WALLETCONNECT_PATH => walletconnect.map(|on| (JAVASCRIPT, on.file.clone())),
         _ => None,
     }
 }
@@ -233,18 +333,24 @@ fn page_headers(api: &Api, content_type: &'static str) -> [(axum::http::HeaderNa
     [
         (CONTENT_TYPE, content_type.to_owned()),
         (CACHE_CONTROL, NO_STORE.to_owned()),
-        (CONTENT_SECURITY_POLICY, api.page_node.page_policy()),
+        (
+            CONTENT_SECURITY_POLICY,
+            api.page_node.page_policy(api.walletconnect.as_ref()),
+        ),
         (REFERRER_POLICY, "no-referrer".to_owned()),
         (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         (X_FRAME_OPTIONS, "DENY".to_owned()),
     ]
 }
 
-/// `GET {base}/{app_id}/{order_id}`: the page. Its script reads the app id and the order id from
-/// the address and asks the order route for the rest, so every address under the base gets the
-/// same page.
+/// `GET {base}/{app_id}/{order_id}`: the page, with WalletConnect's project ID when it is on. Its
+/// script reads the app id and the order id from the address and asks the order route for the
+/// rest, so every address under the base gets the same page.
 async fn page(State(api): State<Arc<Api>>) -> impl IntoResponse {
-    (page_headers(&api, HTML), PAGE_HTML)
+    (
+        page_headers(&api, HTML),
+        with_project_id(PAGE_HTML, api.walletconnect.as_ref()),
+    )
 }
 
 /// `GET {base}/files/{name}`: one of the page's files.
@@ -258,8 +364,8 @@ async fn file(
     let (content_type, body) = FILES
         .iter()
         .find(|(file, _, _)| *file == name)
-        .map(|(_, content_type, body)| (*content_type, *body))
-        .or_else(|| shared_file(&name))
+        .map(|(_, content_type, body)| (*content_type, Bytes::from_static(body.as_bytes())))
+        .or_else(|| shared_file(&name, api.walletconnect.as_ref()))
         .ok_or(Refusal::NotFound)?;
     Ok((page_headers(&api, content_type), body))
 }
@@ -543,5 +649,14 @@ mod tests {
             Err(PageNodeError::NotPublic)
         );
         assert_eq!(PageNode::parse("node"), Err(PageNodeError::NotAUrl));
+    }
+
+    #[test]
+    fn a_project_id_is_32_hex_digits() {
+        assert!(ProjectId::parse("0123456789abcdefABCDEF0123456789").is_some());
+        assert!(ProjectId::parse("0123456789abcdef0123456789abcde").is_none());
+        assert!(ProjectId::parse("0123456789abcdef0123456789abcdef0").is_none());
+        assert!(ProjectId::parse("0123456789abcdef0123456789abcdeg").is_none());
+        assert!(ProjectId::parse("").is_none());
     }
 }

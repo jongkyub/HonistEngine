@@ -23,3 +23,10 @@ button {
 [hidden] {
   display: none;
 }
+
+#pairing svg {
+  display: block;
+  width: 100%;
+  max-width: 16rem;
+  height: auto;
+}

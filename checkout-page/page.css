@@ -35,3 +35,10 @@ button {
   display: block;
   margin: 0.5rem 0;
 }
+
+#wallets svg {
+  display: block;
+  width: 100%;
+  max-width: 16rem;
+  height: auto;
+}

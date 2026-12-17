@@ -17,7 +17,9 @@ use async_trait::async_trait;
 use futures_util::FutureExt;
 use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers;
-use honist_api::{ApiState, DEFAULT_PAY_CUTOFF, PageNode, PublicOrigin, new_api_key, router};
+use honist_api::{
+    ApiState, DEFAULT_PAY_CUTOFF, PageNode, PublicOrigin, WalletConnect, new_api_key, router,
+};
 use honist_checkout::{
     Amount, ChainId, CheckoutDeployment, Deadline, OrderId, OrderSigner, OrderTerms, TokenAddress,
     WalletAddress,
@@ -372,12 +374,13 @@ async fn worker_pool(db: &TestDb, worker: Worker) -> WorkerPool {
     }
 }
 
-/// What the checkout page reads on an engine: the node it reads the chain through and the pay
-/// cutoff.
-#[derive(Clone, Debug)]
+/// What the checkout page reads on an engine: the node it reads the chain through, the pay
+/// cutoff, and WalletConnect when the test turns it on.
+#[derive(Clone)]
 pub struct PageSettings {
     pub node: PageNode,
     pub pay_cutoff: Duration,
+    pub walletconnect: Option<WalletConnect>,
 }
 
 impl Default for PageSettings {
@@ -385,6 +388,7 @@ impl Default for PageSettings {
         Self {
             node: PageNode::parse(NO_PAGE_NODE).expect("page node"),
             pay_cutoff: DEFAULT_PAY_CUTOFF,
+            walletconnect: None,
         }
     }
 }
@@ -421,6 +425,7 @@ async fn start_server(
         link_page_lifetime,
         pay_cutoff: page.pay_cutoff,
         page_node: page.node,
+        walletconnect: page.walletconnect,
     });
     let server = tokio::spawn(async move {
         axum::serve(listener, routes).await.expect("serve");
@@ -952,6 +957,16 @@ impl TestApi {
     /// Records a payment of `order_id` from `payer` and moves the order to paid, as the chain
     /// reader does: the payment record, the status change, its history row, and its message.
     pub async fn pay(&self, order_id: &str, payer: Address) {
+        self.record_payment(order_id, payer, false).await;
+    }
+
+    /// As `pay`, and in the same transaction moves the paid order on to finalized, so a reader of
+    /// the order never sees it paid.
+    pub async fn pay_finalized(&self, order_id: &str, payer: Address) {
+        self.record_payment(order_id, payer, true).await;
+    }
+
+    async fn record_payment(&self, order_id: &str, payer: Address, finalized: bool) {
         let id = Uuid::parse_str(order_id).expect("order id");
         let mut tx = self.db.worker.begin().await.expect("begin");
         let record: i64 = sqlx::query_scalar(
@@ -1006,6 +1021,36 @@ impl TestApi {
         .execute(&mut *tx)
         .await
         .expect("message");
+        if finalized {
+            sqlx::query(
+                "UPDATE orders SET status = 'finalized', sequence = sequence + 1 WHERE id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .expect("finalized");
+            sqlx::query(
+                "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
+                     new_status, payment_record_id) \
+                 VALUES ($1, $2, 2, 'status_change', 'paid', 'finalized', $3)",
+            )
+            .bind(app)
+            .bind(id)
+            .bind(record)
+            .execute(&mut *tx)
+            .await
+            .expect("finalized history");
+            sqlx::query(
+                "INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
+                 VALUES ($1, $2, $3, 2, 'finalized', '{}')",
+            )
+            .bind(Uuid::now_v7())
+            .bind(app)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .expect("finalized message");
+        }
         tx.commit().await.expect("commit");
     }
 }

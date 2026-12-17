@@ -38,7 +38,16 @@ import {
   walletChain,
 } from "./checkout.mjs";
 import { ANSWER_TIME_LIMIT_MILLISECONDS, answerTimeLimit, nodeBatch } from "./rpc.mjs";
+import { qrElement } from "./qr.mjs";
 import { BASE_ACCOUNT_NAME, baseAccount, discoverWallets, endBaseAccount } from "./wallets.mjs";
+import {
+  CHECKOUT_METHODS,
+  Cancelled,
+  WALLETCONNECT_NAME,
+  connectWalletConnect,
+  endWalletConnect,
+  projectIdOf,
+} from "./walletconnect.mjs";
 
 // The gas of the costliest single pay call, from two measurements in the appendix of
 // docs/checkout-contract.md: 170,278 gas of `payWithPermit` to a receiver that never held USDC,
@@ -75,6 +84,8 @@ const MESSAGES = {
   ready: "Pick the wallet to pay with.",
   no_wallet: "No wallet found in this browser. Connect Base Account, or open this page in a wallet app.",
   base_account_unavailable: "Base Account could not be loaded.",
+  walletconnect_unavailable: "WalletConnect could not be loaded.",
+  pairing: "Scan this code with the wallet app on your phone, or open the link on a device that holds a wallet app.",
   disconnected: "Your wallet ended the connection. Pick the wallet to pay with again.",
   connecting: "Confirm in your wallet.",
   connected: "Ready to pay.",
@@ -128,6 +139,8 @@ const view = {
   pay: element("pay"),
   retry: element("retry"),
 };
+// The operator's WalletConnect project ID, or null when WalletConnect is off.
+const walletConnectProject = projectIdOf(view.main);
 
 const [appId, orderId] = window.location.pathname.split("/").slice(-2);
 const orderPath = `/v1/checkout/${encodeURIComponent(appId)}/${encodeURIComponent(orderId)}`;
@@ -166,7 +179,10 @@ function show(state, { reason = "", text = MESSAGES[reason || state], retry = nu
   view.retry.hidden = retry === null;
   view.pay.hidden = state !== "connected";
   if (state !== "ready") view.wallets.replaceChildren();
-  if (PAID_STATUSES.includes(state)) endBaseAccount();
+  if (PAID_STATUSES.includes(state)) {
+    endBaseAccount();
+    endWalletConnect();
+  }
 }
 
 /** Shows that the payment stopped for `reason`, with `text` and with `retry` as the step to try
@@ -253,8 +269,8 @@ async function loadToken() {
 }
 
 /** Offers the wallets: one button for each wallet found in this browser, one for Base Account,
- * and, when the browser has no wallet, a link for each wallet app that opens this page in its own
- * browser. */
+ * one for a phone wallet through WalletConnect while the operator has it on, and, when the browser
+ * has no wallet, a link for each wallet app that opens this page in its own browser. */
 function showWallets() {
   const found = wallets();
   show("ready", { reason: found.length === 0 ? "no_wallet" : "" });
@@ -269,6 +285,7 @@ function showWallets() {
   view.wallets.replaceChildren(
     ...found.map(({ name, provider: chosen }) => button(name, () => connect(chosen))),
     button(BASE_ACCOUNT_NAME, connectBaseAccount),
+    ...(walletConnectProject === null ? [] : [button(WALLETCONNECT_NAME, connectPhoneWallet)]),
     ...links.map(({ name, href }) => {
       const link = document.createElement("a");
       link.href = href;
@@ -289,6 +306,49 @@ async function connectBaseAccount() {
     return;
   }
   await connect(provider);
+}
+
+/** Connects a phone wallet through WalletConnect: it loads the file at the user's click, shows the
+ * address the phone scans as a QR code and as a link, with a way to cancel, and connects the
+ * session's provider once the phone approves. A cancel offers the wallets again. */
+async function connectPhoneWallet() {
+  show("connecting");
+  let cancel;
+  const cancelled = new Promise((resolve) => {
+    cancel = resolve;
+  });
+  let provider;
+  try {
+    provider = await connectWalletConnect({
+      projectId: walletConnectProject,
+      appName: order.appName,
+      chainId: order.chainId,
+      methods: CHECKOUT_METHODS,
+      showAddress: (uri) => showPairing(uri, cancel),
+      cancelled,
+    });
+  } catch (error) {
+    if (error instanceof Cancelled) {
+      showWallets();
+    } else {
+      refuse("walletconnect_unavailable", showWallets);
+    }
+    return;
+  }
+  await connect(provider);
+}
+
+/** Shows the `wc:` address `uri` as a QR code and as a link, and a button that runs `cancel`. */
+function showPairing(uri, cancel) {
+  show("pairing");
+  const link = document.createElement("a");
+  link.href = uri;
+  link.textContent = "Open in a wallet app on this device";
+  const stop = document.createElement("button");
+  stop.type = "button";
+  stop.textContent = "Cancel";
+  stop.addEventListener("click", cancel);
+  view.wallets.replaceChildren(qrElement(document, uri), link, stop);
 }
 
 async function connect(chosen) {

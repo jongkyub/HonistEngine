@@ -20,6 +20,9 @@ use crate::support::{CHAIN, CONTRACT};
 
 /// The binding the page's provider calls with each request.
 pub const BINDING: &str = "honistWallet";
+/// The function of the provider script that makes a provider answered by the test wallet, for a
+/// wallet id: WalletConnect's stand-in file sends its session requests through it.
+pub const TEST_PROVIDER: &str = "honistTestProvider";
 
 /// EIP-1193: the user rejected the request.
 pub const USER_REJECTED: i64 = 4001;
@@ -98,6 +101,8 @@ pub fn provider_script(wallets: &[Announced], fallback: bool) -> String {
   window.addEventListener("eip6963:requestProvider", announce);
   announce();
   if ({fallback}) window.ethereum = provider("window.ethereum");
+  // WalletConnect's stand-in file hands its session requests to the test wallet through this.
+  window.{TEST_PROVIDER} = provider;
 }})();"#,
         wallets = Value::Array(wallets),
     )

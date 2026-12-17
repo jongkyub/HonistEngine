@@ -13,7 +13,7 @@ use axum::body::Body as AxumBody;
 use bytes::Bytes;
 use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers as ProofProviders;
-use honist_api::{ApiState, PageNode, PublicOrigin, router};
+use honist_api::{ApiState, PageNode, PublicOrigin, WalletConnect, router};
 use honist_chain::{ChainReader, Endpoints, ReaderError, StartError};
 use honist_checkout::{ChainId, OrderSigner};
 use honist_db::{HTTP_ROLE, HttpPool, PoolError, WORKER_ROLE, WorkerPool};
@@ -84,6 +84,7 @@ struct Engine {
     pay_cutoff: Duration,
     page_node: PageNode,
     reader_lock_alert_after: Duration,
+    walletconnect: Option<WalletConnect>,
 }
 
 pub async fn run() -> ExitCode {
@@ -98,6 +99,7 @@ pub async fn run() -> ExitCode {
         link_page_ttl_seconds = settings.link_page_lifetime.seconds(),
         pay_cutoff_seconds = settings.pay_cutoff.as_secs(),
         reader_lock_alert_after_seconds = settings.reader_lock_alert_after.as_secs(),
+        walletconnect = settings.walletconnect.is_some(),
         "settings read"
     );
     match start(settings).await {
@@ -132,7 +134,9 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
         link_page_lifetime,
         pay_cutoff,
         reader_lock_alert_after,
+        walletconnect,
     } = settings;
+    let walletconnect = walletconnect.map(checks::walletconnect_file).transpose()?;
     let chain = chain_settings.chain;
     let token = chain_settings.token;
     let (endpoints, proof_providers, providers) = checks::providers(&chain_settings).await?;
@@ -206,6 +210,7 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
         pay_cutoff,
         page_node,
         reader_lock_alert_after,
+        walletconnect,
     })
 }
 
@@ -250,6 +255,7 @@ impl Engine {
             pay_cutoff,
             page_node,
             reader_lock_alert_after,
+            walletconnect,
         } = self;
         let (mut terminate, mut interrupt) = match (
             signal(SignalKind::terminate()),
@@ -282,6 +288,7 @@ impl Engine {
             link_page_lifetime,
             pay_cutoff,
             page_node,
+            walletconnect,
         });
 
         let graceful = GracefulShutdown::new();
