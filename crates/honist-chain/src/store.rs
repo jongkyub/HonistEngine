@@ -19,6 +19,9 @@ use crate::{CLIENT_CONNECTION_CHECK_INTERVAL, LOCK_TIMEOUT};
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 /// Postgres's SQLSTATE for a transaction it ended to break a deadlock (deadlock_detected).
 const DEADLOCK_DETECTED: &str = "40P01";
+/// The SQLSTATE a write transaction raises when its session does not hold the chain's lock. Its
+/// class, `RL`, is one no SQL standard and no Postgres error uses.
+const READER_LOCK_NOT_HELD: &str = "RL001";
 
 /// The chain's highest stored block fingerprint: the reading position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,11 +311,45 @@ pub(crate) async fn set_session_limits(conn: &mut PgConnection) -> Result<(), sq
 }
 
 /// Begins a write transaction at READ COMMITTED, the only level at which the database accepts a
-/// fingerprint change or a dropped payment record.
+/// fingerprint change or a dropped payment record, and proves inside it that its own session holds
+/// `chain`'s lock. The lock is a session lock, so behind a connection pooler that hands out a
+/// server session per transaction, a write could run on a session other than the one that took the
+/// lock. `pg_locks` lists that lock with this session's process id only while this session holds
+/// it: when another session holds it, or none does, the transaction fails with
+/// `READER_LOCK_NOT_HELD` before it writes, and [`is_lock_not_held`] says so. Only the session
+/// that holds a session lock can let it go, so the proof holds until the transaction ends.
 pub(crate) async fn begin_write(
     conn: &mut PgConnection,
+    chain: ChainId,
 ) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
-    sqlx::Connection::begin_with(conn, "BEGIN ISOLATION LEVEL READ COMMITTED").await
+    let mut tx = sqlx::Connection::begin_with(conn, "BEGIN ISOLATION LEVEL READ COMMITTED").await?;
+    // The lock's key is the chain id, which `pg_locks` shows split into its high 32 bits
+    // (`classid`) and its low 32 bits (`objid`), with `objsubid` 1 for a one-key lock. The id is
+    // cast to bigint first: a shift of a 32-bit integer by 32 leaves it as it is.
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DO $$ BEGIN \
+             IF NOT EXISTS (SELECT FROM pg_locks \
+                 WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted \
+                     AND objsubid = 1 AND classid::bigint = {chain}::bigint >> 32 \
+                     AND objid::bigint = {chain}::bigint & 4294967295) THEN \
+                 RAISE EXCEPTION 'this session does not hold the reader lock of chain {chain}' \
+                     USING ERRCODE = '{READER_LOCK_NOT_HELD}'; \
+             END IF; \
+         END $$",
+        chain = chain.get()
+    )))
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
+/// A write transaction whose session does not hold the chain's lock ([`begin_write`]): it wrote
+/// nothing, and the reader stops.
+pub(crate) fn is_lock_not_held(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| code == READER_LOCK_NOT_HELD)
 }
 
 /// A statement that waited `LOCK_TIMEOUT` for a lock, or a transaction the server ended to break a

@@ -1,7 +1,8 @@
-//! `honist contract add`: compares the deployed contract's `SIGNER()` and code hash with the
-//! command's, checks that both providers have the deployed block, adds a checkout contract row,
-//! checks the deployed contract through both providers, and puts the row into use only when every
-//! check passes (`docs/checkout-contract.md`, "How the engine checks a new checkout contract").
+//! `honist contract add`: checks the worker role's connection and the schema as `honist run` does,
+//! compares the deployed contract's `SIGNER()` and code hash with the command's, checks that both
+//! providers have the deployed block, adds a checkout contract row, checks the deployed contract
+//! through both providers, and puts the row into use only when every check passes
+//! (`docs/checkout-contract.md`, "How the engine checks a new checkout contract").
 
 use std::process::ExitCode;
 use std::str::FromStr;
@@ -111,8 +112,7 @@ async fn checked_add(contract: NewContract) -> Result<(), Refusal> {
     let chain = settings.chain.chain;
     let token = settings.chain.token;
     let (_, _, providers) = checks::providers(&settings.chain).await?;
-    let worker =
-        checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;
+    let (worker, _) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;
     let deployment = CheckoutDeployment {
         chain_id: chain,
         contract: contract.address,

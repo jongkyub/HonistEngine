@@ -54,6 +54,11 @@ pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;
 /// The largest body the proof route reads. A smart wallet's signature may wrap the call that
 /// deploys the wallet (ERC-6492), so it is larger than a key's 65 bytes.
 pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024;
+/// The most proofs one payout page or link page takes. Each proof may cost a call to both node
+/// providers, so a page whose token leaked cannot make the engine call them without end. A user
+/// whose wallet works proves on the first try; ten leave room for a wrong wallet picked and a
+/// signature asked again. After the last, the page answers as an expired page.
+pub const MAX_PROOF_ATTEMPTS: i16 = 10;
 
 const TOKEN_PREFIX: &str = "hp_";
 /// 256 bits from the operating system's random source.
@@ -167,6 +172,7 @@ async fn message(
     )
     .await?;
     let address = wallet_address(&body.address)?;
+    let _place = api.public.admit()?;
     let mut tx = api.worker.begin().await?;
     let page = open_page(&mut tx, &body.page).await;
     let page = roll_back(tx, page).await?;
@@ -190,12 +196,17 @@ struct ProofReply {
     payout_wallet: String,
 }
 
-/// `POST /v1/payout-page/proof`: checks that the wallet at `address` signed this page's message,
-/// with no transaction open while the chain is read. Then one transaction marks the page used,
-/// only while it is unused and unexpired by the database's clock, and in the same transaction
-/// inserts the new app's row or sets the app's payout wallet and its proven time. A page that was
-/// used or expired in between changes nothing, so of any number of proofs of one page, one
-/// changes the rows.
+/// `POST /v1/payout-page/proof`: counts the attempt in the page's row and commits the count
+/// (`count_attempt`), then checks that the wallet at `address` signed this page's message, with no
+/// transaction open while the chain is read. Then one transaction marks the page used, only while
+/// it is unused and unexpired by the database's clock, and in the same transaction inserts the new
+/// app's row or sets the app's payout wallet and its proven time. A page that was used or expired
+/// in between changes nothing, so of any number of proofs of one page, one changes the rows.
+///
+/// A proof that fails keeps its attempt, also when a node provider gave no answer or the two
+/// disagreed: the signature chooses the call the providers run, so a signature can make them fail.
+/// Only a fault of the engine in the last transaction, such as a database error, gives the attempt
+/// back (`give_back_attempt`).
 async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<ProofReply>, Refusal> {
     let body: ProofBody = read_body(
         request.into_body(),
@@ -211,9 +222,10 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
         .ok_or_else(|| {
             Refusal::InvalidBody("signature must be 0x followed by pairs of hex digits".to_owned())
         })?;
+    let _place = api.public.admit()?;
     let mut tx = api.worker.begin().await?;
-    let page = open_page(&mut tx, &body.page).await;
-    let page = roll_back(tx, page).await?;
+    let page = count_attempt(&mut tx, &body.page).await;
+    let page = commit_or_roll_back(tx, page).await?;
     let message = sign_in_message(&api, &body.page, &page, address)?;
     prove(&api.providers, &message, &signature)
         .await
@@ -221,7 +233,11 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
 
     let mut tx = api.worker.begin().await?;
     let used = use_page(&mut tx, &body.page, address).await;
-    let (app, registration) = commit_or_roll_back(tx, used).await?;
+    let used = commit_or_roll_back(tx, used).await;
+    if matches!(used, Err(Refusal::Internal)) {
+        give_back_attempt(&api, &body.page).await;
+    }
+    let (app, registration) = used?;
     tracing::info!(
         app = %app.as_uuid(),
         payout_wallet = %address,
@@ -307,18 +323,66 @@ struct OpenPage {
     expires_at: i64,
 }
 
-/// The page `token` names, while it is unused and unexpired. A page that does not exist, was
-/// used, or expired gets one refusal.
+/// The page `token` names, while it is unused, unexpired, and has proof attempts left. A page that
+/// does not exist, was used, expired, or took `MAX_PROOF_ATTEMPTS` proofs gets one refusal.
 async fn open_page(tx: &mut PgConnection, token: &str) -> Result<OpenPage, Refusal> {
-    let page: Option<(Db<AppId>, bool, i64, i64)> = sqlx::query_as(
+    let page: Option<PageRow> = sqlx::query_as(
         "SELECT app_id, name IS NOT NULL, \
              extract(epoch FROM created_at)::bigint, extract(epoch FROM expires_at)::bigint \
          FROM payout_pages \
-         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()",
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \
+             AND proof_attempts < $2",
     )
     .bind(Db(sha256(token.as_bytes())))
+    .bind(MAX_PROOF_ATTEMPTS)
     .fetch_optional(tx)
     .await?;
+    open_row(page)
+}
+
+/// Takes one proof attempt of the page `token` names, while it is unused, unexpired, and has an
+/// attempt left, and returns the page. The update locks the page's row and checks the count again
+/// after any wait for that lock, so two proofs at one moment never both take the last attempt. A
+/// page with no attempt left gets the refusal of an expired page.
+async fn count_attempt(tx: &mut PgConnection, token: &str) -> Result<OpenPage, Refusal> {
+    let page: Option<PageRow> = sqlx::query_as(
+        "UPDATE payout_pages SET proof_attempts = proof_attempts + 1 \
+         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \
+             AND proof_attempts < $2 \
+         RETURNING app_id, name IS NOT NULL, \
+             extract(epoch FROM created_at)::bigint, extract(epoch FROM expires_at)::bigint",
+    )
+    .bind(Db(sha256(token.as_bytes())))
+    .bind(MAX_PROOF_ATTEMPTS)
+    .fetch_optional(tx)
+    .await?;
+    open_row(page)
+}
+
+/// Gives back the proof attempt of the page `token` names, after a fault of the engine. A failure
+/// here is logged and leaves the attempt used.
+async fn give_back_attempt(api: &Api, token: &str) {
+    let given = async {
+        let mut tx = api.worker.begin().await?;
+        sqlx::query(
+            "UPDATE payout_pages SET proof_attempts = proof_attempts - 1 \
+             WHERE token_hash = $1 AND proof_attempts > 0",
+        )
+        .bind(Db(sha256(token.as_bytes())))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    };
+    if let Err(error) = given.await {
+        tracing::warn!(%error, "a payout page's proof attempt was not given back");
+    }
+}
+
+/// A page's app, whether it is a registration page, and its two times in unix seconds.
+type PageRow = (Db<AppId>, bool, i64, i64);
+
+/// The open page a row of `open_page` or `count_attempt` gives, or the refusal of a missing one.
+fn open_row(page: Option<PageRow>) -> Result<OpenPage, Refusal> {
     let (Db(app), registration, created_at, expires_at) = page.ok_or(Refusal::PageUnavailable)?;
     Ok(OpenPage {
         app,

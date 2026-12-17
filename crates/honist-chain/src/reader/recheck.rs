@@ -134,7 +134,7 @@ impl ChainReader {
         };
         let alerts = self
             .step(Waited::Write { number }, async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 let mut alerts = Vec::new();
                 settle::store_found(&mut tx, chain, &found, &contracts.checkouts, &mut alerts)
                     .await?;

@@ -125,7 +125,7 @@ impl ChainReader {
         if !used.is_empty() && matches!(held, Held::Both(_)) {
             let alerts = self
                 .step(Waited::Step(Step::OrderIdUsed), async |conn| {
-                    let mut tx = store::begin_write(conn).await?;
+                    let mut tx = store::begin_write(conn, chain).await?;
                     let mut alerts = Vec::new();
                     settle::order_id_used(&mut tx, chain, &used, &mut alerts).await?;
                     tx.commit().await?;
@@ -214,7 +214,7 @@ impl ChainReader {
         }
         let alerts = self
             .step(Waited::Step(Step::Retire), async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 let mut alerts = Vec::new();
                 for row in &retired {
                     if store::retire(&mut tx, row.id).await? {
@@ -357,7 +357,7 @@ impl ChainReader {
         let fetched = self.second_fetch(&turn, contracts).await?;
         let (alerts, stored) = self
             .step(Waited::Step(Step::Expiry), async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 let mut alerts = Vec::new();
                 let stored = settle::expire(
                     &mut tx,
@@ -590,7 +590,7 @@ impl ChainReader {
         if !final_orders.is_empty() {
             let alerts = self
                 .step(Waited::Step(Step::Finality), async |conn| {
-                    let mut tx = store::begin_write(conn).await?;
+                    let mut tx = store::begin_write(conn, chain).await?;
                     let mut alerts = Vec::new();
                     settle::finalize(&mut tx, chain, &final_orders, &mut alerts).await?;
                     tx.commit().await?;
@@ -604,7 +604,7 @@ impl ChainReader {
             && returned.get(&finalized) == stored_at_finalized.as_ref();
         if held && prunable {
             self.step(Waited::Step(Step::Prune), async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 settle::prune(&mut tx, chain, finalized, MAX_PRUNED_PER_POLL).await?;
                 tx.commit().await
             })

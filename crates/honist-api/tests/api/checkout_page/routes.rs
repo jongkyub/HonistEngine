@@ -504,8 +504,10 @@ async fn a_signer_that_gives_no_receiver_check_is_refused_and_no_log_holds_a_che
     let order = purchase(&api, &app.key, "user-1").await;
     let id = order["id"].as_str().expect("id");
     let answer = get(&api, &receiver_path(app.id, id)).await.reply.json();
-    let (_, signature) = verified_check(&answer, id, app.payout);
+    let (checked_at, signature) = verified_check(&answer, id, app.payout);
     key.set_failing(true);
+    // A newer block, so the route has no kept check of this time and calls the signer.
+    api.add_block(CHAIN, checked_at + 60).await;
     let refused = get(&api, &receiver_path(app.id, id)).await;
     assert_eq!(refused.reply.code(503), "signer_failed");
     assert_eq!(refused.header("cache-control"), "no-store");
@@ -914,4 +916,38 @@ async fn the_binary_holds_one_copy_of_the_base_account_file() {
         .filter(|(at, byte)| **byte == needle[0] && binary[*at..].starts_with(needle))
         .count();
     assert_eq!(copies, 1);
+}
+
+/// The receiver route signs one check per order, receiver, contract, and time. Within one newest
+/// stored block it answers the check it signed before without calling the signer, which here
+/// fails every call. A replaced receiver reads as not current at once, and once it is current
+/// again the kept check serves. A newer block dates the check later, so the route signs again.
+#[tokio::test]
+async fn a_receiver_check_is_signed_once_per_order_and_block() {
+    let key = ControlledKey::new();
+    let api = TestApi::with_key(Arc::clone(&key)).await;
+    let app = api.create_app().await;
+    let order = purchase(&api, &app.key, "user-1").await;
+    let id = order["id"].as_str().expect("id");
+    let path = receiver_path(app.id, id);
+    let first = get(&api, &path).await.reply.json();
+    let (checked_at, signature) = verified_check(&first, id, app.payout);
+
+    key.set_failing(true);
+    assert_eq!(get(&api, &path).await.reply.json(), first);
+    api.set_payout(app.id, unique_address()).await;
+    assert_eq!(
+        get(&api, &path).await.reply.json(),
+        json!({"receiver_current": false})
+    );
+    api.set_payout(app.id, app.payout).await;
+    assert_eq!(get(&api, &path).await.reply.json(), first);
+
+    api.add_block(CHAIN, checked_at + 60).await;
+    assert_eq!(get(&api, &path).await.reply.code(503), "signer_failed");
+    key.set_failing(false);
+    let next = get(&api, &path).await.reply.json();
+    let (next_checked_at, next_signature) = verified_check(&next, id, app.payout);
+    assert_eq!(next_checked_at, checked_at + 50);
+    assert_ne!(next_signature, signature);
 }

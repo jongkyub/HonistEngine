@@ -706,8 +706,8 @@ mod database {
     }
 
     /// Changes that hold for every database on the server: to `honist_http` and `honist_worker`
-    /// themselves, and memberships in a superuser role or in a role that bypasses row-level
-    /// security. The test runs alone (`Deployment::alone`), and each change is undone before the
+    /// themselves, and memberships in a superuser role, in a role that bypasses row-level
+    /// security, and in a role that can create roles or databases or start replication. The test runs alone (`Deployment::alone`), and each change is undone before the
     /// next case and before any other test starts.
     #[tokio::test]
     async fn roles_changed_for_the_whole_server() {
@@ -754,6 +754,39 @@ mod database {
                     "CREATE ROLE {group} NOLOGIN BYPASSRLS; \
                      GRANT {group} TO honist_http {set_role_only}"
                 ),
+                drop_group.clone(),
+            ),
+            (
+                "an http role that can create roles",
+                "ALTER ROLE honist_http CREATEROLE".to_owned(),
+                "ALTER ROLE honist_http NOCREATEROLE".to_owned(),
+            ),
+            (
+                "a worker role that can create databases",
+                "ALTER ROLE honist_worker CREATEDB".to_owned(),
+                "ALTER ROLE honist_worker NOCREATEDB".to_owned(),
+            ),
+            (
+                "a worker role that can start replication",
+                "ALTER ROLE honist_worker REPLICATION".to_owned(),
+                "ALTER ROLE honist_worker NOREPLICATION".to_owned(),
+            ),
+            (
+                "a worker role in a group that can create roles",
+                format!("CREATE ROLE {group} NOLOGIN CREATEROLE; GRANT {group} TO honist_worker"),
+                drop_group.clone(),
+            ),
+            (
+                "an http role that may only SET ROLE to a role that can create databases",
+                format!(
+                    "CREATE ROLE {group} NOLOGIN CREATEDB; \
+                     GRANT {group} TO honist_http {set_role_only}"
+                ),
+                drop_group.clone(),
+            ),
+            (
+                "an http role in a group that can start replication",
+                format!("CREATE ROLE {group} NOLOGIN REPLICATION; GRANT {group} TO honist_http"),
                 drop_group.clone(),
             ),
         ] {

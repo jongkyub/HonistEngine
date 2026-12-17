@@ -192,6 +192,9 @@ CREATE TABLE link_pages (
     expires_at timestamptz NOT NULL,
     -- Set once, when the page links a wallet, and only before expires_at.
     used_at timestamptz,
+    -- The proofs the page has taken. Each is counted before the engine reads the chain for it,
+    -- and the engine takes no proof once the count reaches its limit.
+    proof_attempts smallint NOT NULL DEFAULT 0,
     CONSTRAINT link_pages_used_before_expiry CHECK (expires_at > used_at)
 );
 
@@ -212,6 +215,9 @@ CREATE TABLE payout_pages (
     -- A later payout wallet change of the same app sets it too, on a page that is neither used nor
     -- expired, which closes that page.
     used_at timestamptz,
+    -- The proofs the page has taken. Each is counted before the engine reads the chain for it,
+    -- and the engine takes no proof once the count reaches its limit.
+    proof_attempts smallint NOT NULL DEFAULT 0,
     -- The new app's columns of a registration, all null for a change.
     name text,
     webhook_url text,
@@ -833,7 +839,7 @@ GRANT INSERT (id, app_id, kind, user_id, receiving_user_id, receiver, token_id, 
     TO honist_http;
 GRANT INSERT (event_id, app_id, kind, body) ON messages TO honist_http;
 GRANT UPDATE (address, proven_at) ON wallet_links TO honist_http;
-GRANT UPDATE (used_at) ON link_pages TO honist_http;
+GRANT UPDATE (used_at, proof_attempts) ON link_pages TO honist_http;
 
 -- Chain reading, message delivery, operator commands, and payout wallet proofs. Wallet links and
 -- link pages belong to the HTTP path alone, and payout pages to the worker alone. An identity
@@ -845,7 +851,7 @@ GRANT SELECT ON apps, tokens, checkout_contracts, payment_records, block_fingerp
 GRANT INSERT (token_hash, app_id, created_at, expires_at, name, webhook_url, api_key_hash,
     webhook_secret, webhook_secret_nonce) ON payout_pages
     TO honist_worker;
-GRANT UPDATE (used_at) ON payout_pages TO honist_worker;
+GRANT UPDATE (used_at, proof_attempts) ON payout_pages TO honist_worker;
 GRANT INSERT ON apps, block_fingerprints, order_history, messages TO honist_worker;
 GRANT INSERT (chain_id, address, decimals) ON tokens TO honist_worker;
 GRANT INSERT (chain_id, address, signer, deployed_block, code_hash, verified_at, retired_at)

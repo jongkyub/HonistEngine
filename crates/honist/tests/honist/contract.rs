@@ -57,6 +57,10 @@ const BEYOND_CALL_TIMEOUT: Duration = Duration::from_secs(4);
 const NO_CONTRACT: u16 = 503;
 const NO_CONTRACT_CODE: &str = "no_checkout_contract";
 
+/// What a test adds to each version of the migration history, so the history names migrations
+/// the binary does not have.
+const UNKNOWN_VERSIONS: i64 = 1_000_000;
+
 /// A deployment whose first contract is in use, and a second contract of the same key that is
 /// not in the database yet.
 async fn rotation() -> (Deployment, Contract) {
@@ -690,4 +694,42 @@ async fn a_start_that_races_contract_add_signs_for_no_row() {
         "signed for a row this process never checked: {order}"
     );
     deployment.stop(engine).await;
+}
+
+/// `contract add` runs the role check and the schema check of `honist run` on its own connection
+/// before it reads or writes a row: the HTTP role's URL or the owner role's URL in place of the
+/// worker role's, a worker role that can create a function, and a schema behind the binary each
+/// leave no row. With each put right, the same command puts the contract into use.
+#[tokio::test]
+async fn contract_add_checks_its_database_role_and_the_schema_before_any_row() {
+    let (mut deployment, next) = rotation().await;
+    let worker = deployment.setting("DATABASE_URL_WORKER").to_owned();
+    for other in ["DATABASE_URL_HTTP", "DATABASE_URL_OWNER"] {
+        eprintln!("the URL of {other} in place of the worker role's");
+        let url = deployment.setting(other).to_owned();
+        deployment.set("DATABASE_URL_WORKER", &url);
+        refused_without_a_row(&deployment, &next, "database_roles").await;
+    }
+    deployment.set("DATABASE_URL_WORKER", &worker);
+
+    eprintln!("a worker role that can create a function");
+    deployment.db.execute("CREATE SCHEMA scratch").await;
+    deployment
+        .db
+        .execute("GRANT CREATE ON SCHEMA scratch TO honist_worker")
+        .await;
+    refused_without_a_row(&deployment, &next, "database_roles").await;
+    deployment.db.execute("DROP SCHEMA scratch").await;
+
+    eprintln!("a schema behind the binary");
+    let history = deployment
+        .db
+        .change_roles(
+            &format!("UPDATE _sqlx_migrations SET version = version + {UNKNOWN_VERSIONS}"),
+            &format!("UPDATE _sqlx_migrations SET version = version - {UNKNOWN_VERSIONS}"),
+        )
+        .await;
+    refused_without_a_row(&deployment, &next, "schema").await;
+    drop(history);
+    rotated(&deployment, &next).await;
 }

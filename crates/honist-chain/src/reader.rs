@@ -131,6 +131,15 @@ pub enum ReaderError {
         "chain {chain}: the reader closed its connection after a database step ran out of time"
     )]
     Closed { chain: u64 },
+    /// A write transaction found that its own database session does not hold the chain's lock,
+    /// as behind a connection pooler that hands out a server session per transaction. It wrote
+    /// nothing.
+    #[error(
+        "chain {chain}: a write of the chain reader ran on a database session that does not hold \
+         the chain's lock, so it wrote nothing and the reader stopped; the worker URL must give \
+         each connection a session of its own"
+    )]
+    LockNotHeld { chain: u64 },
     /// The database refused a statement or the connection is lost, and with it the chain's lock.
     #[error("the database refused a statement of the chain reader or lost its connection: {0}")]
     Database(#[from] sqlx::Error),
@@ -401,7 +410,8 @@ impl ChainReader {
 
     /// Runs one database step on the reader's connection through [`bounded`]. A step that runs
     /// out of time raises `database_step_timeout`, closes the connection, which ends the session
-    /// and so frees the chain's lock, and stops the reader.
+    /// and so frees the chain's lock, and stops the reader. A write whose session does not hold
+    /// the chain's lock ([`store::begin_write`]) stops the reader with `LockNotHeld`.
     async fn step<T>(
         &mut self,
         waited: Waited,
@@ -413,6 +423,9 @@ impl ChainReader {
         };
         let result = bounded(conn, step).await;
         match result {
+            Ok(Err(error)) if store::is_lock_not_held(&error) => {
+                Err(ReaderError::LockNotHeld { chain: chain.get() }.into())
+            }
             Ok(result) => result.waited(waited),
             Err(OutOfTime) => {
                 self.conn = None;
@@ -493,7 +506,7 @@ impl ChainReader {
         let limit = i64::from(MAX_RECORDS_PER_CHECK);
         let (alerts, next) = self
             .step(Waited::Records, async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 let records = store::unapplied(&mut tx, chain, after, limit).await?;
                 let next = match records.last() {
                     Some(last) if records.len() == MAX_RECORDS_PER_CHECK as usize => (
@@ -734,7 +747,7 @@ impl ChainReader {
         let chain = self.chain;
         let written = self
             .step(Waited::Write { number }, async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 let rows = store::contracts(&mut tx, chain).await?;
                 if !rows.is_some_and(|rows| rows.same_rows(contracts)) {
                     tx.rollback().await?;
@@ -791,7 +804,7 @@ impl ChainReader {
         let chain = self.chain;
         let alerts = self
             .step(Waited::Write { number }, async |conn| {
-                let mut tx = store::begin_write(conn).await?;
+                let mut tx = store::begin_write(conn, chain).await?;
                 let mut alerts = Vec::new();
                 for drop in &drops {
                     orders::record_finalized_drop(&mut tx, chain, *drop, &mut alerts).await?;

@@ -18,6 +18,7 @@ mod key;
 pub mod link_page;
 mod origin;
 pub mod payout_page;
+mod public;
 mod refusal;
 mod request;
 mod store;
@@ -47,9 +48,12 @@ pub use checkout_page::{
 };
 pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
 pub use origin::{OriginError, PublicOrigin};
+pub use public::{MAX_PUBLIC_REQUESTS, PUBLIC_RETRY_AFTER};
 
+use checkout_page::ReceiverChecks;
 use key::authenticate;
 use payout_page::PageLifetime;
+use public::PublicRequests;
 use refusal::{Refusal, internal};
 use request::{OrderKind, OrderRequest, RequestId, UserId};
 use store::{NewOrder, StoredOrder};
@@ -70,7 +74,9 @@ pub struct ApiState {
     pub order_lifetime: Duration,
     /// The checkout page's address. An order's link is this, then the app id, then the order id.
     pub checkout_page_base: String,
-    /// The payout pages' connections. No other route uses them.
+    /// The payout pages' connections. No other route uses them. The engine gives them the HTTP
+    /// role's lock and statement time-outs, apart from the connections of the chain reader and of
+    /// message delivery.
     pub worker: WorkerPool,
     /// Where the engine's payout pages and link pages are served, which the message a wallet
     /// signs names.
@@ -101,6 +107,10 @@ struct Api {
     pay_cutoff_seconds: u64,
     page_node: PageNode,
     walletconnect: Option<WalletConnect>,
+    /// The places of the public routes' requests.
+    public: PublicRequests,
+    /// The receiver checks the checkout page's receiver route signed last.
+    receiver_checks: ReceiverChecks,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -116,6 +126,8 @@ pub fn router(state: ApiState) -> Router {
         pay_cutoff_seconds: state.pay_cutoff.as_secs(),
         page_node: state.page_node,
         walletconnect: state.walletconnect,
+        public: PublicRequests::new(),
+        receiver_checks: ReceiverChecks::new(),
     };
     Router::new()
         .route("/v1/orders", post(create_order))

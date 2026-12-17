@@ -42,7 +42,8 @@ use crate::Api;
 use crate::checkout_page::{self, CSS, JAVASCRIPT, WalletConnect, with_project_id};
 use crate::key::authenticate;
 use crate::payout_page::{
-    self, NONCE_BYTES, TOKEN_BYTES, contract_address, proof_refusal, sha256, wallet_address,
+    self, MAX_PROOF_ATTEMPTS, NONCE_BYTES, TOKEN_BYTES, contract_address, proof_refusal, sha256,
+    wallet_address,
 };
 use crate::refusal::{Refusal, internal};
 use crate::request::{UserId, read_body};
@@ -286,6 +287,7 @@ async fn message(
     .await?;
     let address = wallet_address(&body.address)?;
     let app = page_app(&body.app_id)?;
+    let _place = api.public.admit()?;
     let mut tx = api.pool.begin(app).await?;
     let page = open_page(&mut tx, app, &body.page).await;
     let page = roll_back(tx, page).await?;
@@ -331,11 +333,13 @@ struct WalletLinked<'a> {
     proven_at: &'a str,
 }
 
-/// `POST /v1/link-page/proof`: checks that the wallet at `address` signed this page's message,
-/// with no transaction open while the chain is read. Then one transaction marks the page used,
-/// only while it is unused and unexpired by the database's clock, writes the user's wallet link,
-/// and inserts the `wallet_linked` message. A page that was used or expired in between changes
-/// nothing, so of any number of proofs of one page, one changes the rows.
+/// `POST /v1/link-page/proof`: counts the attempt in the page's row and commits the count
+/// (`count_attempt`), then checks that the wallet at `address` signed this page's message, with no
+/// transaction open while the chain is read. Then one transaction marks the page used, only while
+/// it is unused and unexpired by the database's clock, writes the user's wallet link, and inserts
+/// the `wallet_linked` message. A page that was used or expired in between changes nothing, so of
+/// any number of proofs of one page, one changes the rows. A proof keeps its attempt as on a payout
+/// page (`payout_page::proof`): only a fault of the engine in the last transaction gives it back.
 async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<ProofReply>, Refusal> {
     let body: ProofBody = read_json(
         request.into_body(),
@@ -352,9 +356,10 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
             Refusal::InvalidBody("signature must be 0x followed by pairs of hex digits".to_owned())
         })?;
     let app = page_app(&body.app_id)?;
+    let _place = api.public.admit()?;
     let mut tx = api.pool.begin(app).await?;
-    let page = open_page(&mut tx, app, &body.page).await;
-    let page = roll_back(tx, page).await?;
+    let page = count_attempt(&mut tx, app, &body.page).await;
+    let page = commit_or_roll_back(tx, page).await?;
     let message = sign_in_message(&api, app, &body.page, &page, address)?;
     prove(&api.providers, &message, &signature)
         .await
@@ -362,7 +367,11 @@ async fn proof(State(api): State<Arc<Api>>, request: Request) -> Result<Json<Pro
 
     let mut tx = api.pool.begin(app).await?;
     let linked = link(&mut tx, app, &body.page, address).await;
-    commit_or_roll_back(tx, linked).await?;
+    let linked = commit_or_roll_back(tx, linked).await;
+    if matches!(linked, Err(Refusal::Internal)) {
+        give_back_attempt(&api, app, &body.page).await;
+    }
+    linked?;
     tracing::info!(
         app = %app.as_uuid(),
         wallet = %address,
@@ -469,18 +478,69 @@ struct OpenPage {
     expires_at: i64,
 }
 
-/// The page of `app` that `token` names, while it is unused and unexpired. A page that does not
-/// exist, is another app's, was used, or expired gets one refusal.
+/// The page of `app` that `token` names, while it is unused, unexpired, and has proof attempts
+/// left. A page that does not exist, is another app's, was used, expired, or took
+/// `MAX_PROOF_ATTEMPTS` proofs gets one refusal.
 async fn open_page(tx: &mut PgConnection, app: AppId, token: &str) -> Result<OpenPage, Refusal> {
     let page: Option<(i64, i64)> = sqlx::query_as(
         "SELECT extract(epoch FROM created_at)::bigint, extract(epoch FROM expires_at)::bigint \
          FROM link_pages \
-         WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now()",
+         WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \
+             AND proof_attempts < $3",
     )
     .bind(Db(token_hash(token)))
     .bind(Db(app))
+    .bind(MAX_PROOF_ATTEMPTS)
     .fetch_optional(tx)
     .await?;
+    open_row(page)
+}
+
+/// Takes one proof attempt of `app`'s page that `token` names, while it is unused, unexpired, and
+/// has an attempt left, and returns the page. The update locks the page's row and checks the count
+/// again after any wait for that lock, so two proofs at one moment never both take the last
+/// attempt. A page with no attempt left gets the refusal of an expired page.
+async fn count_attempt(
+    tx: &mut PgConnection,
+    app: AppId,
+    token: &str,
+) -> Result<OpenPage, Refusal> {
+    let page: Option<(i64, i64)> = sqlx::query_as(
+        "UPDATE link_pages SET proof_attempts = proof_attempts + 1 \
+         WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \
+             AND proof_attempts < $3 \
+         RETURNING extract(epoch FROM created_at)::bigint, extract(epoch FROM expires_at)::bigint",
+    )
+    .bind(Db(token_hash(token)))
+    .bind(Db(app))
+    .bind(MAX_PROOF_ATTEMPTS)
+    .fetch_optional(tx)
+    .await?;
+    open_row(page)
+}
+
+/// Gives back the proof attempt of `app`'s page that `token` names, after a fault of the engine. A
+/// failure here is logged and leaves the attempt used.
+async fn give_back_attempt(api: &Api, app: AppId, token: &str) {
+    let given = async {
+        let mut tx = api.pool.begin(app).await?;
+        sqlx::query(
+            "UPDATE link_pages SET proof_attempts = proof_attempts - 1 \
+             WHERE token_hash = $1 AND app_id = $2 AND proof_attempts > 0",
+        )
+        .bind(Db(token_hash(token)))
+        .bind(Db(app))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
+    };
+    if let Err(error) = given.await {
+        tracing::warn!(%error, "a link page's proof attempt was not given back");
+    }
+}
+
+/// The open page a row of `open_page` or `count_attempt` gives, or the refusal of a missing one.
+fn open_row(page: Option<(i64, i64)>) -> Result<OpenPage, Refusal> {
     let (created_at, expires_at) = page.ok_or(Refusal::LinkPageUnavailable)?;
     Ok(OpenPage {
         created_at,

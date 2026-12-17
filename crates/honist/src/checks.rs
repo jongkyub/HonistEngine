@@ -15,7 +15,7 @@ use honist_checkout::{
     Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderTerms,
     RECEIVER_CHECK_LIFETIME_SECONDS, TokenAddress, WalletAddress,
 };
-use honist_db::{AppId, Db, HTTP_ROLE, MIGRATOR};
+use honist_db::{AppId, Db, HTTP_ROLE, MIGRATOR, WORKER_ROLE, WorkerPool};
 use honist_dispatch::{SealedSecret, WebhookSecretKey, open_webhook_secret};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -94,6 +94,7 @@ pub enum Check {
     SigningKey,
     WebhookKey,
     PayoutPage,
+    Output,
     Listen,
 }
 
@@ -124,6 +125,7 @@ impl Check {
             Self::SigningKey => "signing_key",
             Self::WebhookKey => "webhook_key",
             Self::PayoutPage => "payout_page",
+            Self::Output => "output",
             Self::Listen => "listen",
         }
     }
@@ -271,31 +273,33 @@ fn same_address(a: &Url, b: &Url) -> bool {
         && a.query() == b.query()
 }
 
-/// The options of the HTTP role's connections: `url` with `HTTP_LOCK_TIMEOUT` and
-/// `HTTP_STATEMENT_TIMEOUT` as startup settings of every session, after any the URL sets, so
-/// neither the URL nor a setting of the role or the database replaces them.
+/// The options of the connections that serve requests, the HTTP role's and the worker role's of
+/// the payout pages: `url` with `HTTP_LOCK_TIMEOUT` and `HTTP_STATEMENT_TIMEOUT` as startup
+/// settings of every session, after any the URL sets, so neither the URL nor a setting of the role
+/// or the database replaces them.
 pub fn with_http_time_outs(url: &Hidden<PgConnectOptions>) -> Hidden<PgConnectOptions> {
     Hidden(url.0.clone().options(
         HTTP_TIME_OUTS.map(|(setting, value)| (setting, format!("{}ms", value.as_millis()))),
     ))
 }
 
-/// Both time-outs of `with_http_time_outs` are in force on a connection of the HTTP pool: a server
-/// or a connection pooler that drops a session's startup settings fails here.
-pub async fn http_time_outs(http: &PgPool) -> Result<(), Refusal> {
+/// Both time-outs of `with_http_time_outs` are in force on a connection of `pool`, a pool of
+/// `role` that serves requests: a server or a connection pooler that drops a session's startup
+/// settings fails here.
+pub async fn http_time_outs(pool: &PgPool, role: &str) -> Result<(), Refusal> {
     for (setting, expected) in HTTP_TIME_OUTS {
         let millis: String =
             sqlx::query_scalar("SELECT setting FROM pg_settings WHERE name = $1 AND unit = 'ms'")
                 .bind(setting)
-                .fetch_one(http)
+                .fetch_one(pool)
                 .await
                 .map_err(|error| Refusal::new(Check::HttpTimeOuts, statement_error(&error)))?;
         if millis.parse::<u128>().ok() != Some(expected.as_millis()) {
             return Err(Refusal::new(
                 Check::HttpTimeOuts,
                 format!(
-                    "{setting} of the HTTP role's connections is {millis} ms, and the engine sets \
-                     {} ms",
+                    "{setting} of the {role} connections that serve requests is {millis} ms, and \
+                     the engine sets {} ms",
                     expected.as_millis()
                 ),
             ));
@@ -364,6 +368,23 @@ pub async fn connect(
         })
 }
 
+/// A pool of at most `size` connections of `honist_worker` at `url`, once the checks that `honist
+/// run` makes of that role and of the schema pass: `database_roles` and `database_isolation`
+/// (`database_role`), the role the URL logs in as (`WorkerPool::new`), and `schema`. An operator
+/// command takes its pool from here before it reads or writes a row.
+pub async fn command_worker(
+    url: &Hidden<PgConnectOptions>,
+    size: u32,
+) -> Result<(PgPool, WorkerPool), Refusal> {
+    let worker = connect(WORKER_ROLE, url, size).await?;
+    database_role(&worker, WORKER_ROLE).await?;
+    let pool = WorkerPool::new(worker.clone())
+        .await
+        .map_err(crate::run::pool_refusal)?;
+    schema(&worker).await?;
+    Ok((worker, pool))
+}
+
 /// The rights of one role that the logged-in role is a member of, the logged-in role included.
 #[derive(sqlx::FromRow)]
 struct MemberRights {
@@ -373,15 +394,20 @@ struct MemberRights {
     create_schema: bool,
     create_temporary: bool,
     create_in: Vec<String>,
+    create_role: bool,
+    create_database: bool,
+    replication: bool,
 }
 
 /// `role`, as `pool` logs in, can act with the rights of no role that can create anything: no
 /// schema, no temporary table or function, and no table or function in any schema, a schema it
-/// owns included. A superuser has every right, so it is refused here. The HTTP role can act as no
-/// role that bypasses row-level security, which shows it one app's rows per transaction; the
-/// worker role bypasses it itself. Every role the logged-in role is a member of is held to this,
-/// directly or through other roles, whether it inherits that role's rights or can only `SET ROLE`
-/// to it (`pg_has_role` with `MEMBER`). Its transactions start at READ COMMITTED.
+/// owns included. No such role has `CREATEROLE`, `CREATEDB`, or `REPLICATION`: a run-time role
+/// needs none of them, and each lets a role that leaks act beyond the engine's tables. A superuser
+/// has every right, so it is refused here. The HTTP role can act as no role that bypasses
+/// row-level security, which shows it one app's rows per transaction; the worker role bypasses it
+/// itself. Every role the logged-in role is a member of is held to this, directly or through other
+/// roles, whether it inherits that role's rights or can only `SET ROLE` to it (`pg_has_role` with
+/// `MEMBER`). Its transactions start at READ COMMITTED.
 pub async fn database_role(pool: &PgPool, role: &str) -> Result<(), Refusal> {
     let members: Vec<MemberRights> = sqlx::query_as(
         "SELECT rolname::text AS name, rolname = current_user AS logged_in, \
@@ -390,7 +416,9 @@ pub async fn database_role(pool: &PgPool, role: &str) -> Result<(), Refusal> {
              has_database_privilege(oid, current_database(), 'TEMPORARY') AS create_temporary, \
              ARRAY(SELECT nspname::text FROM pg_namespace AS ns \
                  WHERE has_schema_privilege(member.oid, ns.oid, 'CREATE') \
-                 ORDER BY nspname) AS create_in \
+                 ORDER BY nspname) AS create_in, \
+             rolcreaterole AS create_role, rolcreatedb AS create_database, \
+             rolreplication AS replication \
          FROM pg_roles AS member WHERE pg_has_role(current_user, oid, 'MEMBER') \
          ORDER BY rolname",
     )
@@ -416,6 +444,15 @@ pub async fn database_role(pool: &PgPool, role: &str) -> Result<(), Refusal> {
                 "can create a table or a function in schema {}",
                 member.create_in.join(", ")
             )));
+        }
+        if member.create_role {
+            return Err(refused("has CREATEROLE"));
+        }
+        if member.create_database {
+            return Err(refused("has CREATEDB"));
+        }
+        if member.replication {
+            return Err(refused("has REPLICATION"));
         }
         if member.bypasses_rls && role == HTTP_ROLE {
             return Err(refused("bypasses row-level security"));

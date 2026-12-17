@@ -10,7 +10,8 @@
 //! shows it that app's rows only, and an order id of another app reads as no order at all. The
 //! route rolls that transaction back before it replies, on every path (`transaction::roll_back`).
 
-use std::sync::{Arc, LazyLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256, b256, hex};
@@ -25,8 +26,8 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use honist_checkout::{
-    Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderTerms, TokenAddress,
-    WalletAddress,
+    Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderTerms, SIGNATURE_LEN,
+    TokenAddress, WalletAddress,
 };
 use honist_db::{AppId, Db};
 use serde::Serialize;
@@ -436,6 +437,7 @@ async fn read_order(
     api: &Api,
     ids: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<PageOrder>, Refusal> {
+    let _place = api.public.admit()?;
     let (app, id) = named_order(ids)?;
     let mut tx = api.pool.begin(app).await?;
     let row: Result<Option<PageOrderRow>, sqlx::Error> = sqlx::query_as(
@@ -495,6 +497,67 @@ async fn read_order(
 /// second: a first value, to be measured at the Base Sepolia deploy.
 const RECEIVER_CHECK_BACKDATE: Duration = Duration::from_secs(10);
 
+/// The most receiver checks the receiver route keeps, one per order. A kept check serves only
+/// while the newest stored block stays the same, about one second, so the map needs room for the
+/// orders whose pages call the route within that second: 1,024 is far more than the
+/// `MAX_PUBLIC_REQUESTS` (16) public requests that run at once can make in it. When the map is
+/// full, the check kept longest goes first.
+const MAX_KEPT_RECEIVER_CHECKS: usize = 1024;
+
+/// What a receiver check was signed for besides its order: the order's receiver, the order's
+/// checkout contract, and the check's time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CheckedFor {
+    receiver: WalletAddress,
+    contract: CheckoutDeployment,
+    checked_at: CheckedAt,
+}
+
+/// The receiver check the route signed last for each order, at most `MAX_KEPT_RECEIVER_CHECKS`,
+/// so a call within one block that finds the kept check gets it without a call to the signer,
+/// which can be a paid call to a cloud key service. Calls that arrive before the first call's
+/// check is kept each call the signer, at most `MAX_PUBLIC_REQUESTS` at once.
+pub(crate) struct ReceiverChecks(Mutex<Kept>);
+
+#[derive(Default)]
+struct Kept {
+    checks: HashMap<OrderId, (CheckedFor, [u8; SIGNATURE_LEN])>,
+    /// Each order of `checks` once, the one kept longest first.
+    first_kept: VecDeque<OrderId>,
+}
+
+impl ReceiverChecks {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(Kept::default()))
+    }
+
+    /// The signature kept for `order` when it was signed for exactly `checked_for`.
+    fn kept(&self, order: OrderId, checked_for: CheckedFor) -> Option<[u8; SIGNATURE_LEN]> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.checks
+            .get(&order)
+            .and_then(|(signed_for, signature)| (*signed_for == checked_for).then_some(*signature))
+    }
+
+    /// Keeps `signature` as `order`'s check for `checked_for`, in place of the one kept before.
+    fn keep(&self, order: OrderId, checked_for: CheckedFor, signature: [u8; SIGNATURE_LEN]) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if kept
+            .checks
+            .insert(order, (checked_for, signature))
+            .is_none()
+        {
+            kept.first_kept.push_back(order);
+        }
+        while kept.checks.len() > MAX_KEPT_RECEIVER_CHECKS {
+            let Some(oldest) = kept.first_kept.pop_front() else {
+                break;
+            };
+            kept.checks.remove(&oldest);
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ReceiverAnswer {
     receiver_current: bool,
@@ -531,7 +594,7 @@ type ReceiverRow = (
 /// in the database at this moment, the app's payout wallet for a purchase or the receiving user's
 /// linked wallet for a send, and while it does, a receiver check for it, signed for the order's own
 /// checkout contract. An order whose contract names another signer than the engine's key gets the
-/// refusal `signing_key_rotated` (409). Nothing stores the answer.
+/// refusal `signing_key_rotated` (409). The database stores nothing of the answer.
 async fn receiver(
     State(api): State<Arc<Api>>,
     ids: Result<Path<(String, String)>, PathRejection>,
@@ -553,10 +616,16 @@ async fn receiver(
 /// the stored contract, so nothing in it comes from the request beyond the ids that find the order.
 /// A receiver replaced while the signer signs still gets a check, true for the snapshot it was read
 /// in: the contract takes such a check for `RECEIVER_CHECK_LIFETIME_SECONDS` of chain time only.
+///
+/// The route reads the order and its current receiver on every call. It signs only when it keeps
+/// no check for the order with the same receiver, contract, and time (`ReceiverChecks`); otherwise
+/// it answers the kept check, which is the one it would sign. A replaced receiver reads as not
+/// current at the next call, before any kept check is looked at.
 async fn receiver_current(
     api: &Api,
     ids: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<ReceiverAnswer>, Refusal> {
+    let _place = api.public.admit()?;
     let (app, id) = named_order(ids)?;
     let mut tx = api.pool.begin(app).await?;
     let read: Result<Option<ReceiverRow>, sqlx::Error> = sqlx::query_as(
@@ -601,20 +670,32 @@ async fn receiver_current(
         .and_then(|time| time.checked_sub(RECEIVER_CHECK_BACKDATE.as_secs()))
         .map(CheckedAt::from_unix_seconds)
         .ok_or_else(|| internal("block time outside a receiver check's range", &block_time))?;
-    let terms = OrderTerms {
-        order_id: id,
-        token: token.0,
-        amount: amount.0,
+    let checked_for = CheckedFor {
         receiver: receiver.0,
-        deadline: deadline.0,
+        contract: order_contract,
+        checked_at,
     };
-    let signature = order_signer
-        .sign_receiver_check(&terms, checked_at)
-        .await
-        .map_err(|error| {
-            tracing::error!(%error, "the order signer gave no receiver check");
-            Refusal::SignerFailed
-        })?;
+    let signature = match api.receiver_checks.kept(id, checked_for) {
+        Some(signature) => signature,
+        None => {
+            let terms = OrderTerms {
+                order_id: id,
+                token: token.0,
+                amount: amount.0,
+                receiver: receiver.0,
+                deadline: deadline.0,
+            };
+            let signature = order_signer
+                .sign_receiver_check(&terms, checked_at)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "the order signer gave no receiver check");
+                    Refusal::SignerFailed
+                })?;
+            api.receiver_checks.keep(id, checked_for, signature);
+            signature
+        }
+    };
     Ok(Json(ReceiverAnswer {
         receiver_current: true,
         receiver_check: Some(ReceiverCheck {
@@ -627,6 +708,49 @@ async fn receiver_current(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn checked_for(seconds: u64) -> CheckedFor {
+        CheckedFor {
+            receiver: WalletAddress::new(Address::repeat_byte(0x11)).expect("a wallet"),
+            contract: CheckoutDeployment {
+                chain_id: ChainId::new(84532),
+                contract: Address::repeat_byte(0x22),
+                signer: Address::repeat_byte(0x33),
+            },
+            checked_at: CheckedAt::from_unix_seconds(seconds),
+        }
+    }
+
+    fn order(n: u128) -> OrderId {
+        OrderId::from_uuid(Uuid::from_u128(n))
+    }
+
+    /// The map keeps at most `MAX_KEPT_RECEIVER_CHECKS` checks, one per order, and lets the one
+    /// kept longest go first; a check kept again for its order takes no second room.
+    #[test]
+    fn the_kept_receiver_checks_are_bounded_and_the_oldest_goes_first() {
+        let checks = ReceiverChecks::new();
+        let at = checked_for(1);
+        for n in 0..MAX_KEPT_RECEIVER_CHECKS as u128 {
+            checks.keep(order(n), at, [1; SIGNATURE_LEN]);
+        }
+        checks.keep(order(0), checked_for(2), [2; SIGNATURE_LEN]);
+        assert_eq!(
+            checks.kept(order(0), checked_for(2)),
+            Some([2; SIGNATURE_LEN])
+        );
+        assert_eq!(checks.kept(order(0), at), None);
+        assert_eq!(checks.kept(order(1), at), Some([1; SIGNATURE_LEN]));
+
+        let past = MAX_KEPT_RECEIVER_CHECKS as u128;
+        checks.keep(order(past), at, [3; SIGNATURE_LEN]);
+        assert_eq!(checks.kept(order(0), checked_for(2)), None);
+        assert_eq!(checks.kept(order(1), at), Some([1; SIGNATURE_LEN]));
+        assert_eq!(checks.kept(order(past), at), Some([3; SIGNATURE_LEN]));
+        let kept = checks.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(kept.checks.len(), MAX_KEPT_RECEIVER_CHECKS);
+        assert_eq!(kept.first_kept.len(), MAX_KEPT_RECEIVER_CHECKS);
+    }
 
     #[test]
     fn base_path_is_the_part_after_the_host() {

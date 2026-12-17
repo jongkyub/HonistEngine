@@ -67,12 +67,13 @@ async fn use_page<'e>(conn: impl PgExecutor<'e>, token_hash: B256) -> u64 {
     .rows_affected()
 }
 
-/// A page is used once: its used_at goes from null to a time, never changes or clears again, and
-/// writing the same time again changes nothing. The worker may not insert a page used. The
-/// used-once check runs before the row is written. Moving a used page's used_at to its expiry
-/// time breaks both the used-once check and `payout_pages_used_before_expiry`, and the database
-/// names the used-once check, because Postgres runs a BEFORE trigger ahead of a row's CHECK
-/// constraints and an AFTER trigger after them.
+/// A page is inserted with no proof taken. A page is used once: its used_at goes from null to a
+/// time, never changes or clears again, and writing the same time again changes nothing. The
+/// worker may not insert a page used. The used-once check runs before the row is written. Moving a
+/// used page's used_at to its expiry time breaks both the used-once check and
+/// `payout_pages_used_before_expiry`, and the database names the used-once check, because
+/// Postgres runs a BEFORE trigger ahead of a row's CHECK constraints and an AFTER trigger after
+/// them.
 #[tokio::test]
 async fn a_payout_page_is_inserted_unused_and_used_once() {
     let db = TestDb::new().await;
@@ -91,6 +92,13 @@ async fn a_payout_page_is_inserted_unused_and_used_once() {
         insert_page(&db.worker, token, new_app_id(), registration)
             .await
             .unwrap();
+        let proof_attempts: i16 =
+            sqlx::query_scalar("SELECT proof_attempts FROM payout_pages WHERE token_hash = $1")
+                .bind(Db(token))
+                .fetch_one(&db.worker)
+                .await
+                .unwrap();
+        assert_eq!(proof_attempts, 0, "{registration}");
         assert_eq!(use_page(&db.worker, token).await, 1, "{registration}");
         assert_eq!(use_page(&db.worker, token).await, 0, "{registration}");
         for change in ["used_at + interval '1 second'", "NULL", "expires_at"] {

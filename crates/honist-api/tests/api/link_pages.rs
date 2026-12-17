@@ -29,8 +29,9 @@ use crate::support::{
 };
 
 pub const USER: &str = "user-1";
-/// Proofs of one page sent at once.
-const SIMULTANEOUS_PROOFS: usize = 20;
+/// Proofs of one page sent at once: as many as a page takes (`MAX_PROOF_ATTEMPTS`, 10), which is
+/// fewer than the 16 public requests the engine runs at once, so each reaches the page.
+const SIMULTANEOUS_PROOFS: usize = 10;
 pub const POLL: Duration = Duration::from_millis(10);
 /// Connections that each send most of a body over the message route's limit, then stall.
 const STALLED_CONNECTIONS: usize = 1000;
@@ -739,7 +740,7 @@ async fn a_proof_reads_the_chain_with_no_transaction_open() {
     );
 }
 
-/// Of twenty proofs of one page sent at once, each by its own wallet, exactly one links its wallet
+/// Of ten proofs of one page sent at once, each by its own wallet, exactly one links its wallet
 /// and sends a message; the others get the unavailable page's reply.
 #[tokio::test]
 async fn of_simultaneous_proofs_of_a_page_one_links() {
@@ -1593,4 +1594,198 @@ async fn a_link_proof_takes_only_the_0x_form_of_a_signature() {
     assert_eq!(message_count(&api).await, 0);
     let reply = proof(&api, &page.app_id, &page.token, key.address(), &signature).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
+}
+
+/// `docs/requirements.md`, item 7: a link page takes at most ten proofs. Written out here
+/// rather than read from the crate's constant, so a constant changed in the code fails here.
+const PROOF_ATTEMPTS: i16 = 10;
+/// The message of a link page's one refusal for a page a proof cannot use, which names the case
+/// of a page that took its proofs.
+const PAGE_GONE: &str =
+    "this page does not exist, was used, expired, or took its 10 proofs; ask the app for a new one";
+
+/// A signature of 65 bytes that recovers to no key's address: the engine then asks the wallet
+/// contract through the node providers, of which none listens here.
+const UNSETTLED_SIGNATURE: [u8; 65] = [2; 65];
+
+/// The proofs the page of `token` has taken, as its row counts them.
+async fn attempts(api: &TestApi, token: &str) -> i16 {
+    sqlx::query_scalar("SELECT proof_attempts FROM link_pages WHERE token_hash = $1")
+        .bind(Db(sha256(token.as_bytes())))
+        .fetch_one(&api.db.superuser)
+        .await
+        .expect("page")
+}
+
+/// A link page takes ten proofs. Each counts before the engine reads the chain, whether the proof
+/// fails, and a node provider that gives no answer counts too, or passes. The tenth proof still
+/// links, and after ten the page answers every route as an expired page, before any chain read.
+#[tokio::test]
+async fn a_link_page_takes_ten_proofs_and_answers_the_eleventh_as_an_expired_page() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let key = PrivateKeySigner::random();
+
+    let page = open(&api, &app, USER).await;
+    for counted in 1..PROOF_ATTEMPTS {
+        let reply = proof(
+            &api,
+            &page.app_id,
+            &page.token,
+            key.address(),
+            &UNSETTLED_SIGNATURE,
+        )
+        .await;
+        assert_eq!(reply.code(503), "providers_unavailable");
+        assert_eq!(attempts(&api, &page.token).await, counted);
+    }
+    assert_eq!(link_with(&api, &page, &key).await.status, 200);
+    assert_eq!(attempts(&api, &page.token).await, PROOF_ATTEMPTS);
+
+    let page = open(&api, &app, USER).await;
+    let next = PrivateKeySigner::random();
+    let text = message(&api, &page, next.address()).await;
+    for _ in 0..PROOF_ATTEMPTS {
+        let reply = proof(
+            &api,
+            &page.app_id,
+            &page.token,
+            key.address(),
+            &UNSETTLED_SIGNATURE,
+        )
+        .await;
+        assert_eq!(reply.code(503), "providers_unavailable");
+    }
+    let reply = proof(
+        &api,
+        &page.app_id,
+        &page.token,
+        next.address(),
+        &sign(&next, &text),
+    )
+    .await;
+    assert_eq!(reply.code(404), "page_unavailable");
+    assert_eq!(
+        reply.json()["message"],
+        json!(PAGE_GONE),
+        "the refusal does not say that a page can run out of proofs"
+    );
+    let never = format!("hl_{}", "0".repeat(64));
+    let missing = proof(
+        &api,
+        &page.app_id,
+        &never,
+        next.address(),
+        &sign(&next, &text),
+    )
+    .await;
+    assert_eq!(
+        reply, missing,
+        "a page out of proofs gets another reply than no page"
+    );
+    let reply = proof(
+        &api,
+        &page.app_id,
+        &page.token,
+        key.address(),
+        &UNSETTLED_SIGNATURE,
+    )
+    .await;
+    assert_eq!(reply.code(404), "page_unavailable");
+    let reply = message_reply(&api, &page.app_id, &page.token, next.address()).await;
+    assert_eq!(reply.code(404), "page_unavailable");
+    assert_eq!(attempts(&api, &page.token).await, PROOF_ATTEMPTS);
+    assert!(!used(&api, &page.token).await);
+    assert_eq!(
+        wallet_link(&api, app.id, USER).await.map(|(a, _)| a),
+        Some(key.address())
+    );
+}
+
+/// Two proofs that ask for a link page's last attempt at one moment: a session holds the page's
+/// row while it sets the count to one short of the limit, both proofs wait for that row, and once
+/// it commits, one proof takes the last attempt and the other gets the reply of an expired page.
+#[tokio::test]
+async fn two_proofs_of_a_link_page_at_one_moment_never_both_take_the_last_attempt() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let page = open(&api, &app, USER).await;
+    let key = PrivateKeySigner::random();
+    let mut holder = api.db.superuser.begin().await.expect("begin");
+    sqlx::query("UPDATE link_pages SET proof_attempts = $2 WHERE token_hash = $1")
+        .bind(Db(sha256(page.token.as_bytes())))
+        .bind(PROOF_ATTEMPTS - 1)
+        .execute(&mut *holder)
+        .await
+        .expect("hold the page's row");
+    let both = join_all((0..2).map(|_| {
+        proof(
+            &api,
+            &page.app_id,
+            &page.token,
+            key.address(),
+            &UNSETTLED_SIGNATURE,
+        )
+    }));
+    tokio::pin!(both);
+    let waiting = wait_until("two proofs waiting for the page's row", || async {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                 AND query LIKE 'UPDATE link_pages SET proof_attempts%'",
+        )
+        .fetch_one(&api.db.superuser)
+        .await
+        .expect("pg_stat_activity");
+        waiting == 2
+    });
+    let replies = tokio::select! {
+        replies = &mut both => replies,
+        () = waiting => {
+            holder.commit().await.expect("commit");
+            both.await
+        }
+    };
+    let mut codes: Vec<String> = replies
+        .iter()
+        .map(|reply| reply.code(reply.status))
+        .collect();
+    codes.sort();
+    assert_eq!(
+        codes,
+        ["page_unavailable", "providers_unavailable"],
+        "{replies:?}"
+    );
+    assert_eq!(attempts(&api, &page.token).await, PROOF_ATTEMPTS);
+}
+
+/// A fault of the engine after the chain read, here a database that refuses the `wallet_linked`
+/// message, gives the attempt back: it is not the user's.
+#[tokio::test]
+async fn a_fault_of_the_engine_gives_the_link_pages_proof_attempt_back() {
+    let api = TestApi::new().await;
+    let app = api.create_app().await;
+    let page = open(&api, &app, USER).await;
+    let key = PrivateKeySigner::random();
+    sqlx::raw_sql(
+        "CREATE FUNCTION test_refuse_message() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION 'the test refuses every message'; END $$; \
+         CREATE TRIGGER test_refuse_message BEFORE INSERT ON messages \
+             FOR EACH ROW EXECUTE FUNCTION test_refuse_message();",
+    )
+    .execute(&mut api.db.owner().await)
+    .await
+    .expect("refusing trigger");
+    assert_eq!(
+        link_with(&api, &page, &key).await.code(500),
+        "internal_error"
+    );
+    assert_eq!(attempts(&api, &page.token).await, 0);
+
+    sqlx::raw_sql("DROP TRIGGER test_refuse_message ON messages")
+        .execute(&mut api.db.owner().await)
+        .await
+        .expect("drop the trigger");
+    assert_eq!(link_with(&api, &page, &key).await.status, 200);
+    assert_eq!(attempts(&api, &page.token).await, 1);
 }

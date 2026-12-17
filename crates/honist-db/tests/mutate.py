@@ -263,15 +263,15 @@ HAND_SCHEMA_MUTANTS = [
      "    api_key_hash bytea,\n    webhook_secret bytea,\n    webhook_secret_nonce bytea,\n"
      "    CONSTRAINT payout_pages_used_before_expiry"),
     # The worker's privileges on payout_pages: it reads every column, inserts a page unused, and
-    # sets used_at only.
+    # sets used_at and proof_attempts only.
     ("payout page used_at inserted by the worker",
      "    webhook_secret, webhook_secret_nonce) ON payout_pages",
      "    webhook_secret, webhook_secret_nonce, used_at) ON payout_pages"),
     ("payout page expires_at updated by the worker",
-     "GRANT UPDATE (used_at) ON payout_pages TO honist_worker;",
-     "GRANT UPDATE (used_at, expires_at) ON payout_pages TO honist_worker;"),
+     "GRANT UPDATE (used_at, proof_attempts) ON payout_pages TO honist_worker;",
+     "GRANT UPDATE (used_at, proof_attempts, expires_at) ON payout_pages TO honist_worker;"),
     ("payout page columns all updated by the worker",
-     "GRANT UPDATE (used_at) ON payout_pages TO honist_worker;",
+     "GRANT UPDATE (used_at, proof_attempts) ON payout_pages TO honist_worker;",
      "GRANT UPDATE ON payout_pages TO honist_worker;"),
     ("payout_pages not read by the worker",
      "    order_history, messages, payout_pages\n    TO honist_worker;",

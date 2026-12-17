@@ -150,8 +150,8 @@ async fn the_http_role_reads_an_app_without_its_webhook_secret() {
     }
 }
 
-/// Rule 4: a link page is inserted with its creation columns only, and its used_at goes from null
-/// to a time once and never changes again.
+/// Rule 4: a link page is inserted with its creation columns only and no proof taken, and its
+/// used_at goes from null to a time once and never changes again.
 #[tokio::test]
 async fn a_link_page_is_inserted_unused_and_used_once() {
     let db = TestDb::new().await;
@@ -173,6 +173,13 @@ async fn a_link_page_is_inserted_unused_and_used_once() {
     insert_link_page(&mut *tx, app.id, USER, token)
         .await
         .unwrap();
+    let proof_attempts: i16 =
+        sqlx::query_scalar("SELECT proof_attempts FROM link_pages WHERE token_hash = $1")
+            .bind(Db(token))
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(proof_attempts, 0);
     let used = sqlx::query(
         "UPDATE link_pages SET used_at = now() \
          WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()",

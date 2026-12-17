@@ -4,6 +4,7 @@
 //! printed API key opens a link page, and the printed webhook secret checks the message the
 //! engine sends the app. Each command runs the start checks its page depends on, and only those.
 
+use std::process::Stdio;
 use std::time::Duration;
 
 use alloy_primitives::Address;
@@ -12,8 +13,12 @@ use alloy_signer_local::PrivateKeySigner;
 use honist_api::payout_page::DEFAULT_PAGE_LIFETIME;
 use honist_db::Db;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
-use crate::support::engine::{Engine, field, run_to_end};
+use crate::support::engine::{
+    Engine, field, run_to_end, run_to_end_with_stdout, run_to_end_with_stdout_closed,
+    run_to_end_with_stdout_shut,
+};
 use crate::support::hook::Hook;
 use crate::support::{Deployment, PUBLIC_ORIGIN, SOON};
 
@@ -589,4 +594,137 @@ async fn command_lines_the_commands_do_not_take() {
         .await
         .expect("count");
     assert_eq!(pages, 0);
+}
+
+/// The last event of a command that stored its page and could not print it: its check, its
+/// reason, and its message.
+fn unprinted(command: &Engine) -> (String, String, String) {
+    let events = command.events();
+    let event = events.last().expect("an event");
+    (
+        field(event, "check").to_owned(),
+        field(event, "reason").to_owned(),
+        field(event, "message").to_owned(),
+    )
+}
+
+/// The payout pages of `app` that a proof can still use.
+async fn open_pages(deployment: &Deployment, app: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM payout_pages \
+         WHERE app_id = $1::uuid AND used_at IS NULL AND expires_at > now()",
+    )
+    .bind(app)
+    .fetch_one(&deployment.db.superuser)
+    .await
+    .expect("count")
+}
+
+/// A command whose standard output takes no answer fails and says what is true: the page is
+/// stored, its address is lost, a payout change has closed the app's older page, and the command
+/// is to be run again. Run again with a working standard output, each command prints a page.
+#[tokio::test]
+async fn a_command_whose_output_is_closed_says_the_page_is_stored_and_its_address_lost() {
+    let mut deployment = Deployment::new().await;
+    let hook = Hook::start().await;
+    let app = deployment.add_app(&hook.url).await;
+    let app_id = app.id.as_uuid().to_string();
+
+    let (status, command) = run_to_end_with_stdout_closed(&REGISTER, deployment.env()).await;
+    assert!(!status.success());
+    assert_eq!(
+        unprinted(&command),
+        (
+            "payout_page".to_owned(),
+            "the registration page was stored, and standard output took no answer, so the \
+             page's address, the API key, and the webhook secret are lost; the page expires \
+             unused; run the command again"
+                .to_owned(),
+            "the payout page was stored, and its address was lost".to_owned(),
+        )
+    );
+    assert_eq!(pages(&deployment).await, 1);
+    register(&mut deployment).await;
+    assert_eq!(pages(&deployment).await, 2);
+
+    payout_change(&mut deployment, &app_id).await;
+    assert_eq!(open_pages(&deployment, &app_id).await, 1);
+    let change = ["app", "payout-change", "--app-id", app_id.as_str()];
+    let (status, command) = run_to_end_with_stdout_closed(&change, deployment.env()).await;
+    assert!(!status.success());
+    assert_eq!(
+        unprinted(&command),
+        (
+            "payout_page".to_owned(),
+            "the payout-change page was stored, and standard output took no answer, so the \
+             page's address is lost; the app's older payout-change pages are closed; run the \
+             command again"
+                .to_owned(),
+            "the payout page was stored, and its address was lost".to_owned(),
+        )
+    );
+    assert_eq!(pages(&deployment).await, 4);
+    assert_eq!(open_pages(&deployment, &app_id).await, 1);
+    payout_change(&mut deployment, &app_id).await;
+    assert_eq!(open_pages(&deployment, &app_id).await, 1);
+}
+
+/// The reasons of the commands that refuse a standard output that is the null device.
+const REGISTER_TO_NULL: &str = "standard output is the null device, so the page's address, the API \
+                                key, and the webhook secret would be lost; no page was stored; run \
+                                the command with standard output to a terminal, a file, or a pipe";
+const PAYOUT_CHANGE_TO_NULL: &str = "standard output is the null device, so the page's address \
+                                     would be lost; no page was stored; run the command with \
+                                     standard output to a terminal, a file, or a pipe";
+
+/// A command whose standard output is the null device, closed (`>&-`) or redirected there, refuses
+/// before it stores a page and says why, so no API key, webhook secret, or page address is lost
+/// without a word. A file as standard output takes the printed object as a pipe does.
+#[tokio::test]
+async fn a_command_whose_output_is_the_null_device_stores_no_page_and_says_why() {
+    let mut deployment = Deployment::new().await;
+    let hook = Hook::start().await;
+    let app = deployment.add_app(&hook.url).await;
+    let app_id = app.id.as_uuid().to_string();
+    let change = ["app", "payout-change", "--app-id", app_id.as_str()];
+    let before = pages(&deployment).await;
+    for (args, reason) in [
+        (&REGISTER[..], REGISTER_TO_NULL),
+        (&change[..], PAYOUT_CHANGE_TO_NULL),
+    ] {
+        for shut in [true, false] {
+            let (status, command) = if shut {
+                run_to_end_with_stdout_shut(args, deployment.env()).await
+            } else {
+                run_to_end_with_stdout(args, deployment.env(), Stdio::null()).await
+            };
+            assert!(!status.success(), "honist {args:?}, shut {shut}");
+            assert_eq!(
+                unprinted(&command),
+                (
+                    "output".to_owned(),
+                    reason.to_owned(),
+                    "no payout page was opened".to_owned(),
+                ),
+                "honist {args:?}, shut {shut}"
+            );
+            assert_eq!(
+                pages(&deployment).await,
+                before,
+                "honist {args:?} stored a page, shut {shut}"
+            );
+        }
+    }
+
+    let path = std::env::temp_dir().join(format!("honist-app-{}.json", Uuid::now_v7()));
+    let file = std::fs::File::create(&path).expect("the output file");
+    let (status, command) = run_to_end_with_stdout(&REGISTER, deployment.env(), file.into()).await;
+    let written = std::fs::read_to_string(&path).expect("read the output file");
+    std::fs::remove_file(&path).expect("remove the output file");
+    assert!(status.success(), "{}", command.lines().join("\n"));
+    let printed: Value = serde_json::from_str(&written).expect("one JSON object");
+    for name in ["api_key", "webhook_secret"] {
+        deployment.markers.add(text(&printed, name));
+    }
+    assert_eq!(pages(&deployment).await, before + 1);
 }

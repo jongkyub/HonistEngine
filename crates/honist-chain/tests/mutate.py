@@ -5,7 +5,8 @@ A wrong version is the source of crates/honist-chain/src with a change that woul
 safety: block facts compared on fewer fields, a block stored while the providers disagree or past
 such a block, the tip's block not read again, a walk-back past the finalized block, too few or
 too many fingerprints deleted, a recovery split into two transactions, a write through another
-connection than the one holding the chain's lock, a transaction-level lock, one lock key for two
+connection than the one holding the chain's lock, a write that does not prove its own session
+holds the chain's lock, a transaction-level lock, one lock key for two
 chains, a contract or token row left out of the log request, logs read for the wrong blocks or
 by block number, a log answer for another block accepted, a reader that stops advancing without
 an alert, a recovery that stores more than one poll range, a read that waits for a lock without
@@ -167,7 +168,7 @@ CHECK_STEP = "            .await?;\n        self.checked = next;"
 LOG_ADDRESSES = "        self.checkout_addresses()\n            .chain(self.tokens.iter().copied())\n            .collect()"
 SESSION_LOCK_TIMEOUT = '.bind(format!("{}ms", LOCK_TIMEOUT.as_millis()))'
 SESSION_CHECK_INTERVAL = '.bind(format!(\n        "{}ms",\n        CLIENT_CONNECTION_CHECK_INTERVAL.as_millis()\n    ))'
-BEGIN_WRITE = '    sqlx::Connection::begin_with(conn, "BEGIN ISOLATION LEVEL READ COMMITTED").await\n}'
+BEGIN_WRITE = '    let mut tx = sqlx::Connection::begin_with(conn, "BEGIN ISOLATION LEVEL READ COMMITTED").await?;\n'
 DELETE_FROM = '"DELETE FROM block_fingerprints WHERE chain_id = $1 AND number >= $2"'
 TRANSFER_MATCH = ("                    moved.from == payment.payer\n                        && moved.to == payment.receiver\n"
                   "                        && moved.value == payment.amount\n")
@@ -199,7 +200,7 @@ D_STEP = ("        let used = self\n            .step(Waited::Step(Step::OrderId
           "            })\n            .await?;\n"
           "        if !used.is_empty() && matches!(held, Held::Both(_)) {\n"
           "            let alerts = self\n                .step(Waited::Step(Step::OrderIdUsed), async |conn| {\n"
-          "                    let mut tx = store::begin_write(conn).await?;\n"
+          "                    let mut tx = store::begin_write(conn, chain).await?;\n"
           "                    let mut alerts = Vec::new();\n"
           "                    settle::order_id_used(&mut tx, chain, &used, &mut alerts).await?;\n"
           "                    tx.commit().await?;\n                    Ok(alerts)\n                })\n"
@@ -486,7 +487,7 @@ WRONG_VERSIONS = [
           ("store::delete_from(&mut tx, chain, from).await?;",
            "store::delete_from(&mut tx, chain, from).await?;\n"
            "                    tx.commit().await?;\n"
-           "                    tx = store::begin_write(conn).await?;")),
+           "                    tx = store::begin_write(conn, chain).await?;")),
     # A statement that waits for a lock ends the poll with an alert.
     wrong("a statement that waits for a lock ends the reader", "reader.rs",
           ("            if store::is_lock_wait(&error) {", "            if false && store::is_lock_wait(&error) {")),
@@ -516,11 +517,9 @@ WRONG_VERSIONS = [
     wrong("lock_timeout set in each write transaction only", "store.rs",
           ("set_config('lock_timeout', $1, false)", "set_config('lock_timeout', $1, true)"),
           (BEGIN_WRITE,
-           "    let mut tx =\n"
-           "        sqlx::Connection::begin_with(conn, \"BEGIN ISOLATION LEVEL READ COMMITTED\").await?;\n"
-           "    sqlx::query(\"SELECT set_config('lock_timeout', $1, true)\")\n"
+           BEGIN_WRITE + "    sqlx::query(\"SELECT set_config('lock_timeout', $1, true)\")\n"
            "        .bind(format!(\"{}ms\", LOCK_TIMEOUT.as_millis()))\n"
-           "        .execute(&mut *tx)\n        .await?;\n    Ok(tx)\n}")),
+           "        .execute(&mut *tx)\n        .await?;\n")),
     # Carried over from the chain reader's own check, which found these wrong versions passing.
     wrong("X25 the whole stored chain is replaced when its lowest block is the finalized block", "reader.rs",
           ("Walk::NotFound if lowest > finalized => (lowest, None),",
@@ -646,7 +645,19 @@ WRONG_VERSIONS = [
            "        let _ = (sequence, &text);")),
     wrong("the order changes commit apart from their block", "reader.rs",
           (APPLY_COMMIT, "                tx.commit().await?;\n"
-                         "                let mut tx = store::begin_write(conn).await?;\n" + APPLY_COMMIT)),
+                         "                let mut tx = store::begin_write(conn, chain).await?;\n" + APPLY_COMMIT)),
+    # A write proves inside its transaction that the reader's own session holds the chain's lock.
+    wrong("a write does not prove its session holds the chain's lock", "store.rs",
+          ("             IF NOT EXISTS (SELECT FROM pg_locks \\\n",
+           "             IF false AND NOT EXISTS (SELECT FROM pg_locks \\\n")),
+    wrong("a write takes the chain's lock held by any session", "store.rs",
+          ("                 WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted \\\n",
+           "                 WHERE locktype = 'advisory' AND granted \\\n")),
+    wrong("a write compares the lock's high 32 bits after a 32-bit shift", "store.rs",
+          ("AND classid::bigint = {chain}::bigint >> 32", "AND classid::bigint = {chain} >> 32")),
+    wrong("a write without the chain's lock ends the poll as a database error", "reader.rs",
+          ("            Ok(Err(error)) if store::is_lock_not_held(&error) => {\n",
+           "            Ok(Err(error)) if false && store::is_lock_not_held(&error) => {\n")),
     wrong("a write transaction at REPEATABLE READ", "store.rs",
           ('"BEGIN ISOLATION LEVEL READ COMMITTED"', '"BEGIN ISOLATION LEVEL REPEATABLE READ"')),
     # Reorg recovery.

@@ -192,18 +192,18 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
         Columns::Only(&["address", "proven_at"]),
     ),
     (HTTP_ROLE, "link_pages", "SELECT", Columns::All),
-    // A link page is created unused.
+    // A link page is created unused, with no proof taken.
     (
         HTTP_ROLE,
         "link_pages",
         "INSERT",
-        Columns::AllExcept(&["used_at"]),
+        Columns::AllExcept(&["used_at", "proof_attempts"]),
     ),
     (
         HTTP_ROLE,
         "link_pages",
         "UPDATE",
-        Columns::Only(&["used_at"]),
+        Columns::Only(&["used_at", "proof_attempts"]),
     ),
     (HTTP_ROLE, "orders", "SELECT", Columns::All),
     // A new order has no status, sequence, payment record, payer, or creation time of its own:
@@ -279,19 +279,20 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
     ),
     (WORKER_ROLE, "order_history", "SELECT", Columns::All),
     (WORKER_ROLE, "order_history", "INSERT", Columns::All),
-    // A payout page belongs to the worker alone: it is inserted unused and used once.
+    // A payout page belongs to the worker alone: it is inserted unused with no proof taken, and
+    // used once.
     (WORKER_ROLE, "payout_pages", "SELECT", Columns::All),
     (
         WORKER_ROLE,
         "payout_pages",
         "INSERT",
-        Columns::AllExcept(&["used_at"]),
+        Columns::AllExcept(&["used_at", "proof_attempts"]),
     ),
     (
         WORKER_ROLE,
         "payout_pages",
         "UPDATE",
-        Columns::Only(&["used_at"]),
+        Columns::Only(&["used_at", "proof_attempts"]),
     ),
     (WORKER_ROLE, "messages", "SELECT", Columns::All),
     (WORKER_ROLE, "messages", "INSERT", Columns::All),

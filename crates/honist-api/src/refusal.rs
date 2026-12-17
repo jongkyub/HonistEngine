@@ -5,10 +5,13 @@ use std::borrow::Cow;
 use std::fmt::Display;
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 
+use crate::payout_page::MAX_PROOF_ATTEMPTS;
+use crate::public::PUBLIC_RETRY_AFTER;
 use crate::request::MAX_ID_LEN;
 
 #[derive(Debug)]
@@ -49,8 +52,8 @@ pub enum Refusal {
     /// contract, and the order cannot be paid.
     SigningKeyRotated,
     SignerFailed,
-    /// No payout page has this token, or its page was used or expired. Every case gets the same
-    /// reply.
+    /// No payout page has this token, or its page was used, expired, or took its
+    /// `MAX_PROOF_ATTEMPTS` proofs (`page_gone`). Every case gets the same reply.
     PageUnavailable,
     /// The signature does not prove that the wallet signed the page's message.
     WalletNotProven,
@@ -67,11 +70,14 @@ pub enum Refusal {
     WalletLinkChanged,
     /// A send's receiving user is its paying user.
     SendToSelf,
-    /// No link page of the named app has this token, or its page was used or expired. Every case
-    /// gets the same reply.
+    /// No link page of the named app has this token, or its page was used, expired, or took its
+    /// `MAX_PROOF_ATTEMPTS` proofs (`page_gone`). Every case gets the same reply.
     LinkPageUnavailable,
     /// The wallet proven on a link page is a checkout contract or a token contract.
     LinkedWalletRefused,
+    /// Every place of the public routes is taken (`public::MAX_PUBLIC_REQUESTS`). The reply
+    /// carries `Retry-After`.
+    PublicRoutesBusy,
     /// A fault of the engine. The cause is in the log, not in the reply.
     Internal,
 }
@@ -202,8 +208,7 @@ impl Refusal {
             Self::PageUnavailable => (
                 StatusCode::NOT_FOUND,
                 "page_unavailable",
-                "this page does not exist, was used, or expired; ask the operator for a new one"
-                    .into(),
+                page_gone("the operator").into(),
             ),
             Self::WalletNotProven => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -242,12 +247,17 @@ impl Refusal {
             Self::LinkPageUnavailable => (
                 StatusCode::NOT_FOUND,
                 "page_unavailable",
-                "this page does not exist, was used, or expired; ask the app for a new one".into(),
+                page_gone("the app").into(),
             ),
             Self::LinkedWalletRefused => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "wallet_refused",
                 "a checkout contract or a token contract cannot be linked to a user".into(),
+            ),
+            Self::PublicRoutesBusy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine_busy",
+                "the engine is busy; send the request again in a moment".into(),
             ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -260,8 +270,15 @@ impl Refusal {
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
+        let busy = matches!(self, Self::PublicRoutesBusy);
         let (status, code, message) = self.parts();
-        (status, Json(RefusalBody { code, message })).into_response()
+        let mut response = (status, Json(RefusalBody { code, message })).into_response();
+        if busy {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(PUBLIC_RETRY_AFTER.as_secs()));
+        }
+        response
     }
 }
 
@@ -275,4 +292,14 @@ impl From<sqlx::Error> for Refusal {
     fn from(error: sqlx::Error) -> Self {
         internal("database error", &error)
     }
+}
+
+/// The message of the one refusal a payout page and a link page give for every page a proof
+/// cannot use: none with the token, one used, one expired, or one that took its proofs. `ask`
+/// names who opens a new page.
+fn page_gone(ask: &str) -> String {
+    format!(
+        "this page does not exist, was used, expired, or took its {MAX_PROOF_ATTEMPTS} proofs; \
+         ask {ask} for a new one"
+    )
 }

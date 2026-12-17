@@ -13,7 +13,7 @@ use axum::body::Body as AxumBody;
 use bytes::Bytes;
 use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers as ProofProviders;
-use honist_api::{ApiState, PageNode, PublicOrigin, WalletConnect, router};
+use honist_api::{ApiState, MAX_PUBLIC_REQUESTS, PageNode, PublicOrigin, WalletConnect, router};
 use honist_chain::{ChainReader, Endpoints, ReaderError, StartError};
 use honist_checkout::{ChainId, OrderSigner};
 use honist_db::{HTTP_ROLE, HttpPool, PoolError, WORKER_ROLE, WorkerPool};
@@ -40,6 +40,16 @@ const HTTP_POOL_SIZE: u32 = 32;
 /// Connections of the worker role. The chain reader takes one for good, and message delivery
 /// holds one per claim and per record of an attempt, which are short transactions.
 const WORKER_POOL_SIZE: u32 = 16;
+/// Connections of the worker role for the payout pages' requests, which run with the HTTP role's
+/// time-outs. A request holds one at a time, and no more requests to the public routes run at
+/// once than `MAX_PUBLIC_REQUESTS`, so a pool of that many never makes a payout page wait for a
+/// connection.
+const PAGE_WORKER_POOL_SIZE: u32 = MAX_PUBLIC_REQUESTS as u32;
+
+// The public routes leave connections of each pool to the routes that need no public limit: the
+// API key routes on the HTTP role's pool, and the chain reader and message delivery on the worker
+// role's pool.
+const _: () = assert!((MAX_PUBLIC_REQUESTS as u32) < HTTP_POOL_SIZE);
 
 /// The longest a client may take to send a request head, counted from when the server waits for
 /// it, on a new connection or between two requests of one connection. An app server writes its
@@ -74,6 +84,9 @@ struct Engine {
     endpoints: Endpoints,
     http: HttpPool,
     worker: WorkerPool,
+    /// The worker role's connections of the payout pages' requests, with the HTTP role's
+    /// time-outs. The chain reader and message delivery use `worker`, with bounds of their own.
+    page_worker: WorkerPool,
     signer: OrderSigner,
     webhook_key: WebhookSecretKey,
     listen: SocketAddr,
@@ -144,16 +157,20 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
     let Hidden(page_node) = page_node;
 
     let http_database = checks::with_http_time_outs(&http_database);
+    let page_database = checks::with_http_time_outs(&worker_database);
     let http = checks::connect(HTTP_ROLE, &http_database, HTTP_POOL_SIZE).await?;
     let worker = checks::connect(WORKER_ROLE, &worker_database, WORKER_POOL_SIZE).await?;
+    let page_worker = checks::connect(WORKER_ROLE, &page_database, PAGE_WORKER_POOL_SIZE).await?;
     checks::database_role(&http, HTTP_ROLE).await?;
     checks::database_role(&worker, WORKER_ROLE).await?;
     checks::same_database(&http, &worker).await?;
-    checks::http_time_outs(&http).await?;
+    checks::http_time_outs(&http, HTTP_ROLE).await?;
+    checks::http_time_outs(&page_worker, WORKER_ROLE).await?;
     let http_pool = HttpPool::new(http).await.map_err(pool_refusal)?;
     let worker_pool = WorkerPool::new(worker.clone())
         .await
         .map_err(pool_refusal)?;
+    let page_pool = WorkerPool::new(page_worker).await.map_err(pool_refusal)?;
 
     checks::schema(&worker).await?;
     checks::token(&worker, &providers, token).await?;
@@ -200,6 +217,7 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
         endpoints,
         http: http_pool,
         worker: worker_pool,
+        page_worker: page_pool,
         signer,
         webhook_key,
         listen,
@@ -245,6 +263,7 @@ impl Engine {
             endpoints,
             http,
             worker,
+            page_worker,
             signer,
             webhook_key,
             listen,
@@ -282,7 +301,7 @@ impl Engine {
             signer,
             order_lifetime: order_ttl,
             checkout_page_base: checkout_page_base(&public_origin),
-            worker: worker.clone(),
+            worker: page_worker,
             public_origin,
             providers: proof_providers,
             link_page_lifetime,
@@ -493,6 +512,7 @@ fn after_reader_stop(error: &ReaderError) -> AfterReaderStop {
         | ReaderError::PaymentBlockReplaced { .. } => AfterReaderStop::StayStopped,
         ReaderError::DatabaseStepTimedOut { .. }
         | ReaderError::Closed { .. }
+        | ReaderError::LockNotHeld { .. }
         | ReaderError::Database(_) => AfterReaderStop::Restart,
     }
 }
@@ -729,6 +749,12 @@ mod tests {
     #[test]
     fn a_closed_connection_restarts_the_reader() {
         let error = ReaderError::Closed { chain: CHAIN };
+        assert_eq!(after_reader_stop(&error), AfterReaderStop::Restart);
+    }
+
+    #[test]
+    fn a_write_on_a_session_without_the_chains_lock_restarts_the_reader() {
+        let error = ReaderError::LockNotHeld { chain: CHAIN };
         assert_eq!(after_reader_stop(&error), AfterReaderStop::Restart);
     }
 

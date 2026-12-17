@@ -49,12 +49,28 @@ pub struct Engine {
 
 impl Engine {
     pub fn spawn(args: &[impl AsRef<OsStr>], env: &[(String, String)]) -> Self {
-        let mut child = Command::new(binary())
-            .args(args)
+        Self::spawn_with_stdout(args, env, Stdio::piped())
+    }
+
+    /// Starts `honist` with `stdout` as its standard output; the test reads that stream only when
+    /// it is a pipe to the test.
+    fn spawn_with_stdout(
+        args: &[impl AsRef<OsStr>],
+        env: &[(String, String)],
+        stdout: Stdio,
+    ) -> Self {
+        let mut command = Command::new(binary());
+        command.args(args);
+        Self::spawn_command(command, env, stdout)
+    }
+
+    /// Starts `command` with `env` alone and `stdout` as its standard output.
+    fn spawn_command(mut command: Command, env: &[(String, String)], stdout: Stdio) -> Self {
+        let mut child = command
             .env_clear()
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(stdout)
             .stderr(Stdio::piped())
             // Dropping the `Engine` stops this child by its PID.
             .kill_on_drop(true)
@@ -62,18 +78,14 @@ impl Engine {
             .expect("start honist");
         let pid = child.id().expect("pid");
         let output = Arc::new(Output::default());
-        let readers = vec![
-            read_lines(
-                child.stdout.take().expect("stdout"),
-                Arc::clone(&output),
-                true,
-            ),
-            read_lines(
-                child.stderr.take().expect("stderr"),
-                Arc::clone(&output),
-                false,
-            ),
-        ];
+        let mut readers = vec![read_lines(
+            child.stderr.take().expect("stderr"),
+            Arc::clone(&output),
+            false,
+        )];
+        if let Some(stdout) = child.stdout.take() {
+            readers.push(read_lines(stdout, Arc::clone(&output), true));
+        }
         Self {
             child,
             pid,
@@ -252,6 +264,52 @@ fn events_of(lines: &[String]) -> Vec<Value> {
 /// A field of a JSON event, or `""`.
 pub fn field<'a>(event: &'a Value, name: &str) -> &'a str {
     event["fields"][name].as_str().unwrap_or_default()
+}
+
+/// The shell that starts `honist` with its standard output closed (`>&-`): `$0` is the binary.
+const SHELL: &str = "/bin/sh";
+const EXEC_WITH_STDOUT_SHUT: &str = "exec \"$0\" \"$@\" >&-";
+
+/// Runs `honist` with `args` until it exits on its own, with its standard output closed (`>&-`),
+/// in whose place Rust's runtime opens the null device before `main`.
+pub async fn run_to_end_with_stdout_shut(
+    args: &[impl AsRef<OsStr>],
+    env: &[(String, String)],
+) -> (ExitStatus, Engine) {
+    let mut command = Command::new(SHELL);
+    command
+        .arg("-c")
+        .arg(EXEC_WITH_STDOUT_SHUT)
+        .arg(binary())
+        .args(args);
+    let mut engine = Engine::spawn_command(command, env, Stdio::null());
+    let status = engine.exit(COMMAND_LIMIT).await;
+    (status, engine)
+}
+
+/// Runs `honist` with `args` until it exits on its own, with `stdout` as its standard output, such
+/// as the null device or a file.
+pub async fn run_to_end_with_stdout(
+    args: &[impl AsRef<OsStr>],
+    env: &[(String, String)],
+    stdout: Stdio,
+) -> (ExitStatus, Engine) {
+    let mut engine = Engine::spawn_with_stdout(args, env, stdout);
+    let status = engine.exit(COMMAND_LIMIT).await;
+    (status, engine)
+}
+
+/// Runs `honist` with `args` until it exits on its own, with a standard output whose reading end
+/// is closed before the command starts, so every write to it fails.
+pub async fn run_to_end_with_stdout_closed(
+    args: &[impl AsRef<OsStr>],
+    env: &[(String, String)],
+) -> (ExitStatus, Engine) {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let mut engine = Engine::spawn_with_stdout(args, env, Stdio::from(writer));
+    let status = engine.exit(COMMAND_LIMIT).await;
+    (status, engine)
 }
 
 /// Runs `honist` with `args` until it exits on its own.

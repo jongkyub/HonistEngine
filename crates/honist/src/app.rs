@@ -5,7 +5,10 @@
 //! no log line and nothing on standard error holds any of them.
 
 use std::collections::BTreeMap;
+use std::fs::{self, File};
 use std::io::{self, Write};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,9 +17,8 @@ use honist_api::payout_page::{
     DEFAULT_PAGE_LIFETIME, MAX_PAGE_LIFETIME, MIN_PAGE_LIFETIME, PageLifetime, start_payout_change,
     start_registration,
 };
-use honist_db::{AppId, WORKER_ROLE, WorkerPool};
+use honist_db::AppId;
 use honist_keys::open_webhook_secret_key;
-use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::checks::{self, Check, Refusal};
@@ -161,21 +163,77 @@ pub async fn payout_change(command: PayoutChange) -> ExitCode {
     finish(checked_payout_change(command).await)
 }
 
-fn finish(done: Result<(), Refusal>) -> ExitCode {
+/// Why an app command failed.
+enum Failed {
+    /// A check or the store refused before the page was stored: no page was opened.
+    Refused(Refusal),
+    /// The page was stored, and standard output took none of the printed object.
+    Unprinted(Refusal),
+}
+
+impl From<Refusal> for Failed {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+fn finish(done: Result<(), Failed>) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
-        Err(refusal) => {
+        Err(Failed::Refused(refusal)) => {
             refusal.log("no payout page was opened");
+            ExitCode::FAILURE
+        }
+        Err(Failed::Unprinted(refusal)) => {
+            refusal.log("the payout page was stored, and its address was lost");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn checked_register(command: Register) -> Result<(), Refusal> {
+/// The reason of a registration whose printed object standard output did not take.
+const REGISTER_UNPRINTED: &str = "the registration page was stored, and standard output took no \
+                                  answer, so the page's address, the API key, and the webhook \
+                                  secret are lost; the page expires unused; run the command again";
+/// The reason of a payout change whose printed object standard output did not take.
+const PAYOUT_CHANGE_UNPRINTED: &str = "the payout-change page was stored, and standard output \
+                                       took no answer, so the page's address is lost; the app's \
+                                       older payout-change pages are closed; run the command again";
+
+/// The device that drops every write. Rust's runtime puts it in place of a closed standard output
+/// before `main`, so a write there succeeds and its text is gone.
+const NULL_DEVICE: &str = "/dev/null";
+/// The reason of a registration refused because standard output is the null device.
+const REGISTER_TO_NULL: &str = "standard output is the null device, so the page's address, the API \
+                                key, and the webhook secret would be lost; no page was stored; run \
+                                the command with standard output to a terminal, a file, or a pipe";
+/// The reason of a payout change refused because standard output is the null device.
+const PAYOUT_CHANGE_TO_NULL: &str = "standard output is the null device, so the page's address \
+                                     would be lost; no page was stored; run the command with \
+                                     standard output to a terminal, a file, or a pipe";
+
+/// Refuses with `lost` when standard output is the null device, closed or redirected there, before
+/// the command stores anything. A standard output whose kind cannot be read passes, and a write
+/// that fails after the page is stored still ends in `Failed::Unprinted`.
+fn output_kept(lost: &str) -> Result<(), Refusal> {
+    let out = io::stdout()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(File::from)
+        .and_then(|out| out.metadata());
+    match (out, fs::metadata(NULL_DEVICE)) {
+        (Ok(out), Ok(null)) if out.file_type().is_char_device() && out.rdev() == null.rdev() => {
+            Err(Refusal::new(Check::Output, lost))
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn checked_register(command: Register) -> Result<(), Failed> {
+    output_kept(REGISTER_TO_NULL)?;
     let settings =
         RegisterSettings::read().map_err(|error| Refusal::new(Check::Settings, error))?;
-    let (worker, pool) = worker(&settings.worker_database).await?;
-    checks::schema(&worker).await?;
+    let (worker, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;
     let secret_key = open_webhook_secret_key(settings.webhook_key.source().await, settings.chain)
         .await
         .map_err(|error| Refusal::new(Check::WebhookKey, error))?;
@@ -195,49 +253,44 @@ async fn checked_register(command: Register) -> Result<(), Refusal> {
     .map_err(|error| Refusal::new(Check::PayoutPage, error))?;
     let app_id = registration.app_id.as_uuid().to_string();
     let webhook_secret = registration.webhook_secret.reveal();
-    print(&BTreeMap::from([
-        (APP_ID_FIELD, app_id.as_str()),
-        (PAGE_ADDRESS_FIELD, registration.page.expose()),
-        (API_KEY_FIELD, registration.api_key.expose()),
-        (WEBHOOK_SECRET_FIELD, webhook_secret.as_str()),
-    ]))
+    print(
+        &BTreeMap::from([
+            (APP_ID_FIELD, app_id.as_str()),
+            (PAGE_ADDRESS_FIELD, registration.page.expose()),
+            (API_KEY_FIELD, registration.api_key.expose()),
+            (WEBHOOK_SECRET_FIELD, webhook_secret.as_str()),
+        ]),
+        REGISTER_UNPRINTED,
+    )
 }
 
-async fn checked_payout_change(command: PayoutChange) -> Result<(), Refusal> {
+async fn checked_payout_change(command: PayoutChange) -> Result<(), Failed> {
+    output_kept(PAYOUT_CHANGE_TO_NULL)?;
     let settings =
         PayoutChangeSettings::read().map_err(|error| Refusal::new(Check::Settings, error))?;
-    let (worker, pool) = worker(&settings.worker_database).await?;
-    checks::schema(&worker).await?;
+    let (_, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;
     let Hidden(origin) = &settings.public_origin;
     let page = start_payout_change(&pool, origin, command.page_lifetime, command.app)
         .await
         .map_err(|error| Refusal::new(Check::PayoutPage, error))?;
     let app_id = command.app.as_uuid().to_string();
-    print(&BTreeMap::from([
-        (APP_ID_FIELD, app_id.as_str()),
-        (PAGE_ADDRESS_FIELD, page.expose()),
-    ]))
+    print(
+        &BTreeMap::from([
+            (APP_ID_FIELD, app_id.as_str()),
+            (PAGE_ADDRESS_FIELD, page.expose()),
+        ]),
+        PAYOUT_CHANGE_UNPRINTED,
+    )
 }
 
-/// The worker role's connection, checked as `honist run` checks it.
-async fn worker(
-    database: &Hidden<sqlx::postgres::PgConnectOptions>,
-) -> Result<(PgPool, WorkerPool), Refusal> {
-    let worker = checks::connect(WORKER_ROLE, database, POOL_SIZE).await?;
-    checks::database_role(&worker, WORKER_ROLE).await?;
-    let pool = WorkerPool::new(worker.clone())
-        .await
-        .map_err(crate::run::pool_refusal)?;
-    Ok((worker, pool))
-}
-
-/// Writes `fields` as one JSON object and a line end on standard output.
-fn print(fields: &BTreeMap<&str, &str>) -> Result<(), Refusal> {
-    let refused = |reason: &str| Refusal::new(Check::PayoutPage, reason.to_owned());
+/// Writes `fields` as one JSON object and a line end on standard output, after the page is stored.
+/// When standard output takes none of it, the failure names `unprinted`, which says what the
+/// stored page left behind.
+fn print(fields: &BTreeMap<&str, &str>, unprinted: &str) -> Result<(), Failed> {
     let mut out = io::stdout().lock();
     serde_json::to_writer(&mut out, fields)
-        .map_err(|_| refused("the page was stored, and standard output took no answer"))?;
-    out.write_all(b"\n")
+        .map_err(io::Error::from)
+        .and_then(|()| out.write_all(b"\n"))
         .and_then(|()| out.flush())
-        .map_err(|_| refused("the page was stored, and standard output took no answer"))
+        .map_err(|_| Failed::Unprinted(Refusal::new(Check::PayoutPage, unprinted)))
 }

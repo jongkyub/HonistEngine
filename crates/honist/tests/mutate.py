@@ -12,7 +12,9 @@ chain reader restarted when it must stay stopped, or left stopped when it must r
 it stops; a lock alert that never comes or comes at every retry; a request head or body read without
 a bound; a shutdown that cuts a request in flight; a log target that writes provider URLs or a
 part of a database URL; a `contract add` that takes a deployed block the chain does not have; a
-command that logs a secret it prints, or skips a check its page needs; a webhook key that opens no
+command that logs a secret it prints, skips a check its page needs, or says less than is true when
+it cannot print; a run-time role that can create roles or databases or start replication let
+through; payout page connections without the HTTP role's time-outs; a webhook key that opens no
 stored secret let through; a command line whose arguments reach the output; and so on.
 WRONG_VERSIONS below lists them, each with what it gets wrong. `just check-honist-mutants` runs
 this script.
@@ -344,6 +346,16 @@ WRONG_VERSIONS = [
     wrong("the predefined pg_ roles are not looked at", CHECKS,
           ("WHERE pg_has_role(current_user, oid, 'MEMBER')",
            "WHERE pg_has_role(current_user, oid, 'MEMBER') AND rolname NOT LIKE 'pg\\\\_%' ")),
+    wrong("a run-time role that can create roles passes", CHECKS,
+          ("        if member.create_role {", "        if false && member.create_role {")),
+    wrong("a run-time role that can create databases passes", CHECKS,
+          ("        if member.create_database {", "        if false && member.create_database {")),
+    wrong("a run-time role that can start replication passes", CHECKS,
+          ("        if member.replication {", "        if false && member.replication {")),
+    wrong("a role attribute is looked at on the run-time role itself only", CHECKS,
+          ("        if member.create_role {", "        if member.create_role && member.logged_in {"),
+          ("        if member.create_database {", "        if member.create_database && member.logged_in {"),
+          ("        if member.replication {", "        if member.replication && member.logged_in {")),
     wrong("the HTTP role may bypass row-level security through a role it is a member of", CHECKS,
           ("if member.bypasses_rls && role == HTTP_ROLE {",
            "if member.bypasses_rls && role == HTTP_ROLE && member.logged_in {")),
@@ -493,7 +505,17 @@ WRONG_VERSIONS = [
           (SET_TIME_OUTS, set_only("lock_timeout")),
           (READ_TIME_OUTS, read_only("lock_timeout"))),
     wrong("the time-outs are not read back", RUN,
-          ("    checks::http_time_outs(&http).await?;\n", "")),
+          ("    checks::http_time_outs(&http, HTTP_ROLE).await?;\n", "")),
+    # The worker role connections that serve the payout pages: the same time-outs as the HTTP
+    # role's, set by the engine and read back at start, apart from the reader's and the
+    # delivery's connections.
+    wrong("the payout pages' connections get no time-outs", RUN,
+          ("    let page_database = checks::with_http_time_outs(&worker_database);\n",
+           "    let page_database = worker_database.clone();\n")),
+    wrong("the payout pages' time-outs are not read back", RUN,
+          ("    checks::http_time_outs(&page_worker, WORKER_ROLE).await?;\n", "")),
+    wrong("the payout pages are served on the reader's and the delivery's connections", RUN,
+          ("            worker: page_worker,\n", "            worker: worker.clone(),\n")),
     wrong("the lock time-out is as long as the statement time-out", CHECKS,
           ("pub const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(2);",
            "pub const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);")),
@@ -543,13 +565,37 @@ WRONG_VERSIONS = [
            "    tracing::info!(page = page.expose(), \"page opened\");\n")),
     wrong("the commands print on standard error", APP,
           ("let mut out = io::stdout().lock();", "let mut out = io::stderr().lock();")),
-    wrong("app register skips the schema check", APP,
-          ("    checks::schema(&worker).await?;\n    let secret_key", "    let secret_key")),
-    wrong("app payout-change skips the schema check", APP,
-          ("    checks::schema(&worker).await?;\n    let Hidden(origin) = &settings.public_origin;\n    let page",
-           "    let Hidden(origin) = &settings.public_origin;\n    let page")),
-    wrong("the commands skip the worker role's check", APP,
-          ("    checks::database_role(&worker, WORKER_ROLE).await?;\n", "")),
+    wrong("the operator commands skip the schema check", CHECKS,
+          ("    schema(&worker).await?;\n    Ok((worker, pool))", "    Ok((worker, pool))")),
+    wrong("the operator commands skip the worker role's check", CHECKS,
+          ("    database_role(&worker, WORKER_ROLE).await?;\n    let pool = WorkerPool::new(",
+           "    let pool = WorkerPool::new(")),
+    wrong("app register skips the worker role's and the schema's checks", APP,
+          ("    let (worker, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;\n",
+           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;\n"
+           "    let pool = honist_db::WorkerPool::new(worker.clone()).await.map_err(crate::run::pool_refusal)?;\n")),
+    wrong("app payout-change skips the worker role's and the schema's checks", APP,
+          ("    let (_, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;\n",
+           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;\n"
+           "    let pool = honist_db::WorkerPool::new(worker).await.map_err(crate::run::pool_refusal)?;\n")),
+    wrong("contract add skips the worker role's and the schema's checks", CONTRACT,
+          ("    let (worker, _) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;\n",
+           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;\n")),
+    # A command whose standard output took no answer says what is true.
+    wrong("a registration that could not print says no page was stored", APP,
+          ("            refusal.log(\"the payout page was stored, and its address was lost\");",
+           "            refusal.log(\"no payout page was opened\");")),
+    wrong("a payout change that could not print does not say the older pages are closed", APP,
+          ("the payout-change page was stored, and standard output \\\n                                       took no answer, so the page's address is lost; the app's \\\n                                       older payout-change pages are closed; run the command again",
+           "the payout-change page was stored, and standard output \\\n                                       took no answer, so the page's address is lost; run the \\\n                                       command again")),
+    wrong("a command that could not print succeeds", APP,
+          ("        .map_err(|_| Failed::Unprinted(Refusal::new(Check::PayoutPage, unprinted)))",
+           "        .or_else(|_| Ok::<(), Failed>(()))\n        .map_err(|_: Failed| Failed::Unprinted(Refusal::new(Check::PayoutPage, unprinted)))")),
+    # A command whose standard output is the null device refuses before it stores a page.
+    wrong("app register stores its page with standard output on the null device", APP,
+          ("    output_kept(REGISTER_TO_NULL)?;\n", "")),
+    wrong("app payout-change stores its page with standard output on the null device", APP,
+          ("    output_kept(PAYOUT_CHANGE_TO_NULL)?;\n", "")),
     wrong("app register opens the page for the default lifetime", APP,
           ("        command.page_lifetime,\n        &secret_key,", "        DEFAULT_PAGE_LIFETIME,\n        &secret_key,")),
     wrong("app payout-change opens the page for the default lifetime", APP,
@@ -602,15 +648,23 @@ WRONG_VERSIONS = [
            "        | ReaderError::DatabaseStepTimedOut { .. } => AfterReaderStop::StayStopped,\n"
            "        ReaderError::Closed { .. }\n")),
     wrong("the reader stays stopped after its connection was closed", RUN,
-          ("        ReaderError::DatabaseStepTimedOut { .. }\n        | ReaderError::Closed { .. }\n        | ReaderError::Database(_) => AfterReaderStop::Restart,\n",
+          ("        ReaderError::DatabaseStepTimedOut { .. }\n        | ReaderError::Closed { .. }\n        | ReaderError::LockNotHeld { .. }\n        | ReaderError::Database(_) => AfterReaderStop::Restart,\n",
            "        ReaderError::Closed { .. } => AfterReaderStop::StayStopped,\n"
            "        ReaderError::DatabaseStepTimedOut { .. }\n"
+           "        | ReaderError::LockNotHeld { .. }\n"
+           "        | ReaderError::Database(_) => AfterReaderStop::Restart,\n")),
+    wrong("the reader stays stopped after its session lost the chain's lock", RUN,
+          ("        ReaderError::DatabaseStepTimedOut { .. }\n        | ReaderError::Closed { .. }\n        | ReaderError::LockNotHeld { .. }\n        | ReaderError::Database(_) => AfterReaderStop::Restart,\n",
+           "        ReaderError::LockNotHeld { .. } => AfterReaderStop::StayStopped,\n"
+           "        ReaderError::DatabaseStepTimedOut { .. }\n"
+           "        | ReaderError::Closed { .. }\n"
            "        | ReaderError::Database(_) => AfterReaderStop::Restart,\n")),
     wrong("the reader stays stopped after a database error", RUN,
-          ("        ReaderError::DatabaseStepTimedOut { .. }\n        | ReaderError::Closed { .. }\n        | ReaderError::Database(_) => AfterReaderStop::Restart,\n",
+          ("        ReaderError::DatabaseStepTimedOut { .. }\n        | ReaderError::Closed { .. }\n        | ReaderError::LockNotHeld { .. }\n        | ReaderError::Database(_) => AfterReaderStop::Restart,\n",
            "        ReaderError::Database(_) => AfterReaderStop::StayStopped,\n"
            "        ReaderError::DatabaseStepTimedOut { .. }\n"
-           "        | ReaderError::Closed { .. } => AfterReaderStop::Restart,\n")),
+           "        | ReaderError::Closed { .. }\n"
+           "        | ReaderError::LockNotHeld { .. } => AfterReaderStop::Restart,\n")),
     wrong("a reader that stays stopped starts again", RUN,
           ("                    \"the chain reader stays stopped until the engine is started again\"\n"
            "                );\n                return;",

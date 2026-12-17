@@ -15,7 +15,10 @@ change page that works after a newer payout change of its app, a used mark outsi
 transaction, a link without its `wallet_linked` message or a message without its link, a link
 route on the worker role, a send signed for a wallet other than the receiving user's current link,
 a send's transaction held open while the signer signs, a relink during a send answered with
-another code or with the signature, a body read past its limit, a secret in a log line, and so on. MUTANTS below lists them, each with what it gets wrong.
+another code or with the signature, a body read past its limit, a secret in a log line, a public
+route that takes no place among its 16, a page proof past its tenth attempt or with its count
+rolled back, a kept receiver check answered for another block, and so on. MUTANTS below lists
+them, each with what it gets wrong.
 `just check-api-mutants` runs this script, after tests/pages/mutate.js, which holds the wrong
 versions of the link page's and the payout page's scripts.
 
@@ -93,6 +96,7 @@ OPERATOR = "src/payout_page/operator.rs"
 LINK = "src/link_page/mod.rs"
 TRANSACTION = "src/transaction.rs"
 CHECKOUT_ROUTES = "src/checkout_page/mod.rs"
+PUBLIC = "src/public.rs"
 # The checkout page's own files sit outside the crate, at the workspace root.
 PAGE_DIR = "../../checkout-page/"
 PAGE_CHECKOUT = PAGE_DIR + "checkout.mjs"
@@ -143,7 +147,8 @@ EARLY_APP = ("        \"WITH early_app AS (INSERT INTO apps (id, name, payout_wa
 PROOF_TRANSACTION = "        .map_err(proof_refusal)?;\n\n    let mut tx = api.worker.begin().await?;"
 # The proof's mark: a page only while unused and unexpired.
 USE_PAGE = "WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \\\n         RETURNING"
-OPEN_PAGE = "WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()\","
+OPEN_PAGE = ("WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \\\n"
+             "             AND proof_attempts < $2\",")
 ERC1271_CHECK = "CallAnswer::Returned(bytes) if bytes[..] == ERC1271_MAGIC_WORD[..] => Ok(Proof::Contract),"
 VALIDATOR_CHECK = "CallAnswer::Returned(bytes) if bytes[..] == VALIDATOR_VALID => Ok(Proof::Undeployed),"
 VALIDATOR_BRANCH = ("            " + VALIDATOR_CHECK + "\n"
@@ -174,7 +179,10 @@ INSERT_APP = ('         FROM payout_pages WHERE token_hash = $1",\n'
 REFUSAL_OF_PROVIDERS = ("        ProofError::ProvidersDisagree | ProofError::ProviderUnavailable(_) => {\n"
                         "            Refusal::ProvidersUnavailable\n"
                         "        }\n")
-PAGE_LOOKUP = "    let (Db(app), registration, created_at, expires_at) = page.ok_or(Refusal::PageUnavailable)?;"
+# The end of the proof route's page lookup, where the page token is in scope and the row may be
+# missing.
+COUNT_ATTEMPT_END = "    open_row(page)\n}\n\n/// Gives back the proof attempt"
+PAGE_SECRET_LOGS = "payout_pages::no_reply_header_or_log_line_holds_a_page_secret"
 MESSAGE_BODY = "        MAX_MESSAGE_BODY_BYTES,\n"
 PROOF_BODY = "        MAX_PROOF_BODY_BYTES,\n"
 LIFETIME_BOUNDS = "(MIN_PAGE_LIFETIME..=MAX_PAGE_LIFETIME).contains(&lifetime)"
@@ -183,7 +191,8 @@ VALIDATOR_CODE = '"608060405234801561001057600080fd5b50604051610d65380380610d658
 # A link page's use in the proof's transaction, and its read in the message and proof routes.
 USE_LINK_PAGE = ("WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \\\n"
                  "         RETURNING user_id")
-OPEN_LINK_PAGE = "WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now()\","
+OPEN_LINK_PAGE = ("WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \\\n"
+                  "             AND proof_attempts < $3\",")
 # The link proof's transaction, which begins once the wallet proof has passed.
 LINK_WRITE = "    let mut tx = api.pool.begin(app).await?;\n    let linked = link("
 # The message route's read of its page.
@@ -373,6 +382,37 @@ MESSAGE_REPLY = "    Ok(Json(MessageReply {"
 PROOF_CALL = "    prove(&api.providers, &message, &signature)"
 PAYOUT_SIGN_IN = "    let message = sign_in_message(&api, &body.page, &page, address)?;\n"
 LINK_SIGN_IN = "    let message = sign_in_message(&api, app, &body.page, &page, address)?;\n"
+# A proof's count of its attempt, committed before the chain read, on each page.
+PAYOUT_COUNT = ("    let page = count_attempt(&mut tx, &body.page).await;\n"
+                "    let page = commit_or_roll_back(tx, page).await?;\n")
+PAYOUT_COUNT_DROPPED = "    let page = count_attempt(&mut tx, &body.page).await?;\n    tx.commit().await?;\n"
+LINK_COUNT = ("    let page = count_attempt(&mut tx, app, &body.page).await;\n"
+              "    let page = commit_or_roll_back(tx, page).await?;\n")
+LINK_COUNT_DROPPED = "    let page = count_attempt(&mut tx, app, &body.page).await?;\n    tx.commit().await?;\n"
+# The proof's last transaction on each page, and its give-back of the attempt after a fault.
+PAYOUT_USED = "    let used = commit_or_roll_back(tx, used).await;\n"
+PAYOUT_GIVE_BACK = ("    if matches!(used, Err(Refusal::Internal)) {\n"
+                    "        give_back_attempt(&api, &body.page).await;\n")
+LINK_LINKED = "    let linked = commit_or_roll_back(tx, linked).await;\n"
+LINK_GIVE_BACK = ("    if matches!(linked, Err(Refusal::Internal)) {\n"
+                  "        give_back_attempt(&api, app, &body.page).await;\n")
+# The count's condition in each page's `count_attempt`.
+PAYOUT_COUNT_WHERE = ("         WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now() \\\n"
+                      "             AND proof_attempts < $2 \\\n")
+LINK_COUNT_WHERE = ("         WHERE token_hash = $1 AND app_id = $2 AND used_at IS NULL AND expires_at > now() \\\n"
+                    "             AND proof_attempts < $3 \\\n")
+# The tests of the proof attempts.
+PAYOUT_ATTEMPTS = "payout_pages::a_page_takes_ten_proofs_and_answers_the_eleventh_as_an_expired_page"
+PAYOUT_LAST_ATTEMPT = "payout_pages::two_proofs_at_one_moment_never_both_take_the_last_attempt"
+PAYOUT_GIVEN_BACK = "payout_pages::a_fault_of_the_engine_gives_the_proof_attempt_back"
+LINK_ATTEMPTS = "link_pages::a_link_page_takes_ten_proofs_and_answers_the_eleventh_as_an_expired_page"
+LINK_LAST_ATTEMPT = "link_pages::two_proofs_of_a_link_page_at_one_moment_never_both_take_the_last_attempt"
+LINK_GIVEN_BACK = "link_pages::a_fault_of_the_engine_gives_the_link_pages_proof_attempt_back"
+NO_LIVE_PAGE = "payout_pages::a_proof_without_a_live_page_reaches_no_provider_and_keeps_no_connection"
+# The tests of the public routes' limit and of the kept receiver checks.
+PUBLIC_LIMIT = "public_routes::a_public_request_past_the_last_place_is_refused_at_once_until_a_place_frees"
+ONE_CHECK_PER_BLOCK = "checkout_page::routes::a_receiver_check_is_signed_once_per_order_and_block"
+KEPT_CHECKS_BOUND = "checkout_page::tests::the_kept_receiver_checks_are_bounded_and_the_oldest_goes_first"
 
 # The bounds written out in tests/api/bounds.rs.
 BODY_BOUNDS = "bounds::a_payout_page_route_reads_exactly_1024_or_65536_bytes"
@@ -1278,14 +1318,14 @@ MUTANTS = [Mutant(*m) for m in [
     ("the page mark ignores which page", PAGE, USE_PAGE, USE_PAGE.replace("WHERE token_hash = $1 AND", "WHERE (token_hash = $1 OR true) AND")),
     ("the page lookup ignores which page", PAGE, OPEN_PAGE, OPEN_PAGE.replace("WHERE token_hash = $1 AND", "WHERE (token_hash = $1 OR true) AND")),
     ("a refused wallet leaves the page used", PAGE,
-     "    let (app, registration) = commit_or_roll_back(tx, used).await?;",
-     "    let (app, registration) = match used {\n"
+     PAYOUT_USED,
+     "    let used = match used {\n"
      "        Err(Refusal::PayoutWalletRefused) => {\n"
      "            tx.commit().await?;\n"
-     "            return Err(Refusal::PayoutWalletRefused);\n"
+     "            Err(Refusal::PayoutWalletRefused)\n"
      "        }\n"
-     "        used => commit_or_roll_back(tx, used).await?,\n"
-     "    };"),
+     "        used => commit_or_roll_back(tx, used).await,\n"
+     "    };\n"),
     ("a refusal of two disagreeing providers is wallet_not_proven", PAGE, REFUSAL_OF_PROVIDERS,
      "        ProofError::ProvidersDisagree => Refusal::WalletNotProven,\n"
      "        ProofError::ProviderUnavailable(_) => Refusal::ProvidersUnavailable,\n"),
@@ -1385,8 +1425,9 @@ MUTANTS = [Mutant(*m) for m in [
     ("the page policy lets any source in", PAGE, "default-src 'none';", "default-src *;"),
     ("the page may connect anywhere", PAGE, "connect-src 'self';", "connect-src *;"),
     ("the page sends its address as referrer", PAGE, '(REFERRER_POLICY, "no-referrer"),', '(REFERRER_POLICY, "origin"),'),
-    ("the page token logged when no page has it", PAGE, PAGE_LOOKUP,
-     "    if page.is_none() {\n        tracing::warn!(page = %token, \"no payout page has this token\");\n    }\n" + PAGE_LOOKUP),
+    ("the page token logged when no page has it", PAGE, COUNT_ATTEMPT_END,
+     "    if page.is_none() {\n        tracing::warn!(page = %token, \"no payout page has this token\");\n    }\n"
+     + COUNT_ATTEMPT_END, (PAGE_SECRET_LOGS,)),
     # The bodies of the payout page routes.
     ("the message route reads up to the proof route's bound", PAGE, MESSAGE_BODY, PROOF_BODY),
     ("the proof route reads one byte more than its bound", PAGE, PROOF_BODY, "        MAX_PROOF_BODY_BYTES + 1,\n"),
@@ -1629,21 +1670,27 @@ MUTANTS = [Mutant(*m) for m in [
     ("a payout page message refused before its read's transaction ends", PAGE,
      PAYOUT_READ + PAYOUT_SIGN_IN + MESSAGE_REPLY, PAYOUT_READ_DROPPED + PAYOUT_SIGN_IN + MESSAGE_REPLY,
      (PAGE_ROUTES,)),
-    ("a payout page proof refused before its read's transaction ends", PAGE,
-     PAYOUT_READ + PAYOUT_SIGN_IN + PROOF_CALL, PAYOUT_READ_DROPPED + PAYOUT_SIGN_IN + PROOF_CALL,
+    ("a payout page proof refused before its count's transaction ends", PAGE,
+     PAYOUT_COUNT + PAYOUT_SIGN_IN + PROOF_CALL, PAYOUT_COUNT_DROPPED + PAYOUT_SIGN_IN + PROOF_CALL,
      (PAGE_ROUTES,)),
     ("a payout page proof refused before its write's transaction ends", PAGE,
-     "    let (app, registration) = commit_or_roll_back(tx, used).await?;\n",
-     "    let (app, registration) = used?;\n    tx.commit().await?;\n", (PAGE_ROUTES,)),
+     PAYOUT_USED,
+     "    let used = match used {\n"
+     "        Ok(used) => tx.commit().await.map(|()| used).map_err(Refusal::from),\n"
+     "        Err(refusal) => Err(refusal),\n"
+     "    };\n", (PAGE_ROUTES,)),
     ("a link page message refused before its read's transaction ends", LINK,
      LINK_READ_ENDED + LINK_SIGN_IN + MESSAGE_REPLY, LINK_READ_DROPPED + LINK_SIGN_IN + MESSAGE_REPLY,
      (PAGE_ROUTES,)),
-    ("a link page proof refused before its read's transaction ends", LINK,
-     LINK_READ_ENDED + LINK_SIGN_IN + PROOF_CALL, LINK_READ_DROPPED + LINK_SIGN_IN + PROOF_CALL,
+    ("a link page proof refused before its count's transaction ends", LINK,
+     LINK_COUNT + LINK_SIGN_IN + PROOF_CALL, LINK_COUNT_DROPPED + LINK_SIGN_IN + PROOF_CALL,
      (PAGE_ROUTES,)),
     ("a link page proof refused before its write's transaction ends", LINK,
-     "    commit_or_roll_back(tx, linked).await?;\n", "    linked?;\n    tx.commit().await?;\n",
-     (PAGE_ROUTES,)),
+     LINK_LINKED,
+     "    let linked = match linked {\n"
+     "        Ok(()) => tx.commit().await.map_err(Refusal::from),\n"
+     "        Err(refusal) => Err(refusal),\n"
+     "    };\n", (PAGE_ROUTES,)),
     ("a link page open refused before its transaction ends", LINK,
      "    let (token, expires_at) = commit_or_roll_back(tx, opened).await?;\n",
      "    let (token, expires_at) = opened?;\n    tx.commit().await?;\n", (API_KEY_ROUTES,)),
@@ -2484,6 +2531,91 @@ MUTANTS = [Mutant(*m) for m in [
      "    button(BASE_ACCOUNT_NAME, () => baseAccount({ appName: APP_NAME, chainId })),",
      "    button(BASE_ACCOUNT_NAME, ((early) => () => early)(baseAccount({ appName: APP_NAME, chainId }))),",
      (BASE_ACCOUNT_LINK,)),
+    # The public routes' share of the engine: each public route takes a place before it reads the
+    # database or a node provider, at most 16 places, and a refusal for a full engine names when
+    # to send again.
+    ("the checkout page's order route takes no place", CHECKOUT_ROUTES,
+     "    let _place = api.public.admit()?;\n    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let row:",
+     "    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let row:",
+     (PUBLIC_LIMIT,)),
+    ("the checkout page's receiver route takes no place", CHECKOUT_ROUTES,
+     "    let _place = api.public.admit()?;\n    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let read:",
+     "    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let read:",
+     (PUBLIC_LIMIT,)),
+    ("the payout page's message route takes no place", PAGE,
+     "    let _place = api.public.admit()?;\n    let mut tx = api.worker.begin().await?;\n    let page = open_page(",
+     "    let mut tx = api.worker.begin().await?;\n    let page = open_page(", (PUBLIC_LIMIT,)),
+    ("the payout page's proof route takes no place", PAGE,
+     "    let _place = api.public.admit()?;\n    let mut tx = api.worker.begin().await?;\n    let page = count_attempt(",
+     "    let mut tx = api.worker.begin().await?;\n    let page = count_attempt(", (PUBLIC_LIMIT,)),
+    ("the link page's message route takes no place", LINK,
+     "    let _place = api.public.admit()?;\n    let mut tx = api.pool.begin(app).await?;\n    let page = open_page(",
+     "    let mut tx = api.pool.begin(app).await?;\n    let page = open_page(", (PUBLIC_LIMIT,)),
+    ("the link page's proof route takes no place", LINK,
+     "    let _place = api.public.admit()?;\n    let mut tx = api.pool.begin(app).await?;\n    let page = count_attempt(",
+     "    let mut tx = api.pool.begin(app).await?;\n    let page = count_attempt(", (PUBLIC_LIMIT,)),
+    ("seventeen public requests at once", PUBLIC,
+     "pub const MAX_PUBLIC_REQUESTS: usize = 16;", "pub const MAX_PUBLIC_REQUESTS: usize = 17;",
+     (PUBLIC_LIMIT,)),
+    ("fifteen public requests at once", PUBLIC,
+     "pub const MAX_PUBLIC_REQUESTS: usize = 16;", "pub const MAX_PUBLIC_REQUESTS: usize = 15;",
+     (PUBLIC_LIMIT,)),
+    ("the busy refusal names no time to send again", REFUSAL,
+     "        if busy {\n", "        if busy && false {\n", (PUBLIC_LIMIT,)),
+    # One receiver check per order and block: the route answers a kept check only for the same
+    # time, and keeps what it signs.
+    ("a kept receiver check answers for a later block", CHECKOUT_ROUTES,
+     "            .and_then(|(signed_for, signature)| (*signed_for == checked_for).then_some(*signature))",
+     "            .and_then(|(signed_for, signature)| {\n"
+     "                (signed_for.receiver == checked_for.receiver\n"
+     "                    && signed_for.contract == checked_for.contract)\n"
+     "                    .then_some(*signature)\n"
+     "            })",
+     (ONE_CHECK_PER_BLOCK,)),
+    ("the receiver route keeps no check", CHECKOUT_ROUTES,
+     "            api.receiver_checks.keep(id, checked_for, signature);\n", "", (ONE_CHECK_PER_BLOCK,)),
+    ("a kept receiver check answers for a replaced receiver", CHECKOUT_ROUTES,
+     "    if !current {\n        return Ok(Json(ReceiverAnswer {",
+     "    if !current\n"
+     "        && api.receiver_checks.0.lock().map_or(true, |kept| !kept.checks.contains_key(&id))\n"
+     "    {\n        return Ok(Json(ReceiverAnswer {",
+     (ONE_CHECK_PER_BLOCK,)),
+    # Ten proofs per page, counted in the page's row before the chain read, and given back only
+    # after a fault of the engine.
+    ("eleven proofs per page", PAGE,
+     "pub const MAX_PROOF_ATTEMPTS: i16 = 10;", "pub const MAX_PROOF_ATTEMPTS: i16 = 11;",
+     (PAYOUT_ATTEMPTS, LINK_ATTEMPTS)),
+    ("a payout page proof past the last attempt", PAGE,
+     PAYOUT_COUNT_WHERE, PAYOUT_COUNT_WHERE.replace("\n             AND proof_attempts < $2 \\", ""),
+     (PAYOUT_ATTEMPTS, PAYOUT_LAST_ATTEMPT)),
+    ("a payout page message past the last attempt", PAGE,
+     OPEN_PAGE, OPEN_PAGE.replace(" \\\n             AND proof_attempts < $2", ""), (PAYOUT_ATTEMPTS,)),
+    ("a used payout page's proof counted and read on the chain", PAGE,
+     PAYOUT_COUNT_WHERE, PAYOUT_COUNT_WHERE.replace(" AND used_at IS NULL", ""), (NO_LIVE_PAGE,)),
+    ("an expired payout page's proof counted and read on the chain", PAGE,
+     PAYOUT_COUNT_WHERE, PAYOUT_COUNT_WHERE.replace(" AND expires_at > now()", ""), (NO_LIVE_PAGE,)),
+    ("a payout page's count rolled back", PAGE,
+     PAYOUT_COUNT, PAYOUT_COUNT.replace("commit_or_roll_back(tx, page)", "roll_back(tx, page)"),
+     (PAYOUT_ATTEMPTS,)),
+    ("a payout page's attempt kept after a fault of the engine", PAGE,
+     PAYOUT_GIVE_BACK, PAYOUT_GIVE_BACK.replace("Err(Refusal::Internal))", "Err(Refusal::Internal)) && false"),
+     (PAYOUT_GIVEN_BACK,)),
+    ("a link page proof past the last attempt", LINK,
+     LINK_COUNT_WHERE, LINK_COUNT_WHERE.replace("\n             AND proof_attempts < $3 \\", ""),
+     (LINK_ATTEMPTS, LINK_LAST_ATTEMPT)),
+    ("a link page message past the last attempt", LINK,
+     OPEN_LINK_PAGE, OPEN_LINK_PAGE.replace(" \\\n             AND proof_attempts < $3", ""), (LINK_ATTEMPTS,)),
+    ("a link page's count rolled back", LINK,
+     LINK_COUNT, LINK_COUNT.replace("commit_or_roll_back(tx, page)", "roll_back(tx, page)"),
+     (LINK_ATTEMPTS,)),
+    ("the one refusal of a page a proof cannot use leaves out the page that took its proofs", REFUSAL,
+     "        \"this page does not exist, was used, expired, or took its {MAX_PROOF_ATTEMPTS} proofs; \\\n"
+     "         ask {ask} for a new one\"",
+     "        \"this page does not exist, was used, or expired; ask {ask} for a new one\"",
+     (PAYOUT_ATTEMPTS, LINK_ATTEMPTS)),
+    ("a link page's attempt kept after a fault of the engine", LINK,
+     LINK_GIVE_BACK, LINK_GIVE_BACK.replace("Err(Refusal::Internal))", "Err(Refusal::Internal)) && false"),
+     (LINK_GIVEN_BACK,)),
     ("Base Account's SDK with its telemetry on", PAGE_WALLETS,
      "preference: { telemetry: false }", "preference: { telemetry: true }",
      (BASE_ACCOUNT_BATCH, BASE_ACCOUNT_LINK)),
