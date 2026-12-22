@@ -27,7 +27,7 @@ pub mod proxy;
 use std::env;
 use std::time::Duration;
 
-use alloy_primitives::{Address, B256, address};
+use alloy_primitives::{Address, address};
 use alloy_signer_local::PrivateKeySigner;
 use honist_db::{AppId, Db};
 use honist_dispatch::{WebhookSecretKey, new_webhook_secret};
@@ -51,7 +51,7 @@ pub const USDC: Address = address!("036CbD53842c5426634e7929541eC2318f3dCF7e");
 /// The superuser address of a throwaway Postgres 18, as `just db-up` exports it.
 const DATABASE_URL_VAR: &str = "HONIST_TEST_DATABASE_URL";
 pub const ROLES_SQL: &str = include_str!("../../../../honist-db/roles.sql");
-const OWNER_ROLE: &str = "honist_owner";
+pub const OWNER_ROLE: &str = "honist_owner";
 /// The three roles `roles.sql` makes.
 pub const ENGINE_ROLES: [&str; 3] = [OWNER_ROLE, honist_db::HTTP_ROLE, honist_db::WORKER_ROLE];
 /// The start of the name of every database a deployment makes.
@@ -548,11 +548,11 @@ impl Deployment {
         (engine, address)
     }
 
-    /// Runs `honist contract add` of `contract` with `code_hash` to its end, checks its output for
-    /// markers, and returns whether it succeeded. A command that failed writes its output on
-    /// standard error, so a test that did not expect the failure shows why it came.
-    pub async fn add_contract(&self, contract: &Contract, code_hash: B256) -> bool {
-        let args = Self::add_args(contract, code_hash);
+    /// Runs `honist contract add` of `contract` to its end, checks its output for markers, and
+    /// returns whether it succeeded. A command that failed writes its output on standard error, so
+    /// a test that did not expect the failure shows why it came.
+    pub async fn add_contract(&self, contract: &Contract) -> bool {
+        let args = Self::add_args(contract);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (status, engine) = run_to_end(&args, &self.env).await;
         self.markers.assert_absent(&engine);
@@ -670,8 +670,8 @@ impl Deployment {
             .collect()
     }
 
-    /// The `contract add` arguments of `contract`, with `code_hash` as its code hash.
-    pub fn add_args(contract: &Contract, code_hash: B256) -> Vec<String> {
+    /// The `contract add` arguments of `contract`.
+    pub fn add_args(contract: &Contract) -> Vec<String> {
         vec![
             "contract".to_owned(),
             "add".to_owned(),
@@ -681,8 +681,6 @@ impl Deployment {
             contract.signer.to_string(),
             "--deployed-block".to_owned(),
             contract.deployed.to_string(),
-            "--code-hash".to_owned(),
-            code_hash.to_string(),
         ]
     }
 

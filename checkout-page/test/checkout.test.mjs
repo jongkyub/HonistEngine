@@ -1324,7 +1324,7 @@ const window = { end: CHECKED_AT + 120n, blockTime: BLOCK_TIME, readAt: READ_AT 
 /** The clocks `monotonic` and `wall` milliseconds after READ_AT. */
 const after = (monotonic, wall = monotonic) => ({ monotonic: READ_AT.monotonic + monotonic, wall: READ_AT.wall + wall });
 const TIME_UP =
-  "The time to confirm this payment has run out: a confirmation now fails on chain and costs the network fee. Reject the request in your wallet, then reload this page to pay.";
+  "Do not confirm this payment now. A confirmation may fail on chain and cost the network fee. Reject the request in your wallet, then reload this page to pay.";
 
 test("the time to confirm ends at the earlier of the check's end and the order's deadline less its pay cutoff", () => {
   // The check's end is CHECKED_AT + 120 = BLOCK_TIME + 110.

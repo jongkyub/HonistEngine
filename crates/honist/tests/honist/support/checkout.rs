@@ -1,7 +1,8 @@
-//! The real checkout contract, `contracts/src/Checkout.sol`, and the token the Foundry tests pay
-//! with, `MockERC20Permit` in `contracts/test/utils/Tokens.sol`, whose runtime code the tests place
-//! at the fixed USDC address. `forge build` compiles both once per test process, into a folder of
-//! that process's own.
+//! The real checkout contract, `contracts/src/Checkout.sol`; `ImpostorCheckout` in
+//! `contracts/test/utils/Impostor.sol`, which answers every check as the real one does and has other
+//! code; and the token the Foundry tests pay with, `MockERC20Permit` in
+//! `contracts/test/utils/Tokens.sol`, whose runtime code the tests place at the fixed USDC address.
+//! `forge build` compiles the three once per test process, into a folder of that process's own.
 
 use std::path::Path;
 use std::process::Command;
@@ -37,7 +38,9 @@ pub mod abi {
 const CONTRACTS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts");
 const CHECKOUT_SOURCE: &str = "src/Checkout.sol";
 const TOKEN_SOURCE: &str = "test/utils/Tokens.sol";
+const IMPOSTOR_SOURCE: &str = "test/utils/Impostor.sol";
 const CHECKOUT_ARTIFACT: &str = "Checkout.sol/Checkout.json";
+const IMPOSTOR_ARTIFACT: &str = "Impostor.sol/ImpostorCheckout.json";
 const TOKEN_ARTIFACT: &str = "Tokens.sol/MockERC20Permit.json";
 
 /// Runtime code that answers every call with the word 18: PUSH1 18, PUSH0, MSTORE, PUSH1 32,
@@ -46,6 +49,7 @@ pub const EIGHTEEN_DECIMALS_CODE: [u8; 8] = [0x60, 0x12, 0x5f, 0x52, 0x60, 0x20,
 
 struct InitCode {
     checkout: Vec<u8>,
+    impostor: Vec<u8>,
     token: Vec<u8>,
 }
 
@@ -61,7 +65,7 @@ fn init_code() -> &'static InitCode {
             .arg(build.join("out"))
             .arg("--cache-path")
             .arg(build.join("cache"))
-            .args([CHECKOUT_SOURCE, TOKEN_SOURCE])
+            .args([CHECKOUT_SOURCE, IMPOSTOR_SOURCE, TOKEN_SOURCE])
             .output()
             .expect("run forge (Foundry 1.10.1 on PATH)");
         assert!(
@@ -79,6 +83,7 @@ fn init_code() -> &'static InitCode {
         };
         let init_code = InitCode {
             checkout: read(CHECKOUT_ARTIFACT),
+            impostor: read(IMPOSTOR_ARTIFACT),
             token: read(TOKEN_ARTIFACT),
         };
         std::fs::remove_dir_all(&build).expect("remove the build folder");
@@ -92,13 +97,39 @@ pub struct Contract {
     pub address: Address,
     pub signer: Address,
     pub deployed: u64,
-    /// `keccak256` of its runtime code, as `contract add` takes it.
+    /// `keccak256` of its runtime code, read from the chain.
     pub code_hash: B256,
 }
 
 /// Deploys `Checkout.sol` with `signer` as its `SIGNER`.
 pub async fn deploy_checkout(anvil: &Anvil, signer: Address) -> Contract {
-    let mut init = init_code().checkout.clone();
+    deploy(anvil, &init_code().checkout, signer).await
+}
+
+/// `contract` as a row whose stored code hash is the one the engine computes for its chain,
+/// address, and signer, as `contract add` stores it: the start compares the stored hash with that
+/// one before any other check.
+pub fn with_expected_code_hash(contract: Contract) -> Contract {
+    let code_hash = CheckoutDeployment {
+        chain_id: CHAIN,
+        contract: contract.address,
+        signer: contract.signer,
+    }
+    .expected_code_hash()
+    .expect("expected code hash");
+    Contract {
+        code_hash,
+        ..contract
+    }
+}
+
+/// Deploys `ImpostorCheckout` with `signer` as its `SIGNER`.
+pub async fn deploy_impostor(anvil: &Anvil, signer: Address) -> Contract {
+    deploy(anvil, &init_code().impostor, signer).await
+}
+
+async fn deploy(anvil: &Anvil, init_code: &[u8], signer: Address) -> Contract {
+    let mut init = init_code.to_vec();
     init.extend(signer.abi_encode());
     let (address, deployed) = anvil.deploy(&init).await;
     let code = anvil.code(address).await;

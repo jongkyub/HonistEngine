@@ -180,7 +180,7 @@ async fn the_five_points_of_v1_hold_on_a_local_chain() {
     deployment.set("ORDER_TTL", &ORDER_TTL_SECONDS.to_string());
     let contract = deployment.contract;
     assert!(
-        deployment.add_contract(&contract, contract.code_hash).await,
+        deployment.add_contract(&contract).await,
         "honist contract add refused the checkout contract deployed in block {}",
         contract.deployed
     );

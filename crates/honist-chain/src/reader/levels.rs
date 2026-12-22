@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use alloy_primitives::{Address, B256};
 use honist_checkout::OrderId;
 
-use super::{ChainReader, ReaderError, Stop, lower};
+use super::{Batch, ChainReader, ReaderError, Stop, lower};
 use crate::alert::{Alert, Level, Step, Waited, raise};
 use crate::facts::BlockFacts;
 use crate::provider::{CallAnswer, Levels, Pair, ProviderName, Refetch, window_count};
@@ -33,13 +33,20 @@ enum Held {
 }
 
 /// Whether the second fetch of one poll takes one more order, whose range needs `needs` windows,
-/// after `orders` orders whose ranges need `windows` windows in all. The first order of a poll is
-/// always taken, so an order whose range alone needs more than `MAX_REFETCH_WINDOWS_PER_POLL`
-/// windows is fetched in a poll of its own.
-fn takes(orders: usize, windows: u64, needs: u64) -> bool {
+/// after `orders` orders whose ranges need `windows` windows in all, with the expiry step's batch
+/// of `batch`. The windows stay within the lower of `MAX_REFETCH_WINDOWS_PER_POLL` and that batch.
+/// The first order of a poll is always taken, so an order whose range alone needs more windows is
+/// fetched in a poll of its own.
+fn takes(orders: usize, windows: u64, needs: u64, batch: u64) -> bool {
     orders == 0
         || (orders < MAX_REFETCH_ORDERS_PER_POLL
-            && windows.saturating_add(needs) <= MAX_REFETCH_WINDOWS_PER_POLL)
+            && windows.saturating_add(needs) <= MAX_REFETCH_WINDOWS_PER_POLL.min(batch))
+}
+
+/// The most orders a step at the `safe` or the `finalized` level reads in this poll: the lower of
+/// `MAX_ORDERS_PER_STEP` and the step's `batch`, as each order takes one request of a batch.
+fn order_limit(batch: &Batch) -> u32 {
+    u32::try_from(batch.get()).map_or(MAX_ORDERS_PER_STEP, |batch| batch.min(MAX_ORDERS_PER_STEP))
 }
 
 impl ChainReader {
@@ -135,15 +142,16 @@ impl ChainReader {
             alerts.iter().for_each(raise);
         }
         let after = self.expiry_from;
+        let due_limit = order_limit(&self.batches.expiry);
         let due = self
             .step(Waited::Step(Step::Expiry), async |conn| {
-                store::waiting_orders(conn, chain, safe.time, after, limit).await
+                store::waiting_orders(conn, chain, safe.time, after, i64::from(due_limit)).await
             })
             .await?;
         if due.is_empty() {
             self.expiry_from = EXPIRY_START;
         } else if matches!(held, Held::Both(_)) {
-            self.expire(safe, &due, contracts).await?;
+            self.expire(safe, &due, due_limit, contracts).await?;
         }
         if let Held::Both(retired) = held {
             self.retire(safe, &rows, retired).await?;
@@ -301,15 +309,16 @@ impl ChainReader {
     /// live record of the order id from that contract exists, expires the order. A payer without
     /// such a record means the reader lacks a payment: the second fetch looks for it, and the order
     /// stays waiting unless the payment it stores pays it. The second fetch takes those orders in
-    /// turn, as [`takes`] allows. Each order's `paidBy` answers stand alone: an order with an
+    /// turn, as [`takes`] allows. `due` holds at most `limit` orders. Each order's `paidBy` answers stand alone: an order with an
     /// answer that failed or does not decode on either provider stays waiting in this poll, after
     /// the alert [`ChainReader::read_payer`] raises, and the other orders go on. The next poll goes
     /// on from the first order the second fetch left out; when it left none out, after the last
-    /// order of a full `due`, or from the first due order.
+    /// order of a `due` of `limit` orders, or from the first due order.
     async fn expire(
         &mut self,
         safe: SafeBlock,
         due: &[Waiting],
+        limit: u32,
         contracts: &Contracts,
     ) -> Result<(), Stop> {
         let chain = self.chain;
@@ -317,7 +326,10 @@ impl ChainReader {
             .iter()
             .map(|waiting| (waiting.contract, waiting.order))
             .collect();
-        let Some(payers) = self.both(|p| p.paid_by(&reads, safe.hash)).await else {
+        let Some(payers) = self
+            .batched(&self.batches.expiry, |p| p.paid_by(&reads, safe.hash))
+            .await
+        else {
             return Ok(());
         };
         let mut expiring = Vec::new();
@@ -395,7 +407,7 @@ impl ChainReader {
                 .checked_sub(1)
                 .map_or(self.expiry_from, |handled| due[handled].position()),
             None => match due.last() {
-                Some(last) if due.len() == MAX_ORDERS_PER_STEP as usize => last.position(),
+                Some(last) if due.len() == limit as usize => last.position(),
                 Some(_) | None => EXPIRY_START,
             },
         };
@@ -423,7 +435,7 @@ impl ChainReader {
                 .await?;
             let to = past.map_or(safe.number, |past| past.saturating_sub(1).min(safe.number));
             let needs = window_count(from, to);
-            if !takes(turn.len(), windows, needs) {
+            if !takes(turn.len(), windows, needs, self.batches.expiry.get()) {
                 break;
             }
             windows += needs;
@@ -454,7 +466,10 @@ impl ChainReader {
             return Ok(Vec::new());
         }
         let chain = self.chain;
-        let Some(answers) = self.both(|p| p.order_paid_blocks(reads)).await else {
+        let Some(answers) = self
+            .batched(&self.batches.expiry, |p| p.order_paid_blocks(reads))
+            .await
+        else {
             return Ok(Vec::new());
         };
         let mut wanted: BTreeMap<u64, B256> = BTreeMap::new();
@@ -481,7 +496,12 @@ impl ChainReader {
             .into_iter()
             .filter(|block| wanted.get(&block.number) == Some(&block.hash))
             .collect();
-        let Some(views) = self.both(|p| p.logs_of(matching.clone(), contracts)).await else {
+        let Some(views) = self
+            .batched(&self.batches.expiry, |p| {
+                p.logs_of(matching.clone(), contracts)
+            })
+            .await
+        else {
             return Ok(Vec::new());
         };
         let mut blocks = Vec::new();
@@ -511,15 +531,15 @@ impl ChainReader {
     /// the lowest stored blocks below it.
     async fn at_finalized(&mut self, finalized: u64) -> Result<(), Stop> {
         let chain = self.chain;
-        let limit = i64::from(MAX_ORDERS_PER_STEP);
+        let limit = order_limit(&self.batches.finality);
         let after = self.finality_from;
         let paid = self
             .step(Waited::Step(Step::Finality), async |conn| {
-                store::paid_orders(conn, chain, finalized, after, limit).await
+                store::paid_orders(conn, chain, finalized, after, i64::from(limit)).await
             })
             .await?;
         let next = match paid.last() {
-            Some(last) if paid.len() == MAX_ORDERS_PER_STEP as usize => last.position,
+            Some(last) if paid.len() == limit as usize => last.position,
             Some(_) | None => CHECK_START,
         };
         let prunable = self
@@ -548,7 +568,10 @@ impl ChainReader {
             self.finality_from = next;
             return Ok(());
         }
-        let Some(read) = self.both(|p| p.hashes(&numbers)).await else {
+        let Some(read) = self
+            .batched(&self.batches.finality, |p| p.hashes(&numbers))
+            .await
+        else {
             return Ok(());
         };
         let mut returned = BTreeMap::new();
@@ -623,13 +646,31 @@ mod tests {
     fn the_second_fetch_of_a_poll_takes_orders_within_both_caps() {
         let all = MAX_REFETCH_WINDOWS_PER_POLL;
         let last = MAX_REFETCH_ORDERS_PER_POLL - 1;
-        assert!(takes(0, 0, 1));
-        assert!(takes(0, 0, all + 1));
-        assert!(takes(1, all - 1, 1));
-        assert!(!takes(1, all - 1, 2));
-        assert!(!takes(1, all, 1));
-        assert!(takes(last, 0, 1));
-        assert!(!takes(MAX_REFETCH_ORDERS_PER_POLL, 0, 1));
-        assert!(!takes(1, u64::MAX, 1));
+        assert!(takes(0, 0, 1, all));
+        assert!(takes(0, 0, all + 1, all));
+        assert!(takes(1, all - 1, 1, all));
+        assert!(!takes(1, all - 1, 2, all));
+        assert!(!takes(1, all, 1, all));
+        assert!(takes(last, 0, 1, all));
+        assert!(!takes(MAX_REFETCH_ORDERS_PER_POLL, 0, 1, all));
+        assert!(!takes(1, u64::MAX, 1, all));
+    }
+
+    /// A smaller batch caps the windows of the second fetch as `MAX_REFETCH_WINDOWS_PER_POLL`
+    /// does, and the first order is still always taken.
+    #[test]
+    fn a_smaller_batch_caps_the_windows_of_the_second_fetch() {
+        let batch = 4;
+        assert!(takes(0, 0, batch + 1, batch));
+        assert!(takes(1, batch - 1, 1, batch));
+        assert!(!takes(1, batch - 1, 2, batch));
+        assert!(!takes(1, batch, 1, batch));
+        assert!(takes(1, 1, 1, MAX_REFETCH_WINDOWS_PER_POLL + 1));
+        assert!(!takes(
+            1,
+            MAX_REFETCH_WINDOWS_PER_POLL,
+            1,
+            MAX_REFETCH_WINDOWS_PER_POLL + 1
+        ));
     }
 }

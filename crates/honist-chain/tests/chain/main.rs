@@ -4,6 +4,7 @@
 //! and the justfile exports HONIST_TEST_DATABASE_URL, its superuser address. `anvil` (Foundry
 //! 1.10.1) must be on PATH.
 
+mod batch;
 mod bounds;
 mod catch_up;
 mod changed_rows;
@@ -40,4 +41,5 @@ mod same_answer;
 mod secrets;
 mod stall;
 mod start;
+mod step_batches;
 mod support;

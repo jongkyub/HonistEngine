@@ -294,3 +294,14 @@ test("a phone wallet the user says is not theirs ends the connection, sends noth
   await again.linking;
   assert.deepEqual(steps(page.calls), [`post ${MESSAGE_PATH}`, "wallet personal_sign", `post ${PROOF_PATH}`]);
 });
+
+test("a phone wallet that changes its account after the user confirmed the address gets no signature request, and the page posts no proof", async () => {
+  const { page, linking, yes } = await phoneConnected();
+  const namespace = page.phone.session.namespaces.eip155;
+  namespace.accounts = namespace.accounts.slice(1);
+  await yes.click();
+  await linking;
+  assert.deepEqual(steps(page.calls), [`post ${MESSAGE_PATH}`], "the page asked the phone or posted a proof");
+  assert.equal(page.status.textContent, "Not done: The phone wallet changed its account.");
+  assert.ok(page.buttons.every((button) => !button.disabled), "a button stays off after the refusal");
+});

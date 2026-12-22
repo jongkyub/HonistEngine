@@ -240,7 +240,7 @@ async fn a_payout_change_prints_a_working_page_and_logs_none() {
 
 /// Runs `payout-change` for `app_id` and returns the printed page's token, which it adds to the
 /// markers.
-async fn payout_change(deployment: &mut Deployment, app_id: &str) -> String {
+pub(crate) async fn payout_change(deployment: &mut Deployment, app_id: &str) -> String {
     let (status, change) = run_to_end(
         &["app", "payout-change", "--app-id", app_id],
         deployment.env(),

@@ -1,4 +1,4 @@
-check: check-rust check-contracts check-vectors check-pages check-checkout-page
+check: check-rust check-contracts check-runtime-code check-vectors check-pages check-checkout-page
 
 # Downloads the contracts' pinned dependencies and checks them against contracts/soldeer.lock.
 [working-directory: 'contracts']
@@ -128,6 +128,18 @@ check-contract-mutants:
 [working-directory: 'checkout-page']
 check-checkout-page:
     node --test test/*.test.mjs
+
+# Reruns contracts/script/runtime-code.sh into a file of its own and fails when its output differs
+# from contracts/src/Checkout.runtime.json, the code of Checkout.sol that the engine builds into its
+# binary and computes the expected code hash from. Needs Foundry and jq on PATH.
+[doc('Fails when a fresh build of Checkout.sol differs from contracts/src/Checkout.runtime.json')]
+check-runtime-code:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    copy=$(mktemp -d)
+    trap 'rm -rf "$copy"' EXIT
+    contracts/script/runtime-code.sh "$copy/Checkout.runtime.json"
+    diff -u contracts/src/Checkout.runtime.json "$copy/Checkout.runtime.json"
 
 # Reruns test-vectors/generate.sh and fails when its output differs from test-vectors/checkout.json
 # or test-vectors/checkout-page.json. It runs on a copy, because generate.sh rewrites the files next

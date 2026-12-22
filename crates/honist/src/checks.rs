@@ -4,7 +4,7 @@
 //! never checked, so no setting skips a check.
 
 use std::fmt;
-
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256, address};
@@ -17,8 +17,8 @@ use honist_checkout::{
 };
 use honist_db::{AppId, Db, HTTP_ROLE, MIGRATOR, WORKER_ROLE, WorkerPool};
 use honist_dispatch::{SealedSecret, WebhookSecretKey, open_webhook_secret};
-use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgConnection, PgPool};
 use url::Url;
 use uuid::Uuid;
 
@@ -80,6 +80,7 @@ pub enum Check {
     DatabaseRoles,
     DatabaseIsolation,
     HttpTimeOuts,
+    DurableCommit,
     Schema,
     Token,
     TokenDecimals,
@@ -93,6 +94,7 @@ pub enum Check {
     ContractDeployedBlock,
     SigningKey,
     WebhookKey,
+    LogWindow,
     PayoutPage,
     Output,
     Listen,
@@ -111,6 +113,7 @@ impl Check {
             Self::DatabaseRoles => "database_roles",
             Self::DatabaseIsolation => "database_isolation",
             Self::HttpTimeOuts => "http_time_outs",
+            Self::DurableCommit => "durable_commit",
             Self::Schema => "schema",
             Self::Token => "token",
             Self::TokenDecimals => "token_decimals",
@@ -124,6 +127,7 @@ impl Check {
             Self::ContractDeployedBlock => "contract_deployed_block",
             Self::SigningKey => "signing_key",
             Self::WebhookKey => "webhook_key",
+            Self::LogWindow => "log_window",
             Self::PayoutPage => "payout_page",
             Self::Output => "output",
             Self::Listen => "listen",
@@ -148,7 +152,7 @@ impl Refusal {
 
     /// Logs the refusal as the last event of a command that stops.
     pub fn log(&self, what: &str) {
-        tracing::error!(check = self.check.as_str(), reason = %self.reason, "{what}");
+        tracing::error!(check = self.check.as_str(), reason = self.reason, "{what}");
     }
 }
 
@@ -212,6 +216,18 @@ pub async fn providers(
         }
     }
     Ok((endpoints, proof_providers, providers))
+}
+
+/// Each node provider answers one `eth_getLogs` request over `REFETCH_WINDOW_BLOCKS` blocks up to
+/// its newest block. The chain reader's second fetch, which looks for a payment that both
+/// providers' first log answers lacked, asks in windows of that many blocks, so a provider that
+/// refuses such a range would fail that fetch only on the day it is needed. The reason names the
+/// provider, never its address.
+pub async fn log_window(providers: &Providers) -> Result<(), Refusal> {
+    providers
+        .log_windows()
+        .await
+        .map_err(|failed| Refusal::new(Check::LogWindow, failed))
 }
 
 /// WalletConnect's file and project ID, once the engine has read the file at `settings.file` and
@@ -308,6 +324,31 @@ pub async fn http_time_outs(pool: &PgPool, role: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Why a new connection is not handed out: it reads another value of `DURABLE_COMMIT`'s setting,
+/// or the statement that reads the setting back failed.
+enum NotDurable {
+    /// The reason names the role and the value the connection read.
+    Off(String),
+    Unread(sqlx::Error),
+}
+
+/// `DURABLE_COMMIT` is in force on `conn`, a new connection of `role`: a server or a connection
+/// pooler that drops a session's startup settings, or a session that sets it again, fails here.
+async fn durable_commit(conn: &mut PgConnection, role: &str) -> Result<(), NotDurable> {
+    let (setting, expected) = DURABLE_COMMIT;
+    let value: String = sqlx::query_scalar("SELECT current_setting($1)")
+        .bind(setting)
+        .fetch_one(conn)
+        .await
+        .map_err(NotDurable::Unread)?;
+    if value != expected {
+        return Err(NotDurable::Off(format!(
+            "{setting} of a new {role} connection is {value}, and the engine sets {expected}"
+        )));
+    }
+    Ok(())
+}
+
 /// `DATABASE_URL_HTTP` and `DATABASE_URL_WORKER` reach one database of one server, so the orders
 /// the API stores are the orders the chain reader reads. The worker connection takes an advisory
 /// lock on a random key inside a transaction it keeps open, and the HTTP connection must then fail
@@ -349,16 +390,96 @@ pub async fn same_database(http: &PgPool, worker: &PgPool) -> Result<(), Refusal
     Ok(())
 }
 
-/// A pool of at most `size` connections for `role`, with one connection made now.
+/// `synchronous_commit` of every connection the engine opens: a commit returns once it is on disk,
+/// so a reply, an operator's output, or a message that tells of a change survives a crash of the
+/// database server.
+const DURABLE_COMMIT: (&str, &str) = ("synchronous_commit", "on");
+
+/// The reason of the newest new connection of one pool, while that connection read another value
+/// of `DURABLE_COMMIT`'s setting. A newer connection that reads `on`, or whose read-back statement
+/// fails, clears it.
+type NotDurableNote = Arc<Mutex<Option<String>>>;
+
+fn write_note(note: &NotDurableNote, reason: Option<String>) {
+    *note.lock().unwrap_or_else(PoisonError::into_inner) = reason;
+}
+
+/// The notes of the pools one command opens with [`connect`], one note per pool.
+#[derive(Default)]
+pub struct PoolNotes(Vec<NotDurableNote>);
+
+impl PoolNotes {
+    /// The refusal a command that stops logs for `refusal`: a refusal of `durable_commit` with a
+    /// pool's reason when that pool's note holds one, and `refusal` itself otherwise. A request
+    /// for a connection opens new connections until one reads `on`, which clears the note, or
+    /// until `DATABASE_CONNECT_TIMEOUT` fails the request. The steps of a command run one after
+    /// another. So a note holds a reason at a refusal only when the step that refuses waited on a
+    /// request that the pool failed because its new connections read another value.
+    pub fn explain(&self, refusal: Refusal) -> Refusal {
+        let reason = self
+            .0
+            .iter()
+            .find_map(|note| note.lock().unwrap_or_else(PoisonError::into_inner).clone());
+        match reason {
+            Some(reason) => Refusal::new(Check::DurableCommit, reason),
+            None => refusal,
+        }
+    }
+}
+
+/// A pool of at most `size` connections for `role`, with one connection made now. Every
+/// connection runs with `DURABLE_COMMIT` as a startup setting, after any the URL sets, so neither
+/// the URL nor a setting of the server, the database, or the role replaces it. Each connection the
+/// pool makes, now or while the engine serves, reads the setting back ([`durable_commit`]) before
+/// the pool hands it out. A connection that reads another value is closed and handed to no one,
+/// with an error log that names the role, and its reason goes into the pool's note in `notes`; a
+/// connection whose read-back statement fails is closed too, with an error log of that database
+/// error. The pool then tries a new one until `DATABASE_CONNECT_TIMEOUT`, and the request or step
+/// that waited for it fails.
 pub async fn connect(
     role: &str,
     url: &Hidden<PgConnectOptions>,
     size: u32,
+    notes: &mut PoolNotes,
 ) -> Result<PgPool, Refusal> {
+    let checked_role = role.to_owned();
+    let note = NotDurableNote::default();
+    notes.0.push(Arc::clone(&note));
     PgPoolOptions::new()
         .max_connections(size)
         .acquire_timeout(DATABASE_CONNECT_TIMEOUT)
-        .connect_with(url.0.clone())
+        .after_connect(move |conn, _| {
+            let role = checked_role.clone();
+            let note = Arc::clone(&note);
+            Box::pin(async move {
+                let reason = match durable_commit(conn, &role).await {
+                    Ok(()) => {
+                        write_note(&note, None);
+                        return Ok(());
+                    }
+                    Err(NotDurable::Unread(error)) => {
+                        tracing::error!(
+                            role,
+                            reason = statement_error(&error),
+                            "reading synchronous_commit of a new database connection failed; the \
+                             engine closes it and hands it to no request or step"
+                        );
+                        write_note(&note, None);
+                        return Err(error);
+                    }
+                    Err(NotDurable::Off(reason)) => reason,
+                };
+                tracing::error!(
+                    role,
+                    reason,
+                    "a new database connection does not commit durably; the engine closes it and \
+                     hands it to no request or step"
+                );
+                write_note(&note, Some(reason.clone()));
+                Err(sqlx::Error::Configuration(reason.into()))
+            })
+        })
+        .connect_with(url.0.clone().options([DURABLE_COMMIT]))
         .await
         .map_err(|error| {
             Refusal::new(
@@ -375,8 +496,9 @@ pub async fn connect(
 pub async fn command_worker(
     url: &Hidden<PgConnectOptions>,
     size: u32,
+    notes: &mut PoolNotes,
 ) -> Result<(PgPool, WorkerPool), Refusal> {
-    let worker = connect(WORKER_ROLE, url, size).await?;
+    let worker = connect(WORKER_ROLE, url, size, notes).await?;
     database_role(&worker, WORKER_ROLE).await?;
     let pool = WorkerPool::new(worker.clone())
         .await
@@ -591,6 +713,27 @@ pub struct ContractRow {
 }
 
 type ContractRowColumns = (i64, Db<Address>, Db<Address>, Db<B256>, bool);
+
+/// The code hash of this release's checkout contract for `row`'s chain, address, and signer,
+/// once `row` stores that same hash: a row whose stored hash differs, as only the database's
+/// owner could have written it, is refused before any other use of the row.
+pub fn stored_code_hash(row: &ContractRow) -> Result<B256, Refusal> {
+    let expected = row
+        .deployment
+        .expected_code_hash()
+        .map_err(|error| Refusal::new(Check::CheckoutContract, error))?;
+    if row.code_hash != expected {
+        return Err(Refusal::new(
+            Check::CheckoutContract,
+            format!(
+                "the row of {} stores the code hash {}, and the code of this release's checkout \
+                 contract there has {expected}",
+                row.deployment.contract, row.code_hash
+            ),
+        ));
+    }
+    Ok(expected)
+}
 
 /// The chain's row in use, or, when none is, the row most recently retired: the newest row that
 /// passed its checks.

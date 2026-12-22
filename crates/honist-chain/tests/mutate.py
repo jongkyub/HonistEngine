@@ -29,7 +29,10 @@ retired() answer read with bytes after its value, a failed or
 unreadable paidBy, header, search, or log answer of one order or block read as no payer, taken
 from the other provider, or stopping the others, a level that stands still without its alert, a
 provider whose null headers below its own newest block raise no alert, raise it at every poll, or
-are counted for the other provider, and more.
+are counted for the other provider, a batch that never halves after a refusal, never grows back, or
+goes to 0, a batch of 1 that reads only the stored tip, a step that shares the blocks' batch, a
+full read of a smaller batch that leaves the reader idle, a smaller batch that skips the rechecked
+blocks or due orders it did not ask for, a refused header taken for a null one, and more.
 WRONG_VERSIONS below lists them. EQUIVALENT_VERSIONS lists wrong versions that no test can tell
 from the reader, each with the reason; the script checks that their edits still apply and does
 not run them. `just check-chain-mutants` runs this script.
@@ -136,8 +139,10 @@ def equivalent(name: str, file: str, reason: str, *edits: tuple[str, str]) -> Eq
     return Equivalent(name, f"{CRATE}/src/{file}", list(edits), reason)
 
 
-TO_LINE = ("        let to = head.min(from.saturating_add(MAX_BLOCKS_PER_POLL - 1));\n"
-           "        let Some(views) = self.both(|p| p.blocks(from, to, contracts)).await else {\n")
+TO_LINE = ("        let to = last_block(from, count, head);\n"
+           "        let Some(views) = self\n"
+           "            .batched(&self.batches.blocks, |p| p.blocks(from, to, contracts))\n"
+           "            .await\n        else {\n")
 CHAIN_LOG_TAIL = "        transaction_hash,\n        log_index,\n    })"
 LOG_CHECK = ("    if block_hash != block.hash\n        || number != block.number\n        || log.removed\n"
              "        || !addresses.contains(&address)\n    {")
@@ -189,12 +194,14 @@ ROW_CHECK = ("                let rows = store::contracts(&mut tx, chain).await?
              f"                {ROW_COMPARE}"
              "                    tx.rollback().await?;\n                    return Ok(Written::RowsChanged);\n"
              "                }\n")
-BLOCKS_READ = "        let Some(views) = self.both(|p| p.blocks(from, to, contracts)).await else {\n"
+BLOCKS_READ = ("        let Some(views) = self\n"
+               "            .batched(&self.batches.blocks, |p| p.blocks(from, to, contracts))\n"
+               "            .await\n        else {\n")
 SAME_ROWS = "        self.checkouts == other.checkouts && self.tokens == other.tokens\n"
 RECORDED_EVENT = "AND event = $3::order_history_event \\\n"
 SAFE_LEVEL = "        safe: read.primary.safe.min(read.secondary.safe),\n"
 FINALIZED_LEVEL = "        finalized: read.primary.finalized.min(read.secondary.finalized),\n"
-DUE = "                store::waiting_orders(conn, chain, safe.time, after, limit).await\n"
+DUE = "                store::waiting_orders(conn, chain, safe.time, after, i64::from(due_limit)).await\n"
 D_STEP = ("        let used = self\n            .step(Waited::Step(Step::OrderIdUsed), async |conn| {\n"
           "                store::other_terms_records(conn, chain, safe.number, limit).await\n"
           "            })\n            .await?;\n"
@@ -205,11 +212,12 @@ D_STEP = ("        let used = self\n            .step(Waited::Step(Step::OrderId
           "                    settle::order_id_used(&mut tx, chain, &used, &mut alerts).await?;\n"
           "                    tx.commit().await?;\n                    Ok(alerts)\n                })\n"
           "                .await?;\n            alerts.iter().for_each(raise);\n        }\n")
-C_STEP = ("        let after = self.expiry_from;\n        let due = self\n"
+C_STEP = ("        let after = self.expiry_from;\n        let due_limit = order_limit(&self.batches.expiry);\n"
+          "        let due = self\n"
           "            .step(Waited::Step(Step::Expiry), async |conn| {\n" + DUE + "            })\n"
           "            .await?;\n        if due.is_empty() {\n            self.expiry_from = EXPIRY_START;\n"
           "        } else if matches!(held, Held::Both(_)) {\n"
-          "            self.expire(safe, &due, contracts).await?;\n        }\n")
+          "            self.expire(safe, &due, due_limit, contracts).await?;\n        }\n")
 PAYER_TEST = "            let recorded = primary == Address::ZERO\n"
 SECOND_FETCH = "        let fetched = self.second_fetch(&turn, contracts).await?;\n"
 CUT_POSITION = ("            Some(left_out) => left_out\n                .checked_sub(1)\n"
@@ -418,7 +426,59 @@ WRONG_VERSIONS = [
     wrong("a reorg to a shorter chain counts as lag", "reader.rs",
           ("Some(tip) => tip.number.min(head),", "Some(tip) => tip.number,")),
     wrong("no limit of blocks per poll", "reader.rs",
-          (TO_LINE, TO_LINE.replace("head.min(from.saturating_add(MAX_BLOCKS_PER_POLL - 1))", "head"))),
+          (TO_LINE, TO_LINE.replace("last_block(from, count, head)", "head"))),
+    # The batch: the most items a read whose size grows with a backlog asks for.
+    wrong("the batch never halves", "reader.rs",
+          ("        self.size\n            .store((self.get() / 2).max(Self::SMALLEST), Ordering::Relaxed);\n",
+           "")),
+    wrong("the batch never grows back", "reader.rs",
+          ("        if reads == BatchReads::Passed as u8 {", "        if false && reads == BatchReads::Passed as u8 {")),
+    wrong("the batch goes to 0", "reader.rs",
+          (".store((self.get() / 2).max(Self::SMALLEST), Ordering::Relaxed);",
+           ".store(self.get() / 2, Ordering::Relaxed);")),
+    wrong("a batch of 1 reads only the stored tip", "reader.rs",
+          ("            Some(_) => batch.saturating_add(1).min(MAX_BLOCKS_PER_POLL),\n",
+           "            Some(_) => batch,\n")),
+    # Each step's own batch: a read that fails in one step halves only that step's batch.
+    wrong("the expiry step shares the blocks' batch", "reader/levels.rs",
+          ("let due_limit = order_limit(&self.batches.expiry);",
+           "let due_limit = order_limit(&self.batches.blocks);"),
+          (".batched(&self.batches.expiry, |p| p.paid_by(&reads, safe.hash))",
+           ".batched(&self.batches.blocks, |p| p.paid_by(&reads, safe.hash))"),
+          ("if !takes(turn.len(), windows, needs, self.batches.expiry.get()) {",
+           "if !takes(turn.len(), windows, needs, self.batches.blocks.get()) {"),
+          (".batched(&self.batches.expiry, |p| p.order_paid_blocks(reads))",
+           ".batched(&self.batches.blocks, |p| p.order_paid_blocks(reads))"),
+          (".batched(&self.batches.expiry, |p| {\n                p.logs_of(matching.clone(), contracts)",
+           ".batched(&self.batches.blocks, |p| {\n                p.logs_of(matching.clone(), contracts)")),
+    wrong("the second fetch's search shares the blocks' batch", "reader/levels.rs",
+          (".batched(&self.batches.expiry, |p| p.order_paid_blocks(reads))",
+           ".batched(&self.batches.blocks, |p| p.order_paid_blocks(reads))")),
+    wrong("the finality step shares the blocks' batch", "reader/levels.rs",
+          (".batched(&self.batches.finality, |p| p.hashes(&numbers))",
+           ".batched(&self.batches.blocks, |p| p.hashes(&numbers))")),
+    wrong("the recheck shares the blocks' batch", "reader/recheck.rs",
+          (".batched(&self.batches.recheck, |p| {", ".batched(&self.batches.blocks, |p| {")),
+    wrong("the walk-back starts over in every poll", "reader.rs",
+          (".filter(|walked| walked.tip == tip && walked.lowest > floor && walked.lowest < replaced)",
+           ".filter(|_| false)")),
+    wrong("a full read of a smaller batch leaves the reader idle", "reader.rs",
+          ("        let full = blocks.last().is_some_and(|block| block.number == to);",
+           "        let full = blocks.len() as u64 >= MAX_BLOCKS_PER_POLL - 1;")),
+    wrong("a refused header taken for a null header", "provider.rs",
+          ("                let header = header.await.map_err(rpc)?;\n"
+           "                self.saw_header(number, header.is_some());\n"
+           "                let Some(header) = header else {",
+           "                let header = header.await.ok().flatten();\n"
+           "                self.saw_header(number, header.is_some());\n"
+           "                let Some(header) = header else {")),
+    wrong("the recheck skips the blocks a smaller batch did not ask for", "reader/recheck.rs",
+          ("            if due.len() == limit {\n                break;\n            }\n", ""),
+          ("        self.0\n            .retain(|block| block.asked < LOG_RECHECK_DELAYS.len());",
+           "        due.truncate(limit);\n        self.0\n            .retain(|block| block.asked < LOG_RECHECK_DELAYS.len());")),
+    wrong("the expiry step skips the due orders a smaller batch did not ask for", "reader/levels.rs",
+          ("                Some(last) if due.len() == limit as usize => last.position(),\n",
+           "                Some(last) if due.len() == MAX_ORDERS_PER_STEP as usize => last.position(),\n")),
     wrong("a block naming another parent than the tip starts no walk-back", "reader.rs",
           ("return self.recover(tip.number + 1, head, tip, contracts).await;", "return Ok(Progress::NONE);")),
     wrong("a disagreement on the stored tip's own block starts a recovery", "reader.rs",
@@ -431,10 +491,10 @@ WRONG_VERSIONS = [
                        "            self.write(None, pair, contracts, pair[0].number).await?;\n"
                        "            self.remember(pair, contracts);\n        }")),
     wrong("the contract rows are read once and kept", "reader.rs",
-          ("    null_header_polls: Pair<u32>,\n}",
-           "    null_header_polls: Pair<u32>,\n    contracts: Option<Contracts>,\n}"),
-          ("                secondary: 0,\n            },\n        })",
-           "                secondary: 0,\n            },\n            contracts: None,\n        })"),
+          ("    walked: Option<Walked>,\n}",
+           "    walked: Option<Walked>,\n    contracts: Option<Contracts>,\n}"),
+          ("            walked: None,\n        })",
+           "            walked: None,\n            contracts: None,\n        })"),
           (POLL_CONTRACTS,
            "        if self.contracts.is_none() {\n"
            "            self.contracts = self\n                .step(Waited::ContractRows, async |conn| {\n"
@@ -482,7 +542,7 @@ WRONG_VERSIONS = [
     wrong("the recovery stores the primary's blocks", "reader.rs",
           ("let new_chain = linked(self.agreed(views), parent);", "let new_chain = linked(views.primary, parent);")),
     wrong("a recovery reads to the head without a bound", "reader.rs",
-          ("let to = head.min(start.saturating_add(MAX_BLOCKS_PER_POLL - 1));", "let to = head;")),
+          ("let to = last_block(start, self.batches.blocks.get(), head);", "let to = head;")),
     wrong("the recovery commits its delete alone", "reader.rs",
           ("store::delete_from(&mut tx, chain, from).await?;",
            "store::delete_from(&mut tx, chain, from).await?;\n"
@@ -873,10 +933,10 @@ WRONG_VERSIONS = [
     wrong("the second fetch searches up to the safe block", "reader/levels.rs",
           (REFETCH_TO, "            let to = past.map_or(safe.number, |_| safe.number);\n")),
     wrong("the second fetch takes every hidden order in one poll", "reader/levels.rs",
-          ("            if !takes(turn.len(), windows, needs) {\n",
-           "            if false && !takes(turn.len(), windows, needs) {\n")),
+          ("            if !takes(turn.len(), windows, needs, self.batches.expiry.get()) {\n",
+           "            if false && !takes(turn.len(), windows, needs, self.batches.expiry.get()) {\n")),
     wrong("the second fetch ignores the cap on windows", "reader/levels.rs",
-          ("            && windows.saturating_add(needs) <= MAX_REFETCH_WINDOWS_PER_POLL)",
+          ("            && windows.saturating_add(needs) <= MAX_REFETCH_WINDOWS_PER_POLL.min(batch))",
            "            && windows.saturating_add(needs) <= u64::MAX)")),
     wrong("the second fetch takes one order more than its cap", "reader/levels.rs",
           ("        || (orders < MAX_REFETCH_ORDERS_PER_POLL\n", "        || (orders <= MAX_REFETCH_ORDERS_PER_POLL\n")),
@@ -886,8 +946,8 @@ WRONG_VERSIONS = [
     wrong("the second fetch takes the same orders in every poll", "reader/levels.rs",
           (CUT_POSITION, "            Some(_) => self.expiry_from,\n")),
     wrong("the expiry step's position does not move", "reader/levels.rs",
-          ("                Some(last) if due.len() == MAX_ORDERS_PER_STEP as usize => last.position(),\n",
-           "                Some(_) if due.len() == MAX_ORDERS_PER_STEP as usize => self.expiry_from,\n")),
+          ("                Some(last) if due.len() == limit as usize => last.position(),\n",
+           "                Some(_) if due.len() == limit as usize => self.expiry_from,\n")),
     wrong("the expiry step never starts over after a read that is not full", "reader/levels.rs",
           ("                Some(_) | None => EXPIRY_START,\n", "                Some(_) | None => self.expiry_from,\n")),
     wrong("the expiry step never starts over after an empty read", "reader/levels.rs",
@@ -899,8 +959,8 @@ WRONG_VERSIONS = [
           (TERMS_LIVE, TERMS_LIVE.replace("dropped_at IS NULL)", "dropped_at IS NULL AND transfer_log_index IS NOT NULL)"))),
     wrong("the expiry while a provider returns another hash at the safe block", "reader/levels.rs",
           ("        } else if matches!(held, Held::Both(_)) {\n"
-           "            self.expire(safe, &due, contracts).await?;\n",
-           "        } else {\n            self.expire(safe, &due, contracts).await?;\n")),
+           "            self.expire(safe, &due, due_limit, contracts).await?;\n",
+           "        } else {\n            self.expire(safe, &due, due_limit, contracts).await?;\n")),
     wrong("the hash read at the safe block takes two equal hashes other than the stored one", "reader/levels.rs",
           ("            (Some(primary), Some(_)) if primary == safe.hash => Held::Both(Pair {",
            "            (Some(_), Some(_)) => Held::Both(Pair {")),
@@ -990,8 +1050,8 @@ WRONG_VERSIONS = [
            "                 AND f.hash = r.block_hash \\\n"
            "         WHERE o.status = 'paid' AND r.chain_id = $1 AND r.block_number <= $2 \\\n")),
     wrong("the finality step's position does not move", "reader/levels.rs",
-          ("            Some(last) if paid.len() == MAX_ORDERS_PER_STEP as usize => last.position,\n",
-           "            Some(_) if paid.len() == MAX_ORDERS_PER_STEP as usize => after,\n")),
+          ("            Some(last) if paid.len() == limit as usize => last.position,\n",
+           "            Some(_) if paid.len() == limit as usize => after,\n")),
     wrong("the finality step never starts over", "reader/levels.rs",
           ("            Some(_) | None => CHECK_START,\n", "            Some(_) | None => after,\n")),
     wrong("the prune in a poll whose providers do not return the stored hash at the finalized number",
@@ -1143,8 +1203,8 @@ WRONG_VERSIONS = [
            "                    self.disagree(*number, primary, secondary);\n                }\n"
            "                _ => return Ok(()),\n")),
     wrong("one failed header fails every hash of the batch", "provider.rs",
-          ("                hashes.push(hash.map_err(|error| error.redacted(&self.url)));\n",
-           "                hashes.push(Ok(hash.map_err(|error| error.redacted(&self.url))?));\n")),
+          ("                hashes.push(self.noted(hash).map_err(|error| error.redacted(&self.url)));\n",
+           "                hashes.push(Ok(self.noted(hash).map_err(|error| error.redacted(&self.url))?));\n")),
     # Each order's search and each block's log request of the second fetch stand alone.
     wrong("a failed second-fetch search takes the other provider's", "reader/levels.rs",
           (SEARCH_PAIR, SEARCH_PAIR.replace("= (primary, secondary)", "= " + EITHER))),

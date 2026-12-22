@@ -7,6 +7,7 @@ mod levels;
 mod recheck;
 
 use std::future::Future;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use alloy_primitives::B256;
 use honist_checkout::{ChainId, OrderId};
@@ -51,6 +52,123 @@ pub struct ChainReader {
     /// For each provider, how many polls in a row it answered null for a header below its own
     /// newest block.
     null_header_polls: Pair<u32>,
+    /// The most items the next batch of each step's reads asks for.
+    batches: Batches,
+    /// Where the next walk-back goes on from.
+    walked: Option<Walked>,
+}
+
+/// The most items the next batch of one step's reads asks a provider for. A provider may refuse a
+/// batch above its own size limit, as a whole or in part, and the requests past its limit of
+/// requests a second. A read of the step that fails, or that a provider refused in part, halves the
+/// number at once, never below 1. A poll whose reads of the step all passed doubles it at its end,
+/// never above `MAX_BLOCKS_PER_POLL`. The number grows only between polls: one poll sends several
+/// reads of a step in turn, and a number doubled after the first would make the later ones too big
+/// for a provider's limit of requests a second in every poll. The step goes on in a later poll from
+/// where its smaller read stopped.
+#[derive(Debug)]
+struct Batch {
+    size: AtomicU64,
+    /// A `BatchReads` as its number: what this poll's reads of this kind did.
+    reads: AtomicU8,
+}
+
+/// What the reads of one step in one poll did, in rising order: a failed read
+/// outweighs any number of reads that passed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum BatchReads {
+    None = 0,
+    Passed = 1,
+    Failed = 2,
+}
+
+impl Batch {
+    const SMALLEST: u64 = 1;
+
+    fn new() -> Self {
+        Self {
+            size: AtomicU64::new(MAX_BLOCKS_PER_POLL),
+            reads: AtomicU8::new(BatchReads::None as u8),
+        }
+    }
+
+    fn get(&self) -> u64 {
+        self.size.load(Ordering::Relaxed)
+    }
+
+    /// Notes one read that passed.
+    fn passed(&self) {
+        self.reads
+            .fetch_max(BatchReads::Passed as u8, Ordering::Relaxed);
+    }
+
+    /// Notes one read that failed, and halves the number.
+    fn failed(&self) {
+        self.reads
+            .fetch_max(BatchReads::Failed as u8, Ordering::Relaxed);
+        self.size
+            .store((self.get() / 2).max(Self::SMALLEST), Ordering::Relaxed);
+    }
+
+    /// Ends a poll: doubles the number when every read of the poll passed.
+    fn end_poll(&self) {
+        let reads = self.reads.swap(BatchReads::None as u8, Ordering::Relaxed);
+        if reads == BatchReads::Passed as u8 {
+            self.size.store(
+                self.get().saturating_mul(2).min(MAX_BLOCKS_PER_POLL),
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+/// The batch of each step of a poll. A read that fails in one step halves only that step's batch,
+/// so a provider that keeps failing one kind of request never slows the reading of blocks.
+#[derive(Debug)]
+struct Batches {
+    /// The blocks of a poll and of a recovery, and the heights of a walk-back: the reads that store
+    /// blocks.
+    blocks: Batch,
+    /// The due orders of the stored-payer read, and the windows and the by-hash log requests of the
+    /// second fetch: the expiry step, whose second fetch takes its orders from the same due orders.
+    expiry: Batch,
+    /// The paid orders of the finality step, with the header at the finalized block.
+    finality: Batch,
+    /// The blocks of a log recheck.
+    recheck: Batch,
+}
+
+impl Batches {
+    fn new() -> Self {
+        Self {
+            blocks: Batch::new(),
+            expiry: Batch::new(),
+            finality: Batch::new(),
+            recheck: Batch::new(),
+        }
+    }
+
+    /// Ends a poll for each step's batch.
+    fn end_poll(&self) {
+        for batch in [&self.blocks, &self.expiry, &self.finality, &self.recheck] {
+            batch.end_poll();
+        }
+    }
+}
+
+/// The last block of a read of at most `count` blocks from `from`, at most `head`.
+fn last_block(from: u64, count: u64, head: u64) -> u64 {
+    head.min(from.saturating_add(count.saturating_sub(1)))
+}
+
+/// How far a walk-back went down, kept for the next poll's walk-back.
+#[derive(Clone, Copy, Debug)]
+struct Walked {
+    /// The stored tip when it walked.
+    tip: Tip,
+    /// The lowest height at which it found both providers' block other than the stored one.
+    lowest: u64,
 }
 
 /// The read of the `safe` and the `finalized` level, made once per poll, at its first use.
@@ -152,8 +270,8 @@ pub enum Polled {
     /// to the head both providers agree on, or it stopped at a lag, a disagreement, a failed
     /// provider, or a statement that waited too long for a lock.
     Idle,
-    /// The poll stored a full range of `MAX_BLOCKS_PER_POLL` blocks and the head is further on,
-    /// or a checkout contract row or token row was added after the poll read the rows.
+    /// The poll stored every block of its read, which the blocks' batch bounds, and the head is
+    /// further on, or a checkout contract row or token row was added after the poll read the rows.
     Behind,
 }
 
@@ -340,6 +458,8 @@ impl ChainReader {
                 primary: 0,
                 secondary: 0,
             },
+            batches: Batches::new(),
+            walked: None,
         })
     }
 
@@ -388,12 +508,17 @@ impl ChainReader {
     /// Last, it counts the polls in a row in which each provider answered null for the header of
     /// a block below its own newest block, and raises `provider_null_headers` once such a stretch
     /// reaches `NULL_HEADER_ALERT_POLLS` polls. A poll in which the provider answered every such
-    /// header ends the stretch; a poll that asked it for none leaves the count as it is.
+    /// header ends the stretch; a poll that asked it for none leaves the count as it is. Then it
+    /// doubles each step's batch when every read of that step in the poll passed.
+    ///
+    /// A read that a provider refused halves its step's batch, and the step goes on in a later
+    /// poll from where it stopped. A walk-back goes on from the lowest height it found replaced.
     pub async fn poll(&mut self) -> Result<Polled, ReaderError> {
         self.disagreed.clear();
         self.levels = LevelRead::NotRead;
         let polled = self.poll_once().await;
         self.count_null_headers();
+        self.batches.end_poll();
         match polled {
             Ok(polled) => Ok(polled),
             Err(Stop::Waited(statement)) => {
@@ -553,8 +678,19 @@ impl ChainReader {
         if from > head {
             return Ok(Progress::NONE);
         }
-        let to = head.min(from.saturating_add(MAX_BLOCKS_PER_POLL - 1));
-        let Some(views) = self.both(|p| p.blocks(from, to, contracts)).await else {
+        // A batch of n reads n blocks the reader has not stored, beside the stored tip it reads
+        // again, so the smallest batch still stores a new block. A read stays within
+        // `MAX_BLOCKS_PER_POLL` blocks.
+        let batch = self.batches.blocks.get();
+        let count = match tip {
+            Some(_) => batch.saturating_add(1).min(MAX_BLOCKS_PER_POLL),
+            None => batch,
+        };
+        let to = last_block(from, count, head);
+        let Some(views) = self
+            .batched(&self.batches.blocks, |p| p.blocks(from, to, contracts))
+            .await
+        else {
             return Ok(Progress::NONE);
         };
         let agreed = self.agreed(views);
@@ -621,7 +757,7 @@ impl ChainReader {
     /// Both providers replaced the stored block at `replaced`, or name another parent for the
     /// block there when it is the height after the tip. Walks back from the height below it to
     /// the split point and, in one transaction, deletes the stored blocks above the split point
-    /// and stores at most `MAX_BLOCKS_PER_POLL` blocks of the new chain after it, as far as both
+    /// and stores at most a batch of blocks of the new chain after it, as far as both
     /// providers agree on them. The stored chain is then a prefix of the new chain, and the polls
     /// after it store the rest as usual.
     async fn recover(
@@ -646,7 +782,7 @@ impl ChainReader {
         // reader, as no split point is left above it.
         let floor = lowest.max(finalized);
         // The first height the new chain replaces, and the hash its block names as parent.
-        let (start, parent) = match self.split_point(replaced, floor).await? {
+        let (start, parent) = match self.split_point(replaced, floor, tip).await? {
             Walk::Split(split) => (split.number + 1, Some(split.hash)),
             Walk::Interrupted => return Ok(Progress::NONE),
             // Every stored block is above the finalized block and replaced, so the whole stored
@@ -666,8 +802,11 @@ impl ChainReader {
                 .into());
             }
         };
-        let to = head.min(start.saturating_add(MAX_BLOCKS_PER_POLL - 1));
-        let Some(views) = self.both(|p| p.blocks(start, to, contracts)).await else {
+        let to = last_block(start, self.batches.blocks.get(), head);
+        let Some(views) = self
+            .batched(&self.batches.blocks, |p| p.blocks(start, to, contracts))
+            .await
+        else {
             return Ok(Progress::NONE);
         };
         let new_chain = linked(self.agreed(views), parent);
@@ -677,14 +816,30 @@ impl ChainReader {
         Ok(Progress::stored(&new_chain, to, head))
     }
 
-    /// Goes down from the height below `replaced` to `floor`, `MAX_BLOCKS_PER_POLL` heights per
-    /// read, to the highest height whose stored hash equals the hash both providers return.
-    async fn split_point(&mut self, replaced: u64, floor: u64) -> Result<Walk, Stop> {
+    /// Goes down from the height below `replaced` to `floor`, a batch of heights per read, to the
+    /// highest height whose stored hash equals the hash both providers return.
+    ///
+    /// A walk-back goes on in the next poll from the lowest height it found replaced, while the
+    /// stored tip is `tip` and that height lies above `floor`: after an interruption, and after a
+    /// split point whose recovery read failed. That height is
+    /// read again first. A height found below it is the split point only because the height above
+    /// it, read in the same poll, holds another block: two linked chains that hold the same block
+    /// at one height hold the same blocks below it. When the height read again holds the stored
+    /// block, the heights above it may too, so the walk-back ends interrupted and starts over from
+    /// `replaced` in the next poll.
+    async fn split_point(&mut self, replaced: u64, floor: u64, tip: Tip) -> Result<Walk, Stop> {
         let chain = self.chain;
-        let mut above = replaced;
+        let resumed = self
+            .walked
+            .take()
+            .filter(|walked| walked.tip == tip && walked.lowest > floor && walked.lowest < replaced)
+            .map(|walked| walked.lowest);
+        // The lowest height known to hold a replaced block, and the height above the next read.
+        let mut lowest = resumed.unwrap_or(replaced);
+        let mut above = resumed.map_or(replaced, |lowest| lowest + 1);
         while above > floor {
             let high = above - 1;
-            let low = floor.max(high.saturating_sub(MAX_BLOCKS_PER_POLL - 1));
+            let low = floor.max(high.saturating_sub(self.batches.blocks.get().saturating_sub(1)));
             let stored = self
                 .step(Waited::StoredBlocks, async |conn| {
                     store::hashes(conn, chain, low, high).await
@@ -692,10 +847,11 @@ impl ChainReader {
                 .await?;
             let numbers: Vec<u64> = (low..=high).collect();
             let asked = numbers.as_slice();
+            let interrupted = Walked { tip, lowest };
             // The heights are of the one stored chain, so a height a provider failed interrupts
             // the walk, as a failed batch does.
             let Some(read) = self
-                .both(|p| async move {
+                .batched(&self.batches.blocks, |p| async move {
                     p.hashes(asked)
                         .await?
                         .into_iter()
@@ -703,6 +859,7 @@ impl ChainReader {
                 })
                 .await
             else {
+                self.walked = Some(interrupted);
                 return Ok(Walk::Interrupted);
             };
             for (offset, stored) in stored.into_iter().enumerate().rev() {
@@ -710,13 +867,22 @@ impl ChainReader {
                 let (Some(Some(primary)), Some(Some(secondary))) =
                     (read.primary.get(offset), read.secondary.get(offset))
                 else {
+                    self.walked = Some(interrupted);
                     return Ok(Walk::Interrupted);
                 };
                 if primary != secondary {
                     self.disagree(number, *primary, *secondary);
+                    self.walked = Some(interrupted);
                     return Ok(Walk::Interrupted);
                 }
                 if stored == Some(*primary) {
+                    if resumed == Some(number) {
+                        return Ok(Walk::Interrupted);
+                    }
+                    self.walked = Some(Walked {
+                        tip,
+                        lowest: number + 1,
+                    });
                     return Ok(Walk::Split(Tip {
                         number,
                         hash: *primary,
@@ -724,6 +890,7 @@ impl ChainReader {
                 }
             }
             above = low;
+            lowest = low;
         }
         Ok(Walk::NotFound)
     }
@@ -853,6 +1020,31 @@ impl ChainReader {
                 HeaderAnswers::NotAsked => {}
             }
         }
+    }
+
+    /// Runs `call`, a read whose size `batch` bounds, on both providers at once, as
+    /// [`ChainReader::both`] does, and notes in `batch` whether it passed. A read that fails, or
+    /// that a provider refused in part, has not passed.
+    async fn batched<'a, T, F>(
+        &'a self,
+        batch: &Batch,
+        call: impl Fn(&'a Provider) -> F,
+    ) -> Option<Pair<T>>
+    where
+        F: Future<Output = Result<T, ProviderError>>,
+    {
+        let providers = [&self.providers.primary, &self.providers.secondary];
+        for provider in providers {
+            provider.take_refused();
+        }
+        let read = self.both(call).await;
+        let refused = providers.map(Provider::take_refused).contains(&true);
+        if read.is_none() || refused {
+            batch.failed();
+        } else {
+            batch.passed();
+        }
+        read
     }
 
     /// Runs `call` on both providers at once. When one fails, raises its alert and returns `None`.

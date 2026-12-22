@@ -1,6 +1,7 @@
 //! A JSON-RPC proxy in front of anvil, one per provider, so the reader under test reaches its
 //! providers over HTTP as in production while a test changes, drops, delays, or refuses their
-//! answers, changes their requests, and counts them.
+//! answers, changes their requests, and counts them. Apart from that behavior, a proxy can limit
+//! the requests it takes as node providers do (`Limit`).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +48,34 @@ pub enum Behavior {
     Refuse(u16),
 }
 
+/// How a proxy limits the requests it takes, as node providers do, apart from its `Behavior`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// Takes every request.
+    None,
+    /// Answers a batch of more than this many calls with HTTP 413 as a whole, as thirdweb does
+    /// above 25 or 10.
+    BatchesAbove(usize),
+    /// Answers each call past this many since the last [`Proxy::tick`] with an error of its own,
+    /// as `https://sepolia.base.org` does past 25 requests a second, counted per call of a batch.
+    PerTick(usize),
+}
+
+/// The status of an answer to a batch above the proxy's limit.
+const PAYLOAD_TOO_LARGE: u16 = 413;
+/// The error a call past the limit of `Limit::PerTick` gets.
+const OVER_LIMIT_CODE: i64 = -32_005;
+const OVER_LIMIT_MESSAGE: &str = "25/second request limit reached";
+
+/// What the proxy's limit has taken.
+struct Limited {
+    limit: Limit,
+    /// The calls taken since the last tick.
+    taken: usize,
+    /// The calls answered with an error or refused for the limit.
+    refused: usize,
+}
+
 /// A point where proxies hold requests until the test lets them go, so a test acts at a known
 /// point of a poll. Each held request counts itself as arrived, then waits until the gate opens.
 /// An open gate holds nothing.
@@ -87,12 +116,14 @@ impl Gate {
     }
 }
 
-/// One call the proxy received, as the reader sent it, and when it arrived.
+/// One call the proxy received, as the reader sent it, when it arrived, and the number of the
+/// request that held it.
 #[derive(Clone, Debug)]
 struct Call {
     method: String,
     params: Value,
     at: Instant,
+    request: usize,
 }
 
 pub struct Proxy {
@@ -100,6 +131,7 @@ pub struct Proxy {
     behavior: Arc<Mutex<Behavior>>,
     requests: Arc<Mutex<Option<RequestRewrite>>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    limited: Arc<Mutex<Limited>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,6 +144,7 @@ struct Shared {
     behavior: Arc<Mutex<Behavior>>,
     requests: Arc<Mutex<Option<RequestRewrite>>>,
     calls: Arc<Mutex<Vec<Call>>>,
+    limited: Arc<Mutex<Limited>>,
     client: reqwest::Client,
     upstream: Url,
 }
@@ -126,6 +159,11 @@ impl Proxy {
             behavior: Arc::new(Mutex::new(Behavior::Pass)),
             requests: Arc::new(Mutex::new(None)),
             calls: Arc::new(Mutex::new(Vec::new())),
+            limited: Arc::new(Mutex::new(Limited {
+                limit: Limit::None,
+                taken: 0,
+                refused: 0,
+            })),
             client: reqwest::Client::new(),
             upstream,
         };
@@ -134,6 +172,7 @@ impl Proxy {
             behavior: Arc::clone(&shared.behavior),
             requests: Arc::clone(&shared.requests),
             calls: Arc::clone(&shared.calls),
+            limited: Arc::clone(&shared.limited),
         };
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -221,6 +260,41 @@ impl Proxy {
             .collect()
     }
 
+    /// Limits the requests the proxy takes from now on, with nothing taken yet.
+    pub fn limit(&self, limit: Limit) {
+        let mut limited = self.limited.lock().expect("limit");
+        limited.limit = limit;
+        limited.taken = 0;
+    }
+
+    /// Starts the next "second" of `Limit::PerTick`.
+    pub fn tick(&self) {
+        self.limited.lock().expect("limit").taken = 0;
+    }
+
+    /// How many calls the limit has refused so far.
+    pub fn refused(&self) -> usize {
+        self.limited.lock().expect("limit").refused
+    }
+
+    /// The number of calls of `method` in each request that held one, in order.
+    pub fn batch_sizes(&self, method: &str) -> Vec<usize> {
+        let calls = self.calls.lock().expect("calls");
+        let mut sizes: Vec<(usize, usize)> = Vec::new();
+        for call in calls.iter().filter(|call| call.method == method) {
+            match sizes.last_mut() {
+                Some((request, size)) if *request == call.request => *size += 1,
+                _ => sizes.push((call.request, 1)),
+            }
+        }
+        sizes.into_iter().map(|(_, size)| size).collect()
+    }
+
+    /// How many calls the proxy received so far, each call of a batch counted.
+    pub fn call_count(&self) -> usize {
+        self.calls.lock().expect("calls").len()
+    }
+
     /// Forgets the calls received so far.
     pub fn forget_calls(&self) {
         self.calls.lock().expect("calls").clear();
@@ -245,18 +319,45 @@ async fn forward(
     {
         let at = Instant::now();
         let mut calls = shared.calls.lock().expect("calls");
+        let number = calls.last().map_or(0, |call| call.request + 1);
         for call in calls_of(&mut request) {
             let method = call["method"].as_str().unwrap_or_default().to_owned();
             calls.push(Call {
                 method: method.clone(),
                 params: call["params"].clone(),
                 at,
+                request: number,
             });
             if let Some(rewrite) = &rewrite_request {
                 rewrite(&method, &mut call["params"]);
             }
         }
     }
+    // The ids of the calls past the limit, which get an error of their own.
+    let over: Vec<Value> = {
+        let mut limited = shared.limited.lock().expect("limit");
+        let calls = calls_of(&mut sent.clone())
+            .into_iter()
+            .map(|call| call["id"].clone())
+            .collect::<Vec<_>>();
+        match limited.limit {
+            Limit::BatchesAbove(most) if sent.is_array() && calls.len() > most => {
+                limited.refused += calls.len();
+                return Ok(Response::builder()
+                    .status(PAYLOAD_TOO_LARGE)
+                    .body(Full::new(Bytes::from("Payload Too Large")))
+                    .expect("response"));
+            }
+            Limit::PerTick(most) => {
+                let left = most.saturating_sub(limited.taken);
+                limited.taken += calls.len();
+                let over: Vec<Value> = calls.into_iter().skip(left).collect();
+                limited.refused += over.len();
+                over
+            }
+            Limit::None | Limit::BatchesAbove(_) => Vec::new(),
+        }
+    };
     let behavior = shared.behavior.lock().expect("behavior").clone();
     match &behavior {
         Behavior::Drop => return Err(Dropped),
@@ -308,6 +409,19 @@ async fn forward(
         | Behavior::DelayCalls(..)
         | Behavior::HoldCalls(..)
         | Behavior::Refuse(_) => answer,
+    };
+    let answer = if over.is_empty() {
+        answer
+    } else {
+        let mut answer: Value = serde_json::from_slice(&answer).expect("answer json");
+        for answer in calls_of(&mut answer) {
+            if over.contains(&answer["id"]) {
+                answer.as_object_mut().expect("answer").remove("result");
+                answer["error"] =
+                    serde_json::json!({"code": OVER_LIMIT_CODE, "message": OVER_LIMIT_MESSAGE});
+            }
+        }
+        Bytes::from(answer.to_string())
     };
     Ok(Response::builder()
         .header("content-type", "application/json")

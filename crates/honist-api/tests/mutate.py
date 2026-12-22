@@ -766,10 +766,12 @@ PAGE_WATCH_LOOP = ("    await sleep(ENGINE_POLL_MILLISECONDS);\n"
                    "    }\n"
                    "    if (ended()) return undefined;\n"
                    "    if (latest !== null && PAID_STATUSES.includes(latest.status)) {\n"
+                   "      endWatch();\n"
                    "      show(\"paid\");\n"
                    "      return undefined;\n"
                    "    }\n"
                    "    if (latest?.status === \"expired\") {\n"
+                   "      endWatch();\n"
                    "      show(\"expired\");\n"
                    "      return undefined;\n"
                    "    }\n"
@@ -782,6 +784,18 @@ TWO_STOPS = "checkout_page::pages::two_stops_in_a_row_after_an_error_at_the_batc
 EARLIER_WATCH = "checkout_page::pages::the_watch_of_an_earlier_stop_does_not_change_a_later_state"
 PLAIN_STOPS = ("checkout_page::pages::a_wallet_error_a_node_down_and_a_rejection_with_no_error_after_a_send_"
                "before_them_read_nothing_more")
+# The reads while the wallet's answer to a request that carries a receiver check is open (`pay` of
+# main.mjs), and their tests (tests/api/checkout_page/pages.rs).
+PAGE_READ_WHILE_WAITING = "      waiting();\n"
+PAGE_LATE_ANSWER = "  if (overtaken()) return;\n  const failed = failureWatch("
+NEVER_ANSWERED = PAGES + "a_batch_the_wallet_sent_and_never_answered_shows_the_payment_then_paid"
+ANSWERED_AFTER_PAID = PAGES + "a_batch_the_wallet_answers_after_the_page_shows_paid_changes_nothing"
+EXPIRED_WHILE_OPEN = PAGES + "a_batch_never_sent_on_an_order_that_expires_shows_it_expired"
+LATE_REJECTION = PAGES + "a_rejection_after_the_engine_says_paid_changes_nothing"
+# A phone wallet that changes its account in the session (`sessionProvider` of walletconnect.mjs).
+PAGE_ACCOUNT_CHECK = "      if (given !== null && !held.some((account) => account.toLowerCase() === given.toLowerCase())) {\n"
+WALLETCONNECT_ACCOUNT_CHANGED = (WALLETCONNECT
+                                 + "a_phone_wallet_that_changes_its_account_gets_no_request_and_the_wallets_are_offered_again")
 ENGINE_WHILE_NODE_HOLDS = ("checkout_page::pages::a_stop_after_an_error_at_the_batch_shows_the_engines_paid_while_"
                            "the_node_holds_its_answers")
 
@@ -2349,6 +2363,28 @@ MUTANTS = [Mutant(*m) for m in [
      PAGE_WATCH_LOOP, PAGE_WATCH_LOOP.replace("    if (ended()) return undefined;\n", "")
      .replace("    const step = await next();\n", "    if (ended()) continue;\n    const step = await next();\n"),
      (EARLIER_WATCH, TWO_STOPS)),
+    # While the wallet's answer to a request that carries a receiver check is open, the page reads
+    # the engine and the order's payer, and once they show a payment or an expiry, the pay drops
+    # the wallet's late answer.
+    ("no reads while the wallet's answer to a payment is open", PAGE_MAIN,
+     PAGE_READ_WHILE_WAITING, "",
+     (NEVER_ANSWERED, ANSWERED_AFTER_PAID, EXPIRED_WHILE_OPEN, LATE_REJECTION)),
+    ("the reads while the wallet's answer is open skip the order's payer", PAGE_MAIN,
+     "    watch(null, { next: payerOnChain });", "    watch(null);", (NEVER_ANSWERED, ANSWERED_AFTER_PAID)),
+    ("a late answer of the wallet goes on after a watch took over", PAGE_MAIN,
+     PAGE_LATE_ANSWER, "  const failed = failureWatch(", (ANSWERED_AFTER_PAID,)),
+    ("a late rejection of the wallet goes on after a watch took over", PAGE_MAIN,
+     "    if (overtaken()) return;\n    endWatch();\n    await stopped(error);",
+     "    endWatch();\n    await stopped(error);", (LATE_REJECTION,)),
+    ("the engine's paid leaves the pay that waits on the wallet running", PAGE_MAIN,
+     "      endWatch();\n      show(\"paid\");", "      show(\"paid\");", (LATE_REJECTION,)),
+    # A phone wallet that changed its account gets no request (`sessionProvider` of walletconnect.mjs).
+    ("a phone wallet's changed account not checked", PAGE_WALLETCONNECT,
+     PAGE_ACCOUNT_CHECK, "      if (false) {\n", (WALLETCONNECT_ACCOUNT_CHANGED, PAGE_SCRIPTS)),
+    ("a phone wallet's account compared with its letter case", PAGE_WALLETCONNECT,
+     PAGE_ACCOUNT_CHECK, "      if (given !== null && !held.includes(given)) {\n", (PAGE_SCRIPTS,)),
+    ("a phone wallet's account taken anew at each eth_requestAccounts", PAGE_WALLETCONNECT,
+     "          given ??= held[0] ?? null;", "          given = held[0] ?? null;", (PAGE_SCRIPTS,)),
     ("a stop with a retry before any error after a send watches", PAGE_MAIN,
      PAGE_PLAIN_STOP, plain_stop_watched("retry !== null"), (PLAIN_STOPS,)),
     ("a rejection before any error after a send watches", PAGE_MAIN,

@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use honist_db::Db;
 use sqlx::PgPool;
 
-use crate::checks::{self, Check, Refusal};
+use crate::checks::{self, Check, PoolNotes, Refusal};
 use crate::settings::MigrateSettings;
 use crate::tokens::KNOWN_TOKENS;
 
@@ -14,21 +14,22 @@ use crate::tokens::KNOWN_TOKENS;
 const POOL_SIZE: u32 = 1;
 
 pub async fn migrate() -> ExitCode {
-    match apply().await {
+    let mut notes = PoolNotes::default();
+    match apply(&mut notes).await {
         Ok(()) => {
             tracing::info!("the schema is applied and the token rows are in place");
             ExitCode::SUCCESS
         }
         Err(refusal) => {
-            refusal.log("the migration stopped");
+            notes.explain(refusal).log("the migration stopped");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn apply() -> Result<(), Refusal> {
+async fn apply(notes: &mut PoolNotes) -> Result<(), Refusal> {
     let settings = MigrateSettings::read().map_err(|error| Refusal::new(Check::Settings, error))?;
-    let owner = checks::connect("owner", &settings.owner_database, POOL_SIZE).await?;
+    let owner = checks::connect("owner", &settings.owner_database, POOL_SIZE, notes).await?;
     // A migration error holds the server's message or a migration version, never the URL.
     honist_db::migrate(&owner)
         .await

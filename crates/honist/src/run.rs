@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep};
 use tower::ServiceExt;
 
-use crate::checks::{self, Check, OnChain, Refusal};
+use crate::checks::{self, Check, OnChain, PoolNotes, Refusal};
 use crate::settings::{Hidden, RunSettings, checkout_page_base};
 
 /// Connections of the HTTP role: one per request in flight that reads or writes the database.
@@ -115,9 +115,10 @@ pub async fn run() -> ExitCode {
         walletconnect = settings.walletconnect.is_some(),
         "settings read"
     );
-    match start(settings).await {
+    let mut notes = PoolNotes::default();
+    match start(settings, &mut notes).await {
         Ok(engine) => engine.serve().await,
-        Err(refusal) => refused(&refusal),
+        Err(refusal) => refused(&notes.explain(refusal)),
     }
 }
 
@@ -133,7 +134,7 @@ pub fn pool_refusal(error: PoolError) -> Refusal {
     }
 }
 
-async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
+async fn start(settings: RunSettings, notes: &mut PoolNotes) -> Result<Engine, Refusal> {
     let RunSettings {
         chain: chain_settings,
         page_node,
@@ -158,9 +159,10 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
 
     let http_database = checks::with_http_time_outs(&http_database);
     let page_database = checks::with_http_time_outs(&worker_database);
-    let http = checks::connect(HTTP_ROLE, &http_database, HTTP_POOL_SIZE).await?;
-    let worker = checks::connect(WORKER_ROLE, &worker_database, WORKER_POOL_SIZE).await?;
-    let page_worker = checks::connect(WORKER_ROLE, &page_database, PAGE_WORKER_POOL_SIZE).await?;
+    let http = checks::connect(HTTP_ROLE, &http_database, HTTP_POOL_SIZE, notes).await?;
+    let worker = checks::connect(WORKER_ROLE, &worker_database, WORKER_POOL_SIZE, notes).await?;
+    let page_worker =
+        checks::connect(WORKER_ROLE, &page_database, PAGE_WORKER_POOL_SIZE, notes).await?;
     checks::database_role(&http, HTTP_ROLE).await?;
     checks::database_role(&worker, WORKER_ROLE).await?;
     checks::same_database(&http, &worker).await?;
@@ -187,9 +189,10 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
                 ),
             )
         })?;
+    let code_hash = checks::stored_code_hash(&row)?;
     if row.in_use {
         let on_chain =
-            checks::contract_on_chain(&providers, &row.deployment, row.code_hash, token.address)
+            checks::contract_on_chain(&providers, &row.deployment, code_hash, token.address)
                 .await?;
         match on_chain {
             OnChain::Matches => {}
@@ -212,6 +215,7 @@ async fn start(settings: RunSettings) -> Result<Engine, Refusal> {
         .await
         .map_err(|error| Refusal::new(Check::WebhookKey, error))?;
     checks::webhook_secrets(&worker, &webhook_key).await?;
+    checks::log_window(&providers).await?;
     Ok(Engine {
         chain,
         endpoints,

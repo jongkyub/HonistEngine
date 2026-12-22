@@ -5,6 +5,7 @@
 mod api;
 mod app;
 mod contract;
+mod durable;
 mod e2e;
 mod logs;
 mod reader;

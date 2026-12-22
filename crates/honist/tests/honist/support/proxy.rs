@@ -63,6 +63,8 @@ pub enum Read {
     ReceiverCheckLifetime,
     ReceiverCheckDigest,
     Code,
+    /// The `eth_getLogs` request over a block range of the start check `log_window`.
+    LogWindow,
 }
 
 impl Read {
@@ -78,6 +80,7 @@ impl Read {
             Self::ReceiverCheckLifetime => "contract_receiver_check_lifetime",
             Self::ReceiverCheckDigest => "contract_receiver_check_digest",
             Self::Code => "contract_code_hash",
+            Self::LogWindow => "log_window",
         }
     }
 
@@ -90,7 +93,7 @@ impl Read {
             Self::Digest => Some(ICheckout::hashOrderTermsCall::SELECTOR),
             Self::ReceiverCheckLifetime => Some(ICheckout::RECEIVER_CHECK_LIFETIMECall::SELECTOR),
             Self::ReceiverCheckDigest => Some(ICheckout::hashReceiverCheckCall::SELECTOR),
-            Self::ChainId | Self::BlockNumber | Self::Code => None,
+            Self::ChainId | Self::BlockNumber | Self::Code | Self::LogWindow => None,
         }
     }
 
@@ -100,6 +103,7 @@ impl Read {
             Self::ChainId => method == "eth_chainId",
             Self::BlockNumber => method == "eth_blockNumber",
             Self::Code => method == "eth_getCode",
+            Self::LogWindow => method == "eth_getLogs" && params[0].get("fromBlock").is_some(),
             Self::Decimals
             | Self::Retired
             | Self::Signer

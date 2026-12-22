@@ -966,6 +966,46 @@ impl TestApi {
         self.record_payment(order_id, payer, true).await;
     }
 
+    /// Moves the waiting order `order_id` to expired, as the chain reader does at its deadline:
+    /// the status change, its history row with the block that passed the deadline, and its
+    /// message.
+    pub async fn expire(&self, order_id: &str) {
+        let id = Uuid::parse_str(order_id).expect("order id");
+        let mut tx = self.db.worker.begin().await.expect("begin");
+        let (app, sequence): (Db<AppId>, i64) = sqlx::query_as(
+            "UPDATE orders SET status = 'expired', sequence = sequence + 1 \
+             WHERE id = $1 AND status = 'waiting' RETURNING app_id, sequence::bigint",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("expired");
+        sqlx::query(
+            "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
+                 new_status, block_number) \
+             VALUES ($1, $2, $3, 'status_change', 'waiting', 'expired', $4)",
+        )
+        .bind(app)
+        .bind(id)
+        .bind(sequence)
+        .bind(FIRST_BLOCK)
+        .execute(&mut *tx)
+        .await
+        .expect("history");
+        sqlx::query(
+            "INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
+             VALUES ($1, $2, $3, $4, 'expired', '{}')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(app)
+        .bind(id)
+        .bind(sequence)
+        .execute(&mut *tx)
+        .await
+        .expect("message");
+        tx.commit().await.expect("commit");
+    }
+
     async fn record_payment(&self, order_id: &str, payer: Address, finalized: bool) {
         let id = Uuid::parse_str(order_id).expect("order id");
         let mut tx = self.db.worker.begin().await.expect("begin");

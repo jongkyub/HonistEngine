@@ -47,11 +47,15 @@ impl Rechecks {
         });
     }
 
-    /// The number and hash of each remembered block whose next delay has passed at `now`, which
-    /// counts as asked at that delay. A block asked at the last delay is forgotten.
-    fn due(&mut self, now: Instant) -> Vec<(u64, B256)> {
+    /// The number and hash of each remembered block whose next delay has passed at `now`, oldest
+    /// first and at most `limit`, each of which counts as asked at that delay. A block left out is
+    /// due again at the next call. A block asked at the last delay is forgotten.
+    fn due(&mut self, now: Instant, limit: usize) -> Vec<(u64, B256)> {
         let mut due = Vec::new();
         for block in &mut self.0 {
+            if due.len() == limit {
+                break;
+            }
             let elapsed = now.saturating_duration_since(block.first_read);
             if LOG_RECHECK_DELAYS
                 .get(block.asked)
@@ -84,7 +88,8 @@ impl ChainReader {
     }
 
     /// Asks both providers again for the logs of each remembered block whose next delay has
-    /// passed, by its hash, in one batch per provider. A block whose number holds another stored
+    /// passed, by its hash, in one batch per provider of at most the recheck's batch, oldest first;
+    /// the next poll asks for the rest. A block whose number holds another stored
     /// hash, or none, was replaced by a reorg, and the reader forgets it unasked. When both
     /// providers return the same logs for a block and they hold an `OrderPaid` log of a checkout
     /// contract row, the reader stores the block's missing payment records in a transaction of its
@@ -92,7 +97,8 @@ impl ChainReader {
     /// log request one provider failed stores nothing, after `provider_unreachable`, and the other
     /// blocks go on.
     pub(super) async fn recheck(&mut self, contracts: &Contracts) -> Result<(), Stop> {
-        let due = self.rechecks.due(Instant::now());
+        let limit = usize::try_from(self.batches.recheck.get()).unwrap_or(usize::MAX);
+        let due = self.rechecks.due(Instant::now(), limit);
         if due.is_empty() {
             return Ok(());
         }
@@ -115,7 +121,12 @@ impl ChainReader {
         if asked.is_empty() {
             return Ok(());
         }
-        let Some(views) = self.both(|p| p.logs_of(asked.clone(), contracts)).await else {
+        let Some(views) = self
+            .batched(&self.batches.recheck, |p| {
+                p.logs_of(asked.clone(), contracts)
+            })
+            .await
+        else {
             return Ok(());
         };
         let mut found: Vec<BlockFacts> = Vec::new();
@@ -172,14 +183,29 @@ mod tests {
         let start = Instant::now();
         let mut rechecks = Rechecks::default();
         rechecks.remember(7, HASH, start);
-        assert_eq!(rechecks.due(start), vec![]);
+        assert_eq!(rechecks.due(start, MAX_RECHECKED_BLOCKS), vec![]);
         for delay in LOG_RECHECK_DELAYS {
-            assert_eq!(rechecks.due(start + delay - JUST), vec![], "{delay:?}");
-            assert_eq!(rechecks.due(start + delay), vec![(7, HASH)], "{delay:?}");
-            assert_eq!(rechecks.due(start + delay), vec![], "{delay:?}");
+            assert_eq!(
+                rechecks.due(start + delay - JUST, MAX_RECHECKED_BLOCKS),
+                vec![],
+                "{delay:?}"
+            );
+            assert_eq!(
+                rechecks.due(start + delay, MAX_RECHECKED_BLOCKS),
+                vec![(7, HASH)],
+                "{delay:?}"
+            );
+            assert_eq!(
+                rechecks.due(start + delay, MAX_RECHECKED_BLOCKS),
+                vec![],
+                "{delay:?}"
+            );
         }
         let last = LOG_RECHECK_DELAYS[LOG_RECHECK_DELAYS.len() - 1];
-        assert_eq!(rechecks.due(start + last * 10), vec![]);
+        assert_eq!(
+            rechecks.due(start + last * 10, MAX_RECHECKED_BLOCKS),
+            vec![]
+        );
         assert_eq!(rechecks.0, vec![]);
     }
 
@@ -193,11 +219,32 @@ mod tests {
             rechecks.remember(number, B256::with_last_byte(number as u8), start);
         }
         let asked: Vec<u64> = rechecks
-            .due(start + LOG_RECHECK_DELAYS[0])
+            .due(start + LOG_RECHECK_DELAYS[0], MAX_RECHECKED_BLOCKS)
             .into_iter()
             .map(|(number, _)| number)
             .collect();
         assert_eq!(asked, (1..count).collect::<Vec<_>>());
+    }
+
+    /// A call with a smaller limit asks for the oldest due blocks alone, and the blocks it left
+    /// out are due at the next call, still at their first delay.
+    #[test]
+    fn blocks_past_the_limit_stay_due_for_the_next_call() {
+        let start = Instant::now();
+        let mut rechecks = Rechecks::default();
+        for number in 0..3 {
+            rechecks.remember(number, B256::with_last_byte(number as u8), start);
+        }
+        let first = start + LOG_RECHECK_DELAYS[0];
+        let numbers = |due: Vec<(u64, B256)>| due.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(numbers(rechecks.due(first, 2)), vec![0, 1]);
+        assert_eq!(numbers(rechecks.due(first, 2)), vec![2]);
+        assert_eq!(numbers(rechecks.due(first, 2)), Vec::<u64>::new());
+        let second = start + LOG_RECHECK_DELAYS[1];
+        assert_eq!(
+            numbers(rechecks.due(second, MAX_RECHECKED_BLOCKS)),
+            vec![0, 1, 2]
+        );
     }
 
     const CHAIN: honist_checkout::ChainId = honist_checkout::ChainId::new(84532);

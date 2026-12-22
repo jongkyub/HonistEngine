@@ -102,7 +102,7 @@ fn fetched_orders(raised: &[Raised]) -> BTreeSet<String> {
 
 /// `count` orders due together, each of whose checkout contract holds a payer with no payment
 /// event: the second fetch finds nothing for any of them, so each stays waiting.
-async fn stuck_orders(shop: &Shop, count: usize) -> Vec<Order> {
+pub async fn stuck_orders(shop: &Shop, count: usize) -> Vec<Order> {
     let terms = shop.due_terms().await;
     let mut orders = Vec::with_capacity(count);
     for _ in 0..count {

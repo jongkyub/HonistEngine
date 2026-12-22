@@ -116,13 +116,13 @@ const MESSAGES = {
   rejected: "You rejected the request in your wallet. Nothing more will be asked.",
   approval_failed: "The approval failed on chain. Nothing was paid.",
   approval_missing: "The approval has not reached the chain yet. Nothing was paid.",
-  payment_failed: "The payment failed on chain. Nothing was paid.",
+  payment_failed: "The payment failed. Nothing was paid.",
   refused: "The page stopped a wallet request this order does not name.",
   wallet_error: "Your wallet answered with an error: ",
   maybe_sent:
-    "The payment may still have been sent, and the page keeps checking the chain for it. Your wallet answered with an error: ",
+    "The page cannot tell what your wallet sent, and keeps checking the chain for a payment of this order. Your wallet answered with an error: ",
   // Before the text of each stop after a request that sends ended in MaybeSent (`refuse`).
-  sent_earlier: "The payment sent earlier may still arrive, and the page keeps checking for it. ",
+  sent_earlier: "A payment your wallet may have sent earlier can still arrive, and the page keeps checking for it. ",
 };
 
 const element = (id) => document.getElementById(id);
@@ -401,22 +401,28 @@ function showTimeLeft(window) {
   countdown = setInterval(tick, COUNTDOWN_MILLISECONDS);
 }
 
-/** The checks of `spendCheck` for this order and payer, with the screen saying what happens. */
-function checks() {
+/** The checks of `spendCheck` for this order and payer, with the screen saying what happens,
+ * through `asking`, the wallet of the pay that runs. Right before a request that carries a
+ * receiver check, it runs `waiting`. Once `overtaken()`, a check never ends and shows nothing
+ * (`halted`). */
+function checks(asking, overtaken, waiting) {
   const check = spendCheck({
     order,
     payer,
-    wallet,
+    wallet: asking,
     receiverAnswer,
     readNode,
     timeLimit,
     now: clocks,
   });
   return async (build) => {
+    if (overtaken()) return halted();
     show("checking");
     const checked = await check(build);
+    if (overtaken()) return halted();
     if (callsCheckout(order, checked.request)) {
       showTimeLeft(checked.window);
+      waiting();
     } else {
       show("paying");
     }
@@ -494,18 +500,53 @@ const endWatch = () => {
   watching += 1;
 };
 
-/** Pays the order, after it ends any watch, so a retry never leaves two. After the payment is
- * sent, it watches for its failure on chain (`failureWatch`), and on a failure goes to
- * `nothingPaid`, with a way to try again. */
+/** A step of a pay that a watch took over from: it never ends, so nothing of that pay runs after
+ * it. */
+const halted = () => new Promise(() => {});
+
+/** Pays the order, after it ends any watch, so a retry never leaves two.
+ *
+ * From the first wallet request that carries a receiver check on, while the wallet's answer is
+ * open, it reads the engine and the order's payer on the chain as `maybeSent` does, and leaves the
+ * screen as it is (`watch` with no state). A read that fails is no news, and paying never waits
+ * for these reads. Once they show a payment, or the engine says the order expired, a watch takes
+ * over from this pay (paid, expired, or the payment on the chain): from then on this pay asks the
+ * wallet nothing, shows nothing, and starts nothing, and a late answer of the wallet is dropped.
+ *
+ * After the payment is sent, it watches for its failure on chain (`failureWatch`), and on a
+ * failure goes to `nothingPaid`, with a way to try again. */
 async function pay() {
   endWatch();
+  const own = watching;
+  const overtaken = () => own !== watching;
+  let reading = false;
+  const readWhileWaiting = () => {
+    if (reading) return;
+    reading = true;
+    watch(null, { next: payerOnChain });
+  };
+  const asking = {
+    request: (method, params) => (overtaken() ? halted() : wallet.request(method, params)),
+  };
   let sent;
   try {
-    sent = await payOrder({ order, payer, wallet, check: checks(), waitForApproval: approvalLands, timeLimit, now: clocks, start });
+    sent = await payOrder({
+      order,
+      payer,
+      wallet: asking,
+      check: checks(asking, overtaken, readWhileWaiting),
+      waitForApproval: (hash) => (overtaken() ? halted() : approvalLands(hash)),
+      timeLimit,
+      now: clocks,
+      start,
+    });
   } catch (error) {
+    if (overtaken()) return;
+    endWatch();
     await stopped(error);
     return;
   }
+  if (overtaken()) return;
   const failed = failureWatch({ sent, wallet, readNode, timeLimit });
   await watch("sent", {
     next: async () => {
@@ -516,14 +557,18 @@ async function pay() {
 }
 
 /** Shows `state`, with `shown` as the rest of what `show` takes, and reads the engine until it
- * says the order is paid or expired; only the engine says paid. After each read it runs `next`,
- * whose answer is null to read on, or the step the page takes instead. A watch ends once a newer
- * one starts or `pay` starts, so two never run at once. */
+ * says the order is paid or expired, which it then shows; only the engine says paid. After each
+ * read it runs `next`, whose answer is null to read on, or the step the page takes instead. A
+ * watch ends once a newer one starts or `pay` starts, so two never run at once. With `state` null,
+ * the watch leaves the screen and the watch that runs as they are, and ends with them: the reads
+ * of `pay` while the wallet's answer is open. */
 async function watch(state, { shown = {}, next = async () => null } = {}) {
-  endWatch();
+  if (state !== null) {
+    endWatch();
+    show(state, shown);
+  }
   const own = watching;
   const ended = () => own !== watching;
-  show(state, shown);
   for (;;) {
     await sleep(ENGINE_POLL_MILLISECONDS);
     if (ended()) return undefined;
@@ -535,10 +580,12 @@ async function watch(state, { shown = {}, next = async () => null } = {}) {
     }
     if (ended()) return undefined;
     if (latest !== null && PAID_STATUSES.includes(latest.status)) {
+      endWatch();
       show("paid");
       return undefined;
     }
     if (latest?.status === "expired") {
+      endWatch();
       show("expired");
       return undefined;
     }

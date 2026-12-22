@@ -12,8 +12,8 @@ use alloy_primitives::{Address, B256, Bytes, U64, keccak256};
 use alloy_rpc_client::RpcClient;
 use alloy_sol_types::SolCall;
 use alloy_transport::TransportError;
-use honist_chain::{PROVIDER_CALL_TIMEOUT, ProviderName};
-use honist_checkout::{CheckedAt, CheckoutDeployment, OrderTerms};
+use honist_chain::{PROVIDER_CALL_TIMEOUT, ProviderName, REFETCH_WINDOW_BLOCKS};
+use honist_checkout::{CheckedAt, CheckoutDeployment, ORDER_PAID_TOPIC0, OrderTerms};
 use serde_json::json;
 use url::Url;
 
@@ -48,6 +48,7 @@ pub enum Read {
     ReceiverCheckLifetime,
     HashReceiverCheck,
     Code,
+    LogWindow,
 }
 
 impl Read {
@@ -62,6 +63,7 @@ impl Read {
             Self::ReceiverCheckLifetime => "RECEIVER_CHECK_LIFETIME()",
             Self::HashReceiverCheck => "hashReceiverCheck(probe)",
             Self::Code => "eth_getCode",
+            Self::LogWindow => "eth_getLogs",
         }
     }
 }
@@ -177,6 +179,23 @@ impl Provider {
         self.request(Read::Code, "eth_getCode", json!([address, LATEST]))
             .await
     }
+
+    /// Asks for the `OrderPaid` logs of the `REFETCH_WINDOW_BLOCKS` blocks up to the provider's
+    /// newest block in one `eth_getLogs` request, as the chain reader's second fetch asks for one
+    /// window. Only whether the provider answers counts: the logs are not read.
+    async fn log_window(&self) -> Result<(), ProviderFailed> {
+        let newest = self.block_number().await?;
+        let from = newest.saturating_sub(REFETCH_WINDOW_BLOCKS - 1);
+        let filter = json!({
+            "fromBlock": U64::from(from),
+            "toBlock": U64::from(newest),
+            "topics": [ORDER_PAID_TOPIC0],
+        });
+        let _: Vec<serde_json::Value> = self
+            .request(Read::LogWindow, "eth_getLogs", json!([filter]))
+            .await?;
+        Ok(())
+    }
 }
 
 /// The two providers of the chain, `RPC_URL_PRIMARY` and `RPC_URL_SECONDARY`.
@@ -222,6 +241,13 @@ impl Providers {
     /// The newest block number each provider has.
     pub async fn block_numbers(&self) -> Result<Both<u64>, ProviderFailed> {
         self.both(Provider::block_number).await
+    }
+
+    /// Whether each provider answers one `eth_getLogs` request over `REFETCH_WINDOW_BLOCKS`
+    /// blocks up to its newest block.
+    pub async fn log_windows(&self) -> Result<(), ProviderFailed> {
+        self.both(Provider::log_window).await?;
+        Ok(())
     }
 
     /// `decimals()` of the ERC-20 at `token`.

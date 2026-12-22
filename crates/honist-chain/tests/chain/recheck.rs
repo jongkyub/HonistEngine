@@ -39,7 +39,7 @@ const LAST_DELAY: Duration = LOG_RECHECK_DELAYS[LOG_RECHECK_DELAYS.len() - 1];
 ///
 /// Runtime code: PUSH0; loop: JUMPDEST, DUP1, CALLDATASIZE, GT, ISZERO, PUSH1 end, JUMPI, DUP1,
 /// CALLDATALOAD, PUSH0, PUSH0, LOG1, PUSH1 32, ADD, PUSH1 loop, JUMP; end: JUMPDEST, STOP.
-const TOPIC_EMITTER: &str = "5f5b80361115601457\
+pub const TOPIC_EMITTER: &str = "5f5b80361115601457\
                              80355f5fa1602001600156\
                              5b00";
 /// The safety review's spam contract: its runtime code emits `SPAM_LOGS` logs with no data, the
@@ -57,7 +57,7 @@ const SPAM_GAS: u64 = 24_000_000;
 
 /// Deploys `runtime`, hex, behind init code that returns it: PUSH1 length, DUP1, PUSH1 9, PUSH0,
 /// CODECOPY, PUSH0, RETURN. Returns its address.
-async fn deploy_runtime(anvil: &Anvil, runtime: &str) -> Address {
+pub async fn deploy_runtime(anvil: &Anvil, runtime: &str) -> Address {
     let runtime = alloy_primitives::hex::decode(runtime.replace(' ', "")).expect("runtime hex");
     let length = u8::try_from(runtime.len()).expect("a runtime of one PUSH1 length");
     let mut init =
@@ -89,7 +89,7 @@ fn topics_covering(address: Address) -> Vec<B256> {
 /// Mines one block whose `logsBloom` holds the bits of `checkout`'s address and of the `OrderPaid`
 /// topic, through logs of `stranger`, a `TOPIC_EMITTER`: the block holds no log of `checkout`.
 /// Returns the block's number.
-async fn spoof(anvil: &Anvil, stranger: Address, checkout: Address) -> u64 {
+pub async fn spoof(anvil: &Anvil, stranger: Address, checkout: Address) -> u64 {
     let mut topics = topics_covering(checkout);
     topics.push(ORDER_PAID_TOPIC0);
     let data: Vec<u8> = topics.iter().flat_map(|topic| topic.0).collect();

@@ -24,19 +24,25 @@ pub use provider::{Endpoints, ProviderError, ProviderName, SameOrigin};
 pub use reader::{ChainReader, Polled, ReaderError, StartError};
 
 /// The most blocks one read asks a provider for, the re-read stored tip included, and the most
-/// blocks one poll stores, a recovery included. Base Sepolia makes one block every 0.2 s (`docs/requirements.md`, appendix "Finality"), so a reader
-/// that made a round trip per block could not catch up after a pause. 100 is a starting value:
-/// the providers' batch limits, which fix it, are measured in unit U15.
+/// blocks one poll stores, a recovery included. Base Sepolia makes one block every 0.2 s
+/// (`docs/requirements.md`, appendix "Finality"), so a reader that made a round trip per block
+/// could not catch up after a pause. Providers limit batches below this: measured on 2026-12-17,
+/// `https://sepolia.base.org` answers 25 requests a second, counted per request inside a batch, and
+/// gives an error to the requests past that or HTTP 429 to the whole batch; thirdweb refuses a
+/// batch above 25 with HTTP 413, and one of its nodes above 10; Tenderly answers 10 headers in a
+/// batch and refuses 100 with HTTP 429; PublicNode answers a batch of 100. So the reader starts
+/// each kind of batch at this size and halves it after a refusal, and 100 stays the most it ever
+/// asks for.
 pub const MAX_BLOCKS_PER_POLL: u64 = 100;
 
 /// How long the reader waits after a poll that left nothing more to read. One second is five
 /// Base Sepolia blocks, so a block is stored about a second after both providers have it. A
-/// starting value, like `MAX_BLOCKS_PER_POLL`, until unit U15 measures the providers.
+/// starting value until unit U15 measures the providers.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// The longest one provider call may take before the provider counts as unreachable for that
-/// poll. The read of a poll range is one call: the batch of up to `MAX_BLOCKS_PER_POLL` header
-/// requests and the batch of log requests that follows it share one bound. Two poll intervals:
+/// poll. The read of a poll range is one call: the batch of header requests and the batch of log
+/// requests that follows it share one bound. Two poll intervals:
 /// a provider that answers slower than that holds every `paid` message back by more than ten
 /// Base Sepolia blocks. A starting value until unit U15 measures the providers.
 pub const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -84,18 +90,23 @@ pub const MAX_RECORDS_PER_CHECK: u32 = 100;
 /// one `OrderPaid` log per order id, so at most `MAX_REFETCH_ORDERS_PER_POLL`. The expiry and the
 /// finality step go on in the next poll from where this one stopped and start over once they
 /// reach the end, as the check does, so an order a step cannot move never keeps a later one from
-/// its turn. A starting value until unit U15 measures the providers' batch limits.
+/// its turn. Each step's own batch, which halves after a provider refuses a batch of that step,
+/// caps the orders of the expiry and the finality step further: providers refuse batches above 10
+/// or 25 requests (measured on 2026-12-17, see `MAX_BLOCKS_PER_POLL`).
 pub const MAX_ORDERS_PER_STEP: u32 = 100;
 
 /// The most blocks one `eth_getLogs` request of the second fetch spans: the fetch of a checkout
 /// contract's `OrderPaid` logs for one order id, made when the contract shows a payer the engine
-/// holds no payment record for. One request per window, all in one batch. A starting value, like
-/// `MAX_BLOCKS_PER_POLL`, until unit U15 measures the providers' range limits.
+/// holds no payment record for. One request per window, all in one batch. Measured on 2026-12-17,
+/// Tenderly answers five windows of 1,000 blocks in a batch, and `https://sepolia.base.org` spans
+/// at most 200 blocks, so `honist run` checks at its start that each provider answers one request
+/// over this many blocks.
 pub const REFETCH_WINDOW_BLOCKS: u64 = 1_000;
 
 /// The most `eth_getLogs` windows the second fetch of one poll sends to each provider: the size of
-/// the header batch a poll already sends, `MAX_BLOCKS_PER_POLL`. An order whose range alone needs
-/// more windows is fetched alone, in a poll of its own, so no order goes without its fetch.
+/// the largest header batch a poll sends, `MAX_BLOCKS_PER_POLL`, and never more than the reader's
+/// batch. An order whose range alone needs more windows is fetched alone, in a poll of its own, so
+/// no order goes without its fetch.
 pub const MAX_REFETCH_WINDOWS_PER_POLL: u64 = MAX_BLOCKS_PER_POLL;
 
 /// The most orders the second fetch of one poll fetches for. An order of the default 15-minute

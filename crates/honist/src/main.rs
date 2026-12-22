@@ -20,7 +20,7 @@ use crate::checks::{Check, Refusal};
 use crate::contract::NewContract;
 
 const USAGE: &str = "usage: honist run | honist migrate | honist contract add --address A \
-                     --signer S --deployed-block N --code-hash H | honist app register --name N \
+                     --signer S --deployed-block N | honist app register --name N \
                      --webhook-url U [--page-lifetime S] | honist app payout-change --app-id A \
                      [--page-lifetime S]";
 

@@ -1,5 +1,6 @@
 //! `honist contract add`: checks the worker role's connection and the schema as `honist run` does,
-//! compares the deployed contract's `SIGNER()` and code hash with the command's, checks that both
+//! compares the deployed contract's `SIGNER()` with the command's and its code hash with the hash
+//! that this release's checkout contract has at that address with that signer, checks that both
 //! providers have the deployed block, adds a checkout contract row, checks the deployed contract
 //! through both providers, and puts the row into use only when every check passes
 //! (`docs/checkout-contract.md`, "How the engine checks a new checkout contract").
@@ -13,7 +14,7 @@ use honist_db::Db;
 use honist_keys::open_order_signer;
 use sqlx::PgPool;
 
-use crate::checks::{self, Check, OnChain, Refusal};
+use crate::checks::{self, Check, OnChain, PoolNotes, Refusal};
 use crate::settings::ContractSettings;
 
 /// The worker connections `contract add` uses: one at a time.
@@ -22,10 +23,9 @@ const POOL_SIZE: u32 = 1;
 pub const ADDRESS: &str = "--address";
 pub const SIGNER: &str = "--signer";
 pub const DEPLOYED_BLOCK: &str = "--deployed-block";
-pub const CODE_HASH: &str = "--code-hash";
 
 /// The flags of `contract add`.
-const FLAGS: [&str; 4] = [ADDRESS, SIGNER, DEPLOYED_BLOCK, CODE_HASH];
+const FLAGS: [&str; 3] = [ADDRESS, SIGNER, DEPLOYED_BLOCK];
 
 /// The row `contract add` puts into use, from the command line.
 #[derive(Debug)]
@@ -33,8 +33,6 @@ pub struct NewContract {
     pub address: Address,
     pub signer: Address,
     pub deployed_block: u64,
-    /// The `keccak256` of the runtime code this engine release expects at `address`.
-    pub code_hash: B256,
 }
 
 /// Why the command line is not one `contract add` takes. No variant holds an argument's text.
@@ -54,12 +52,11 @@ pub enum UsageError {
 }
 
 impl NewContract {
-    /// Reads `--address A --signer S --deployed-block N --code-hash H`, in any order.
+    /// Reads `--address A --signer S --deployed-block N`, in any order.
     pub fn parse(args: &[&str]) -> Result<Self, UsageError> {
         let mut address = None;
         let mut signer = None;
         let mut deployed_block = None;
-        let mut code_hash = None;
         let mut args = args.iter().copied().enumerate();
         while let Some((index, flag)) = args.next() {
             let value = args.next().map(|(_, value)| value);
@@ -69,7 +66,6 @@ impl NewContract {
                 DEPLOYED_BLOCK => {
                     deployed_block = Some(value_of(DEPLOYED_BLOCK, value, "a block number")?);
                 }
-                CODE_HASH => code_hash = Some(value_of(CODE_HASH, value, "a 32-byte hex hash")?),
                 other => {
                     return Err(crate::joined_flag(other, &FLAGS)
                         .map_or(UsageError::Unknown(index + 1), UsageError::Joined));
@@ -80,7 +76,6 @@ impl NewContract {
             address: address.ok_or(UsageError::Missing(ADDRESS))?,
             signer: signer.ok_or(UsageError::Missing(SIGNER))?,
             deployed_block: deployed_block.ok_or(UsageError::Missing(DEPLOYED_BLOCK))?,
-            code_hash: code_hash.ok_or(UsageError::Missing(CODE_HASH))?,
         })
     }
 }
@@ -97,34 +92,42 @@ fn value_of<T: FromStr>(
 }
 
 pub async fn add(contract: NewContract) -> ExitCode {
-    match checked_add(contract).await {
+    let mut notes = PoolNotes::default();
+    match checked_add(contract, &mut notes).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(refusal) => {
-            refusal.log("the checkout contract row is not put into use");
+            notes
+                .explain(refusal)
+                .log("the checkout contract row is not put into use");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn checked_add(contract: NewContract) -> Result<(), Refusal> {
+async fn checked_add(contract: NewContract, notes: &mut PoolNotes) -> Result<(), Refusal> {
     let settings =
         ContractSettings::read().map_err(|error| Refusal::new(Check::Settings, error))?;
     let chain = settings.chain.chain;
     let token = settings.chain.token;
     let (_, _, providers) = checks::providers(&settings.chain).await?;
-    let (worker, _) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;
+    let (worker, _) = checks::command_worker(&settings.worker_database, POOL_SIZE, notes).await?;
     let deployment = CheckoutDeployment {
         chain_id: chain,
         contract: contract.address,
         signer: contract.signer,
     };
+    // The code this release's checkout contract has at that address with that signer, so the code
+    // of any other contract fails, also one that answers every other check as this one does.
+    let code_hash = deployment
+        .expected_code_hash()
+        .map_err(|error| Refusal::new(Check::ContractCodeHash, error))?;
     // A signer, a code hash, or a deployed block that the chain does not confirm stops the
     // command before it writes the row: only the database's owner could remove that row, and the
     // same command with the right value would find a row with other fields.
     checks::signer_on_chain(&providers, &deployment).await?;
-    checks::code_on_chain(&providers, contract.address, contract.code_hash).await?;
+    checks::code_on_chain(&providers, contract.address, code_hash).await?;
     checks::deployed_block_on_chain(&providers, contract.deployed_block).await?;
-    let row = insert(&worker, chain, &contract).await?;
+    let row = insert(&worker, chain, &contract, code_hash).await?;
     match row {
         Stored::InUse => {
             tracing::info!(
@@ -140,13 +143,9 @@ async fn checked_add(contract: NewContract) -> Result<(), Refusal> {
             open_order_signer(settings.signing_key.source().await, deployment)
                 .await
                 .map_err(|error| Refusal::new(Check::SigningKey, error))?;
-            let on_chain = checks::contract_on_chain(
-                &providers,
-                &deployment,
-                contract.code_hash,
-                token.address,
-            )
-            .await?;
+            let on_chain =
+                checks::contract_on_chain(&providers, &deployment, code_hash, token.address)
+                    .await?;
             match on_chain {
                 OnChain::Matches => put_into_use(&worker, chain, id).await?,
                 OnChain::Retired => {
@@ -177,12 +176,14 @@ enum Stored {
 
 type StoredColumns = (i64, Db<Address>, i64, Db<B256>, bool, bool);
 
-/// Adds the row, or finds the row an earlier `contract add` of the same address added. A row
-/// with other fields, or a retired row, is refused: a retired contract never comes back.
+/// Adds the row with `code_hash` as its expected code hash, or finds the row an earlier `contract
+/// add` of the same address added. A row with other fields, or a retired row, is refused: a
+/// retired contract never comes back.
 async fn insert(
     worker: &PgPool,
     chain: ChainId,
     contract: &NewContract,
+    code_hash: B256,
 ) -> Result<Stored, Refusal> {
     let database =
         |error: sqlx::Error| Refusal::new(Check::CheckoutContract, checks::statement_error(&error));
@@ -200,11 +201,11 @@ async fn insert(
     .bind(Db(contract.address))
     .bind(Db(contract.signer))
     .bind(deployed_block)
-    .bind(Db(contract.code_hash))
+    .bind(Db(code_hash))
     .execute(worker)
     .await
     .map_err(database)?;
-    let (id, signer, block, code_hash, verified, retired): StoredColumns = sqlx::query_as(
+    let (id, signer, block, stored_hash, verified, retired): StoredColumns = sqlx::query_as(
         "SELECT id, signer, deployed_block, code_hash, verified_at IS NOT NULL, \
          retired_at IS NOT NULL FROM checkout_contracts WHERE chain_id = $1 AND address = $2",
     )
@@ -213,7 +214,7 @@ async fn insert(
     .fetch_one(worker)
     .await
     .map_err(database)?;
-    if (signer.0, block, code_hash.0) != (contract.signer, deployed_block, contract.code_hash) {
+    if (signer.0, block, stored_hash.0) != (contract.signer, deployed_block, code_hash) {
         return Err(Refusal::new(
             Check::CheckoutContract,
             format!(
@@ -222,7 +223,7 @@ async fn insert(
                 chain.get(),
                 contract.address,
                 signer.0,
-                code_hash.0
+                stored_hash.0
             ),
         ));
     }

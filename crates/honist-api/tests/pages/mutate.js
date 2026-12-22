@@ -1,14 +1,14 @@
 // Shows that the page script tests (link_page.test.js and payout_page.test.js) fail for a wrong
-// version of the link page's script (checkout-page/link.mjs) or the payout page's inline script,
-// one wrong version at a time. `just check-api-mutants` runs this script before the API's own
+// version of the link page's script (checkout-page/link.mjs), of the WalletConnect module it
+// imports (checkout-page/walletconnect.mjs), or of the payout page's inline script, one wrong
+// version at a time. `just check-api-mutants` runs this script before the API's own
 // wrong versions.
 //
 // Usage: node crates/honist-api/tests/pages/mutate.js [WORD...]
 // With words, it runs only the wrong versions whose name holds one of them.
 //
-// The script copies the two scripts, the modules the link page imports (checkout-page/wallets.mjs,
-// walletconnect.mjs, and qr.mjs),
-// and this folder into target/page-mutants, in the repository's layout, and edits only the copy.
+// The script copies the three scripts, the other modules the link page imports
+// (checkout-page/wallets.mjs and qr.mjs), and this folder into target/page-mutants, in the repository's layout, and edits only the copy.
 // One wrong version replaces one text of a page (the text must occur exactly once), runs the tests
 // of the copy, and writes the page back. A wrong version is caught when at least one test fails; a
 // wrong version that names a test is caught only when that test fails. Before the first one, the
@@ -29,9 +29,12 @@ const TESTS = path.join("crates", "honist-api", "tests", "pages");
 const PAGES = {
   link: path.join("checkout-page", "link.mjs"),
   payout: path.join("crates", "honist-api", "src", "payout_page", "page.html"),
+  walletconnect: path.join("checkout-page", "walletconnect.mjs"),
 };
-// The files a page script imports, copied beside it.
-const IMPORTED = ["wallets.mjs", "walletconnect.mjs", "qr.mjs"].map((name) => path.join("checkout-page", name));
+// The two pages whose scripts each write the texts of ON_BOTH_PAGES in their own way.
+const BOTH_PAGES = ["link", "payout"];
+// The other files the link page's script imports, copied beside it.
+const IMPORTED = ["wallets.mjs", "qr.mjs"].map((name) => path.join("checkout-page", name));
 // One run of the page tests takes under a second.
 const RUN_TIMEOUT_MS = 60 * 1000;
 const FAILED_TEST = /^\s*not ok \d+ - (.+)$/gm;
@@ -51,7 +54,7 @@ const ENABLED_AGAIN = {
 };
 /** A wrong version that changes `text` (a string for both pages, or one per page) by `change`. */
 const each = (text, change) =>
-  Object.fromEntries(Object.keys(PAGES).map((page) => {
+  Object.fromEntries(BOTH_PAGES.map((page) => {
     const old = typeof text === "string" ? text : text[page];
     return [page, [old, change(old)]];
   }));
@@ -153,6 +156,11 @@ const ON_ONE_PAGE = [
   ["a wallet that throws something other than an Error shows no reason (P14)", "link",
     "(error && error.message ? error.message : String(error))", "(error.message)",
     "a wallet that throws a string, an object, null, or a number shows a refusal"],
+  // A phone wallet that changes its account after the page took it gets no request.
+  ["a phone wallet's changed account not checked", "walletconnect",
+    "      if (given !== null && !held.some((account) => account.toLowerCase() === given.toLowerCase())) {\n",
+    "      if (false) {\n",
+    "a phone wallet that changes its account after the user confirmed the address gets no signature request, and the page posts no proof"],
 ];
 
 const MUTANTS = [

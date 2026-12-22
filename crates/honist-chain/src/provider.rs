@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use alloy_primitives::{Address, B256, Bloom, Bytes};
 use alloy_rpc_client::RpcClient;
@@ -253,6 +253,9 @@ pub(crate) struct Provider {
     /// A `HeaderAnswers` as its number: what the provider's header answers for blocks below
     /// `newest` said since [`Provider::take_header_answers`] last ran.
     header_answers: AtomicU8,
+    /// Whether the provider answered one request of a batch with an error, or gave no answer to
+    /// it, since [`Provider::take_refused`] last ran.
+    refused: AtomicBool,
 }
 
 /// What a provider's header answers for blocks below its own newest block said over one poll, in
@@ -295,7 +298,26 @@ impl Provider {
             client: RpcClient::new_http(url),
             newest: AtomicU64::new(0),
             header_answers: AtomicU8::new(HeaderAnswers::NotAsked as u8),
+            refused: AtomicBool::new(false),
         }
+    }
+
+    /// Notes that the provider refused one request of a batch.
+    fn note_refusal(&self) {
+        self.refused.store(true, Ordering::Relaxed);
+    }
+
+    /// `answer`, one request's answer of a batch, after it notes an error as a refusal.
+    fn noted<T, E>(&self, answer: Result<T, E>) -> Result<T, E> {
+        if answer.is_err() {
+            self.note_refusal();
+        }
+        answer
+    }
+
+    /// Whether the provider refused one request of a batch since the last call.
+    pub(crate) fn take_refused(&self) -> bool {
+        self.refused.swap(false, Ordering::Relaxed)
     }
 
     /// Notes the provider's answer for the header of block `number`: a header, or null. Only a
@@ -416,7 +438,7 @@ impl Provider {
                         .transpose()?
                         .map(|h| h.hash))
                 });
-                hashes.push(hash.map_err(|error| error.redacted(&self.url)));
+                hashes.push(self.noted(hash).map_err(|error| error.redacted(&self.url)));
             }
             Ok(hashes)
         })
@@ -483,7 +505,9 @@ impl Provider {
                     let logs = answer
                         .map_err(rpc)
                         .and_then(|logs| chain_logs(&block, logs, &addresses));
-                    block.logs = logs.map_err(|error| error.redacted(&self.url))?;
+                    block.logs = self
+                        .noted(logs)
+                        .map_err(|error| error.redacted(&self.url))?;
                     Ok(block)
                 })
                 .collect())
@@ -592,7 +616,10 @@ impl Provider {
                 C::abi_decode_returns_with_config(&answer, AbiDecoderConfig::new().strict(true))
                     .map_or(CallAnswer::Unreadable(answer), CallAnswer::Read)
             }
-            Err(error) => CallAnswer::Failed(rpc(error).redacted(&self.url)),
+            Err(error) => {
+                self.note_refusal();
+                CallAnswer::Failed(rpc(error).redacted(&self.url))
+            }
         }
     }
 
@@ -637,11 +664,11 @@ impl Provider {
                 .collect::<Result<Vec<_>, _>>()?;
             batch.send().await.map_err(rpc)?;
             for (&(read, from, to), answer) in windows.iter().zip(answers) {
-                let blocks = answer.await.map_err(rpc).and_then(|logs| {
+                let blocks = self.noted(answer.await.map_err(rpc).and_then(|logs| {
                     logs.iter()
                         .map(|log| refetched(&reads[read], from, to, log))
                         .collect::<Result<Vec<_>, _>>()
-                });
+                }));
                 match (&mut found[read], blocks) {
                     (Ok(earlier), Ok(blocks)) => earlier.extend(blocks),
                     (answer @ Ok(_), Err(error)) => *answer = Err(error.redacted(&self.url)),
@@ -658,7 +685,8 @@ impl Provider {
     /// `contracts`. A node that does not hold the block a hash names answers with an error, so
     /// `blocks` is cut before the first block whose request gets one, and that error is one warn
     /// event, with each part of the URL replaced, and no alert: a node that lags behind its own
-    /// head answers so for a moment.
+    /// head answers so for a moment. A provider past its limit of requests a second answers so too,
+    /// so the error counts as a refusal of the batch ([`Provider::take_refused`]).
     async fn add_logs(
         &self,
         blocks: &mut Vec<BlockFacts>,
@@ -675,6 +703,7 @@ impl Provider {
             let logs = match answer {
                 Ok(logs) => logs,
                 Err(error) if error.is_error_resp() => {
+                    self.note_refusal();
                     tracing::warn!(
                         warning = "log_request_failed",
                         chain = self.chain.get(),

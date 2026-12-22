@@ -24,10 +24,7 @@ fn commands(deployment: &Deployment, app_id: &str) -> Vec<(Vec<String>, &'static
         (owned(&["run"]), "DATABASE_URL_HTTP"),
         (owned(&["run"]), "DATABASE_URL_WORKER"),
         (owned(&["migrate"]), "DATABASE_URL_OWNER"),
-        (
-            Deployment::add_args(&contract, contract.code_hash),
-            "DATABASE_URL_WORKER",
-        ),
+        (Deployment::add_args(&contract), "DATABASE_URL_WORKER"),
         (
             owned(&[
                 "app",

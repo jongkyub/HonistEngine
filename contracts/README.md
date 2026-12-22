@@ -67,3 +67,30 @@ The first prints the keccak256 of the runtime code a deployment with those value
 build's bytecode with the deployment's immutables written in. The engine compares the same value with
 keccak256 of `eth_getCode` before it uses a checkout contract. The second deploys to a local anvil and
 checks that the two hashes are equal.
+
+The engine computes that hash itself, so `honist contract add` takes no hash from the operator. It reads
+the bytecode and the place of each immutable from `src/Checkout.runtime.json`, which is built into the
+binary. After an edit to a source file of the contract, rerun the script below and commit the new file.
+`just check-runtime-code` fails while the file differs from a fresh build.
+
+```sh
+script/runtime-code.sh
+```
+
+## Deploy
+
+```sh
+SIGNER=$(cast wallet address --keystore KEY_FOLDER/signing-key.json)
+forge create src/Checkout.sol:Checkout --rpc-url "$RPC_URL" --keystore KEY_FOLDER/deployer.json --broadcast --constructor-args "$SIGNER"
+cast receipt --rpc-url "$RPC_URL" TRANSACTION_HASH blockNumber
+```
+
+The constructor takes one argument, the engine's signing address, which the first command reads from the signing
+key file after it asks for the file's passphrase. A key in AWS KMS gives its address through `cast wallet address
+--aws`, with the key id in `AWS_KMS_KEY_ID`. The deployer account in `deployer.json`, a key file made with `cast
+wallet new` like the signing key file, sends the transaction and pays its fee in the chain's fee token, ETH on
+Base Sepolia, so it must hold ETH. It need not be the signing key. `forge create` prints the contract's address
+after `Deployed to:` and the transaction after `Transaction hash:`. The deployed block comes from the deploy
+receipt, which the third command reads. The engine takes the three values with `honist contract add --address A
+--signer S --deployed-block N`. `docs/runbook.md`, "First deployment", gives the steps around it and how to make
+the key files.

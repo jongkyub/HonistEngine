@@ -184,7 +184,8 @@ let linkLoads = 0;
  * `wallet` is `{ accounts, signature }`: the accounts the phone approves the session with and the
  * signature it answers `personal_sign` with. Each request over the session goes into `calls` as
  * the wallet "phone". The phone records each end of its pairing or session in `ended`;
- * `approve()` approves the pairing that waits, and `uri` is the address the page showed.
+ * `approve()` approves the pairing that waits, `uri` is the address the page showed, and
+ * `session` is the session it approved, whose accounts a test can change.
  */
 function standInPhone(wallet, calls) {
   const phone = { ended: [], uri: null, approve: null };
@@ -224,6 +225,7 @@ function standInPhone(wallet, calls) {
           const accounts = answering.accounts.map((account) => `${chains[0]}:${account}`);
           provider.session = { topic: PHONE_TOPIC, namespaces: { eip155: { accounts, methods, events: [] } } };
           sessions.set(PHONE_TOPIC, provider.session);
+          answering.session = provider.session;
           return provider.session;
         },
         async cleanupPendingPairings(options) {

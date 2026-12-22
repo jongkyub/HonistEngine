@@ -36,7 +36,7 @@ async fn a_good_start_signs_orders_for_the_contract_reads_blocks_and_delivers_me
     let mut deployment = Deployment::new().await;
     let contract = deployment.contract;
     assert!(
-        deployment.add_contract(&contract, contract.code_hash).await,
+        deployment.add_contract(&contract).await,
         "contract add failed"
     );
     assert_eq!(deployment.rows().await, [(contract.address, true, false)]);
@@ -221,16 +221,12 @@ async fn a_contract_retired_on_chain_while_the_engine_was_down() {
 async fn a_retired_contract_gets_no_other_check() {
     let deployment = Deployment::new().await;
     let contract = deployment.contract;
-    // The row's code hash is one byte off, which the code hash check would refuse; `retired()`
-    // comes first and ends the checks of a retired contract.
-    let mut code_hash = contract.code_hash;
-    code_hash.0[0] ^= 1;
-    deployment
-        .add_row_in_use(&checkout::Contract {
-            code_hash,
-            ..contract
-        })
-        .await;
+    // Both providers answer the code read with no code, which the code hash check would refuse;
+    // `retired()` comes first and ends the checks of a retired contract.
+    for proxy in [&deployment.primary, &deployment.secondary] {
+        proxy.rewrite("eth_getCode", |_, result| *result = serde_json::json!("0x"));
+    }
+    deployment.add_row_in_use(&contract).await;
     checkout::retire(&deployment.anvil, &contract, &deployment.key).await;
     let (engine, _) = deployment.start().await;
     assert_eq!(engine.alerts("checkout_contract_retired").len(), 1);
@@ -302,7 +298,7 @@ async fn a_row_retired_while_the_engine_runs_gets_no_new_order() {
 
     // A row that `contract add` puts into use while the engine runs: the engine checked another.
     let next = checkout::deploy_checkout(&deployment.anvil, deployment.key.address()).await;
-    assert!(deployment.add_contract(&next, next.code_hash).await);
+    assert!(deployment.add_contract(&next).await);
     let (status, order) = post_order(&address, &app, "order-3").await;
     assert_ne!(status, SIGNED, "{order}");
     assert_eq!(
@@ -357,7 +353,7 @@ async fn a_row_a_failed_add_leaves_gets_no_order_and_stops_no_start() {
     let next = checkout::deploy_checkout(&deployment.anvil, deployment.key.address()).await;
     // The add stops after its insert, at `retired()`, which one provider does not answer.
     deployment.secondary.fail(Read::Retired, Fault::Drop);
-    assert!(!deployment.add_contract(&next, next.code_hash).await);
+    assert!(!deployment.add_contract(&next).await);
     deployment.secondary.set(Behavior::Pass);
     assert_eq!(
         deployment.rows().await,

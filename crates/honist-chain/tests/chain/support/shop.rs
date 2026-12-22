@@ -159,6 +159,11 @@ impl Shop {
         self.reader.as_mut().expect("a running reader")
     }
 
+    /// Takes the running reader out of the shop, to run it on its own.
+    pub fn take_reader(&mut self) -> ChainReader {
+        self.reader.take().expect("a running reader")
+    }
+
     /// The database and the reader at once, for a change made while a poll is held.
     pub fn db_and_reader(&mut self) -> (&TestDb, &mut ChainReader) {
         (&self.db, self.reader.as_mut().expect("a running reader"))

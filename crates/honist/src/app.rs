@@ -21,7 +21,7 @@ use honist_db::AppId;
 use honist_keys::open_webhook_secret_key;
 use uuid::Uuid;
 
-use crate::checks::{self, Check, Refusal};
+use crate::checks::{self, Check, PoolNotes, Refusal};
 use crate::settings::{Hidden, PayoutChangeSettings, RegisterSettings};
 
 /// The worker connections each command uses: one at a time.
@@ -156,11 +156,15 @@ fn lifetime(value: Option<&str>) -> Result<Duration, UsageError> {
 }
 
 pub async fn register(command: Register) -> ExitCode {
-    finish(checked_register(command).await)
+    let mut notes = PoolNotes::default();
+    let done = checked_register(command, &mut notes).await;
+    finish(done, &notes)
 }
 
 pub async fn payout_change(command: PayoutChange) -> ExitCode {
-    finish(checked_payout_change(command).await)
+    let mut notes = PoolNotes::default();
+    let done = checked_payout_change(command, &mut notes).await;
+    finish(done, &notes)
 }
 
 /// Why an app command failed.
@@ -177,11 +181,11 @@ impl From<Refusal> for Failed {
     }
 }
 
-fn finish(done: Result<(), Failed>) -> ExitCode {
+fn finish(done: Result<(), Failed>, notes: &PoolNotes) -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failed::Refused(refusal)) => {
-            refusal.log("no payout page was opened");
+            notes.explain(refusal).log("no payout page was opened");
             ExitCode::FAILURE
         }
         Err(Failed::Unprinted(refusal)) => {
@@ -229,11 +233,12 @@ fn output_kept(lost: &str) -> Result<(), Refusal> {
     }
 }
 
-async fn checked_register(command: Register) -> Result<(), Failed> {
+async fn checked_register(command: Register, notes: &mut PoolNotes) -> Result<(), Failed> {
     output_kept(REGISTER_TO_NULL)?;
     let settings =
         RegisterSettings::read().map_err(|error| Refusal::new(Check::Settings, error))?;
-    let (worker, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;
+    let (worker, pool) =
+        checks::command_worker(&settings.worker_database, POOL_SIZE, notes).await?;
     let secret_key = open_webhook_secret_key(settings.webhook_key.source().await, settings.chain)
         .await
         .map_err(|error| Refusal::new(Check::WebhookKey, error))?;
@@ -264,11 +269,11 @@ async fn checked_register(command: Register) -> Result<(), Failed> {
     )
 }
 
-async fn checked_payout_change(command: PayoutChange) -> Result<(), Failed> {
+async fn checked_payout_change(command: PayoutChange, notes: &mut PoolNotes) -> Result<(), Failed> {
     output_kept(PAYOUT_CHANGE_TO_NULL)?;
     let settings =
         PayoutChangeSettings::read().map_err(|error| Refusal::new(Check::Settings, error))?;
-    let (_, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;
+    let (_, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE, notes).await?;
     let Hidden(origin) = &settings.public_origin;
     let page = start_payout_change(&pool, origin, command.page_lifetime, command.app)
         .await

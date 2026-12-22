@@ -164,11 +164,14 @@ export async function endWalletConnect() {
  * session holds no account on `chain`, every such request but `wallet_switchEthereumChain`, which
  * asks the wallet to add the chain, is refused with 4901 and sends nothing. The session is read
  * again at each request, so a session the wallet changed since an earlier request counts as it is
- * now. The wallet's
- * rejection with WalletConnect's own code counts as the user's rejection (4001) only for a request
- * the user confirms on the phone (`CONFIRMED_ON_THE_PHONE`). The phone's refusal of any other
- * request, such as `wallet_getCapabilities`, is never the user's rejection: a 4001 there comes back
- * as WalletConnect's code, and the checkout page takes it as it takes any other error of that
+ * now. Once it gave an account at `eth_requestAccounts`, it refuses every request with 4100 and
+ * sends nothing while that account, compared without regard to letter case, is not among the
+ * session's accounts on the chain it reports: the phone wallet changed its account, and the page
+ * then offers the wallets again. The wallet's rejection with WalletConnect's own code counts as
+ * the user's rejection (4001) only for a request the user confirms on the phone
+ * (`CONFIRMED_ON_THE_PHONE`). The phone's refusal of any other request, such as
+ * `wallet_getCapabilities`, is never the user's rejection: a 4001 there comes back as
+ * WalletConnect's code, and the checkout page takes it as it takes any other error of that
  * request. Once the session ends, by the wallet, by its expiry, or by `endWalletConnect`, a
  * request that waits and every later one end with 4100.
  */
@@ -178,6 +181,9 @@ function sessionProvider(provider, chain, methods) {
   let ended = false;
   const waiting = new Set();
   const lost = () => Object.assign(new Error("The WalletConnect session ended."), { code: UNAUTHORIZED });
+  const changed = () => Object.assign(lost(), { message: "The phone wallet changed its account." });
+  // The account this provider gave at its first `eth_requestAccounts`, null before.
+  let given = null;
   const end = () => {
     ended = true;
     for (const reject of waiting) reject(lost());
@@ -226,10 +232,15 @@ function sessionProvider(provider, chain, methods) {
       const accounts = namespace.accounts ?? [];
       const chains = [...new Set(accounts.map((account) => account.split(":").slice(0, 2).join(":")))];
       const current = chains.includes(chain) ? chain : chains[0];
+      const held = accounts.filter((account) => account.startsWith(`${current}:`)).map((account) => account.split(":")[2]);
+      if (given !== null && !held.some((account) => account.toLowerCase() === given.toLowerCase())) {
+        throw changed();
+      }
       const reference = (caip) => caip.split(":")[1];
       switch (method) {
         case "eth_requestAccounts":
-          return accounts.filter((account) => account.startsWith(`${current}:`)).map((account) => account.split(":")[2]);
+          given ??= held[0] ?? null;
+          return held;
         case "eth_chainId":
           return `0x${BigInt(reference(current ?? chain)).toString(16)}`;
         case "wallet_switchEthereumChain":

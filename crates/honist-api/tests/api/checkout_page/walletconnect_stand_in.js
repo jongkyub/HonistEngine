@@ -2,7 +2,7 @@
 // 2.26.1) that the committed browser tests give the engine in its place. It sets the global the
 // file sets, with the shapes of UniversalProvider that `checkout-page/walletconnect.mjs` uses, and
 // plays the relay and the phone wallet in the page itself: the test drives the phone through
-// `window.honistWalletConnect` (`approve`, `end`), and each session request goes to the test
+// `window.honistWalletConnect` (`approve`, `setAccounts`, `end`), and each session request goes to the test
 // wallet through the provider script's `honistTestProvider`, as the wallet "walletconnect".
 // It records what the page asks of it in `window.honistWalletConnect`: `inits` (the options of
 // `init` but the storage, and the page's address then), `connects`, `sent` (each session request
@@ -63,6 +63,11 @@
           };
           sessions.set(TOPIC, session);
           provider.session = session;
+          // The phone changes the accounts of its session on the chain, as a wallet app does when
+          // the user picks another account.
+          control.setAccounts = (changed) => {
+            session.namespaces.eip155.accounts = changed.map((account) => `${chains[0]}:${account}`);
+          };
           control.end = () => {
             sessions.delete(TOPIC);
             provider.session = undefined;

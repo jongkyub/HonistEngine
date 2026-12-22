@@ -1,6 +1,7 @@
 //! The engine's half of the checkout protocol in `contracts/src/ICheckout.sol`: the order id
 //! encoding, the terms digest, the receiver check digest, and the retire digest, signing,
-//! `OrderPaid` and `Retired` log decoding, the deadline rule, and the receiver check's window.
+//! `OrderPaid` and `Retired` log decoding, the deadline rule, the receiver check's window, and the
+//! code hash a deployment of `contracts/src/Checkout.sol` must have.
 //! `docs/checkout-contract.md` is the spec.
 //!
 //! `sol!` reads `ICheckout.sol` itself into the private `abi` module, so field names, order, and
@@ -13,8 +14,10 @@ use alloy_sol_types::abi::AbiDecoderConfig;
 use alloy_sol_types::{Eip712Domain, EventTopic, SolEvent, SolStruct, eip712_domain, sol_data};
 use uuid::Uuid;
 
+mod code;
 mod signer;
 
+pub use code::RuntimeCodeError;
 pub use signer::{
     OrderSigner, SIGNATURE_LEN, SignError, SignOrderError, SignedOrder, SignerMismatch,
 };

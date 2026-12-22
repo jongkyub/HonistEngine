@@ -33,7 +33,7 @@ const BASE_ACCOUNT_CLICK: &str = "#wallets button:last-of-type";
 /// The name the link page gives Base Account's window (`APP_NAME` of `checkout-page/link.mjs`).
 const LINK_APP_NAME: &str = "Link your wallet";
 /// The page's texts the tests read (`MESSAGES` of `checkout-page/main.mjs`).
-const DISCONNECTED_TEXT: &str =
+pub(super) const DISCONNECTED_TEXT: &str =
     "Your wallet ended the connection. Pick the wallet to pay with again.";
 const WRONG_CHAIN_TEXT: &str = "Your wallet is on another network, and did not switch.";
 /// The button of the SDK's dialog when its window did not open.

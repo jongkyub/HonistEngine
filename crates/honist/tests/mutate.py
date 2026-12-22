@@ -6,24 +6,26 @@ A wrong version is one or more text edits to a file under crates/honist/src, or 
 of a provider pair in crates/honist-chain and crates/honist-api, that breaks a rule the binary
 keeps: two providers of one scheme, host, and port let through; a start check that lets a wrong
 chain, database role, schema, token, checkout contract, receiver check, checkout page node, pair of
-databases, or key through; a provider answer read from one provider only; an HTTP role time-out left
-unset or not read back; a setting of the API not read or not bounded; a retire switch read wrong; a
-chain reader restarted when it must stay stopped, or left stopped when it must restart, once per way
-it stops; a lock alert that never comes or comes at every retry; a request head or body read without
-a bound; a shutdown that cuts a request in flight; a log target that writes provider URLs or a
-part of a database URL; a `contract add` that takes a deployed block the chain does not have; a
-command that logs a secret it prints, skips a check its page needs, or says less than is true when
-it cannot print; a run-time role that can create roles or databases or start replication let
-through; payout page connections without the HTTP role's time-outs; a webhook key that opens no
-stored secret let through; a command line whose arguments reach the output; and so on.
-WRONG_VERSIONS below lists them, each with what it gets wrong. `just check-honist-mutants` runs
+databases, key, or provider that refuses the second fetch's log window through; a provider answer
+read from one provider only; an HTTP role time-out left unset or not read back; a connection that
+commits without waiting for the disk; a `contract add` that takes the code hash from the chain or
+builds it with an immutable left as zero; a setting of the API not read or not bounded; a retire
+switch read wrong; a chain reader restarted when it must stay stopped, or left stopped when it must
+restart, once per way it stops; a lock alert that never comes or comes at every retry; a request
+head or body read without a bound; a shutdown that cuts a request in flight; a log target that
+writes provider URLs or a part of a database URL; a `contract add` that takes a deployed block the
+chain does not have; a command that logs a secret it prints, skips a check its page needs, or says
+less than is true when it cannot print; a run-time role that can create roles or databases or start
+replication let through; payout page connections without the HTTP role's time-outs; a webhook key
+that opens no stored secret let through; a command line whose arguments reach the output; and so
+on. WRONG_VERSIONS below lists them, each with what it gets wrong. `just check-honist-mutants` runs
 this script.
 
 Usage: python3 -I crates/honist/tests/mutate.py [WORD...]
 With words, it runs only the wrong versions whose name holds one of them.
 
 Work folder. The script copies the workspace's Cargo files, crates/, test-vectors/, contracts/src,
-contracts/test/utils, checkout-page/, docs/, and contracts/foundry.toml into
+contracts/script, contracts/test/utils, checkout-page/, docs/, and contracts/foundry.toml into
 target/honist-mutants/workspace, with fresh modification times, links contracts/dependencies
 there, and builds there with a target folder of its own. It never edits the repository's own
 files.
@@ -109,6 +111,7 @@ APP = "src/app.rs"
 # The constructors of the two provider pairs, outside the binary's crate.
 ENDPOINTS = "../honist-chain/src/provider.rs"
 PROOF_PROVIDERS = "../honist-api/src/wallet_proof/providers.rs"
+EXPECTED_CODE = "../honist-checkout/src/code.rs"
 CHECKOUT_PAGE = "../honist-api/src/checkout_page/mod.rs"
 
 
@@ -465,6 +468,11 @@ WRONG_VERSIONS = [
            "let proof_providers = ProofProviders::new(primary.clone(), {\n"
            f"        let mut other = primary.clone();\n        {RESPELLED}\n        other\n    }})")),
     # The checkout page's node.
+    wrong("the log window check is gone", RUN,
+          ("    checks::log_window(&providers).await?;\n", "")),
+    wrong("the log window check spans fewer blocks", "src/chain.rs",
+          ("let from = newest.saturating_sub(REFETCH_WINDOW_BLOCKS - 1);",
+           "let from = newest.saturating_sub(REFETCH_WINDOW_BLOCKS / 10);")),
     wrong("the page node check is skipped", RUN,
           ("    checks::page_node(&chain_settings, &page_node).await?;\n", "")),
     wrong("a page node that is the primary provider passes", CHECKS,
@@ -506,6 +514,35 @@ WRONG_VERSIONS = [
           (READ_TIME_OUTS, read_only("lock_timeout"))),
     wrong("the time-outs are not read back", RUN,
           ("    checks::http_time_outs(&http, HTTP_ROLE).await?;\n", "")),
+    # Every connection the engine opens commits durably, over the setting of the database.
+    wrong("connections commit without waiting for the disk", CHECKS,
+          ("        .connect_with(url.0.clone().options([DURABLE_COMMIT]))\n",
+           "        .connect_with(url.0.clone())\n")),
+    wrong("no connection reads synchronous_commit back", CHECKS,
+          ("let reason = match durable_commit(conn, &role).await {",
+           "let reason = match Ok::<(), NotDurable>(()) {")),
+    wrong("only the first connection of a pool reads synchronous_commit back", CHECKS,
+          ("    let checked_role = role.to_owned();\n",
+           "    let checked_role = role.to_owned();\n"
+           "    let first = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));\n"),
+          ("            let role = checked_role.clone();\n",
+           "            let role = checked_role.clone();\n"
+           "            let first = first.swap(false, std::sync::atomic::Ordering::Relaxed);\n"),
+          ("let reason = match durable_commit(conn, &role).await {",
+           "let reason = match (if first { durable_commit(conn, &role).await } else { Ok(()) }) {")),
+    # A refusal names durable_commit only when a pool failed the step's request for that reason.
+    wrong("the note of a connection that reads off is shared by the whole process and kept", CHECKS,
+          ("    let note = NotDurableNote::default();\n",
+           "    static PROCESS_NOTE: std::sync::OnceLock<NotDurableNote> = std::sync::OnceLock::new();\n"
+           "    let note = Arc::clone(PROCESS_NOTE.get_or_init(NotDurableNote::default));\n"),
+          ("                        write_note(&note, None);\n                        return Ok(());\n",
+           "                        return Ok(());\n")),
+    wrong("a failed read-back statement counts as a setting that reads off", CHECKS,
+          ("        .map_err(NotDurable::Unread)?;",
+           "        .map_err(|error| NotDurable::Off(statement_error(&error)))?;")),
+    # The start takes what the code must be from this release, never from the row.
+    wrong("the start takes the stored code hash as what the code must be", RUN,
+          ("    let code_hash = checks::stored_code_hash(&row)?;\n", "    let code_hash = row.code_hash;\n")),
     # The worker role connections that serve the payout pages: the same time-outs as the HTTP
     # role's, set by the engine and read back at start, apart from the reader's and the
     # delivery's connections.
@@ -571,16 +608,16 @@ WRONG_VERSIONS = [
           ("    database_role(&worker, WORKER_ROLE).await?;\n    let pool = WorkerPool::new(",
            "    let pool = WorkerPool::new(")),
     wrong("app register skips the worker role's and the schema's checks", APP,
-          ("    let (worker, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;\n",
-           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;\n"
+          ("    let (worker, pool) =\n        checks::command_worker(&settings.worker_database, POOL_SIZE, notes).await?;\n",
+           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE, notes).await?;\n"
            "    let pool = honist_db::WorkerPool::new(worker.clone()).await.map_err(crate::run::pool_refusal)?;\n")),
     wrong("app payout-change skips the worker role's and the schema's checks", APP,
-          ("    let (_, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;\n",
-           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;\n"
+          ("    let (_, pool) = checks::command_worker(&settings.worker_database, POOL_SIZE, notes).await?;\n",
+           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE, notes).await?;\n"
            "    let pool = honist_db::WorkerPool::new(worker).await.map_err(crate::run::pool_refusal)?;\n")),
     wrong("contract add skips the worker role's and the schema's checks", CONTRACT,
-          ("    let (worker, _) = checks::command_worker(&settings.worker_database, POOL_SIZE).await?;\n",
-           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE).await?;\n")),
+          ("    let (worker, _) = checks::command_worker(&settings.worker_database, POOL_SIZE, notes).await?;\n",
+           "    let worker = checks::connect(honist_db::WORKER_ROLE, &settings.worker_database, POOL_SIZE, notes).await?;\n")),
     # A command whose standard output took no answer says what is true.
     wrong("a registration that could not print says no page was stored", APP,
           ("            refusal.log(\"the payout page was stored, and its address was lost\");",
@@ -750,15 +787,21 @@ WRONG_VERSIONS = [
     wrong("contract add writes the row before it compares SIGNER()", CONTRACT,
           ("    checks::signer_on_chain(&providers, &deployment).await?;\n", "")),
     wrong("contract add writes the row before it compares the code hash", CONTRACT,
-          ("    checks::code_on_chain(&providers, contract.address, contract.code_hash).await?;\n", "")),
+          ("    checks::code_on_chain(&providers, contract.address, code_hash).await?;\n", "")),
+    wrong("contract add takes the code hash it reads from the chain", CONTRACT,
+          ("    let code_hash = deployment\n        .expected_code_hash()\n",
+           "    let code_hash = providers\n        .code_hash(contract.address)\n        .await\n"
+           "        .map(|both| both.primary)\n")),
+    wrong("the expected code leaves the contract's own address as zero", EXPECTED_CODE,
+          ('"_cachedThis" => Some(self.contract.into_word()),', '"_cachedThis" => Some(B256::ZERO),')),
     wrong("contract add does not compare the signer of a stored row", CONTRACT,
-          ("if (signer.0, block, code_hash.0) != (contract.signer, deployed_block, contract.code_hash) {",
-           "if (block, code_hash.0) != (deployed_block, contract.code_hash) {")),
+          ("if (signer.0, block, stored_hash.0) != (contract.signer, deployed_block, code_hash) {",
+           "if (block, stored_hash.0) != (deployed_block, code_hash) {")),
     wrong("contract add does not compare the deployed block of a stored row", CONTRACT,
-          ("if (signer.0, block, code_hash.0) != (contract.signer, deployed_block, contract.code_hash) {",
-           "if (signer.0, code_hash.0) != (contract.signer, contract.code_hash) {")),
+          ("if (signer.0, block, stored_hash.0) != (contract.signer, deployed_block, code_hash) {",
+           "if (signer.0, stored_hash.0) != (contract.signer, code_hash) {")),
     wrong("contract add does not compare the code hash of a stored row", CONTRACT,
-          ("if (signer.0, block, code_hash.0) != (contract.signer, deployed_block, contract.code_hash) {",
+          ("if (signer.0, block, stored_hash.0) != (contract.signer, deployed_block, code_hash) {",
            "if (signer.0, block) != (contract.signer, deployed_block) {")),
     wrong("contract add retires the row in use and puts the new row into use in two transactions", CONTRACT,
           ("    let mut tx = worker.begin().await.map_err(database)?;\n",
@@ -812,12 +855,14 @@ def copy_workspace():
     COPY.mkdir(parents=True)
     for name in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]:
         shutil.copy(REPO / name, COPY / name)
-    # honist-checkout reads the contract interface from contracts/src at compile time, and
+    # honist-checkout reads the contract interface and Checkout.runtime.json from contracts/src at
+    # compile time, a test runs contracts/script/expected-codehash.sh, and
     # honist-api embeds the checkout page's files from checkout-page. The tests build Checkout.sol
     # and the test token of contracts/test/utils with forge, which needs foundry.toml and the
     # downloaded dependencies (`just setup`), linked rather than copied. The end-to-end test runs the
     # grid tests through cargo in the copy, and honist-order's grid test reads docs/data-model.md.
-    for directory in ["crates", "test-vectors", "contracts/src", "contracts/test/utils", "checkout-page", "docs"]:
+    for directory in ["crates", "test-vectors", "contracts/src", "contracts/script", "contracts/test/utils",
+                      "checkout-page", "docs"]:
         shutil.copytree(REPO / directory, COPY / directory, copy_function=shutil.copy,
                         ignore=shutil.ignore_patterns("target"))
     shutil.copy(REPO / "contracts/foundry.toml", COPY / "contracts/foundry.toml")

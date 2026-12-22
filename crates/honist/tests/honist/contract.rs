@@ -1,4 +1,5 @@
-//! `honist contract add`: a signer or a code hash that the chain does not confirm leaves no row,
+//! `honist contract add`: a signer that the chain does not confirm, or code other than this
+//! release's checkout contract, leaves no row,
 //! and so does a deployed block above the newest block of either provider;
 //! a row that passes the checks of `docs/checkout-contract.md`, the receiver check's lifetime and
 //! digest included, goes into use and the row in
@@ -10,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::SolCall;
+use honist_checkout::CheckoutDeployment;
 use hyper::StatusCode;
 use serde_json::json;
 use tokio::time::Instant;
@@ -22,8 +24,15 @@ use crate::support::checkout::{self, Contract};
 use crate::support::engine::{COMMAND_LIMIT, field, run_to_end};
 use crate::support::hook::Hook;
 use crate::support::proxy::{Behavior, Fault, Proxy, Read};
-use crate::support::{Deployment, SOON, post_order, provider_url};
+use crate::support::{CHAIN, Deployment, SOON, USDC, post_order, provider_url};
 
+/// Prints the expected code hash of a deployment, from a forced build of the contract.
+const EXPECTED_CODEHASH_SCRIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../contracts/script/expected-codehash.sh"
+);
+/// The order id of the order terms the impostor test digests on both contracts.
+const PROBE_ORDER_ID: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
 /// HTTP 201 Created: the API signed an order.
 const SIGNED: u16 = 201;
 /// Rounds of two `contract add` commands at once of two addresses, and as many of one address.
@@ -71,12 +80,12 @@ async fn rotation() -> (Deployment, Contract) {
 }
 
 async fn add(deployment: &Deployment, contract: &Contract) -> bool {
-    deployment.add_contract(contract, contract.code_hash).await
+    deployment.add_contract(contract).await
 }
 
 /// `contract add` of `contract` fails and names `check`.
 async fn fails(deployment: &Deployment, contract: &Contract, check: &str) {
-    let args = Deployment::add_args(contract, contract.code_hash);
+    let args = Deployment::add_args(contract);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     deployment.fails(&args, check).await;
 }
@@ -96,7 +105,7 @@ async fn refused(deployment: &Deployment, contract: &Contract, check: &str) {
 
 /// `contract add` of `contract` leaves no row for it, fails, and names `check`.
 async fn refused_without_a_row(deployment: &Deployment, contract: &Contract, check: &str) {
-    let args = Deployment::add_args(contract, contract.code_hash);
+    let args = Deployment::add_args(contract);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (status, command) = run_to_end(&args, deployment.env()).await;
     deployment.markers.assert_absent(&command);
@@ -172,18 +181,90 @@ async fn a_mistyped_signer_leaves_no_row_and_the_right_one_puts_the_contract_int
     rotated(&deployment, &next).await;
 }
 
+/// A contract that answers every read of the checks as this release's contract does, and whose
+/// code holds one more function, leaves no row: the command builds the expected code hash from
+/// this release's code, and never from the chain. This release's contract then goes into use.
 #[tokio::test]
-async fn a_code_hash_one_byte_off_leaves_no_row_and_the_right_one_puts_the_contract_into_use() {
+async fn a_contract_with_other_code_that_answers_every_probe_leaves_no_row() {
     let (deployment, next) = rotation().await;
-    let mut code_hash = next.code_hash;
-    code_hash.0[0] ^= 1;
-    refused_without_a_row(
-        &deployment,
-        &Contract { code_hash, ..next },
-        "contract_code_hash",
-    )
-    .await;
+    let impostor = checkout::deploy_impostor(&deployment.anvil, deployment.key.address()).await;
+    for read in [
+        ICheckout::SIGNERCall::SELECTOR,
+        ICheckout::RECEIVER_CHECK_LIFETIMECall::SELECTOR,
+        ICheckout::retiredCall::SELECTOR,
+    ] {
+        assert_eq!(
+            deployment.anvil.call(impostor.address, &read).await,
+            deployment.anvil.call(next.address, &read).await
+        );
+    }
+    let order_id = honist_checkout::OrderId::from_uuid(uuid::Uuid::from_u128(PROBE_ORDER_ID));
+    let terms = ICheckout::OrderTerms {
+        orderId: order_id.to_bytes16(),
+        token: USDC,
+        amount: U256::from(1),
+        receiver: Address::repeat_byte(2),
+        deadline: 3,
+    };
+    let deployment_of = |contract: &Contract| CheckoutDeployment {
+        chain_id: CHAIN,
+        contract: contract.address,
+        signer: contract.signer,
+    };
+    let probe = honist_checkout::OrderTerms {
+        order_id,
+        token: honist_checkout::TokenAddress::new(USDC).expect("token"),
+        amount: honist_checkout::Amount::new(terms.amount).expect("amount"),
+        receiver: honist_checkout::WalletAddress::new(terms.receiver).expect("receiver"),
+        deadline: honist_checkout::Deadline::from_unix_seconds(terms.deadline),
+    };
+    assert_eq!(
+        checkout::hash_order_terms(&deployment.anvil, impostor.address, terms).await,
+        deployment_of(&impostor).terms_digest(&probe)
+    );
+    assert_ne!(impostor.code_hash, next.code_hash);
+    refused_without_a_row(&deployment, &impostor, "contract_code_hash").await;
     rotated(&deployment, &next).await;
+}
+
+/// The engine's expected code hash of a deployment is the hash `expected-codehash.sh` prints and
+/// `keccak256` of the code that anvil holds for it, for two signers.
+#[tokio::test]
+async fn the_expected_code_hash_is_the_scripts_and_the_deployed_codes() {
+    let (deployment, _) = rotation().await;
+    for signer in [
+        deployment.key.address(),
+        PrivateKeySigner::random().address(),
+    ] {
+        let contract = checkout::deploy_checkout(&deployment.anvil, signer).await;
+        let expected = CheckoutDeployment {
+            chain_id: CHAIN,
+            contract: contract.address,
+            signer,
+        }
+        .expected_code_hash()
+        .expect("expected code hash");
+        let output = std::process::Command::new(EXPECTED_CODEHASH_SCRIPT)
+            .args([
+                CHAIN.get().to_string(),
+                contract.address.to_string(),
+                signer.to_string(),
+            ])
+            .output()
+            .expect("run expected-codehash.sh (Foundry, jq on PATH)");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let scripts: B256 = String::from_utf8(output.stdout)
+            .expect("text")
+            .trim()
+            .parse()
+            .expect("hash");
+        assert_eq!(expected, scripts, "signer {signer}");
+        assert_eq!(expected, contract.code_hash, "signer {signer}");
+    }
 }
 
 #[tokio::test]
@@ -449,7 +530,7 @@ async fn killed_during(deployment: &Deployment, next: &Contract, held: Read) {
             })
         })));
     }
-    let args = Deployment::add_args(next, next.code_hash);
+    let args = Deployment::add_args(next);
     let mut command = deployment.spawn(&args.iter().map(String::as_str).collect::<Vec<_>>());
     let deadline = Instant::now() + SOON;
     while !reached.load(Ordering::SeqCst) {
@@ -544,7 +625,7 @@ async fn two_adds_at_once_leave_one_row_in_use() {
             first
         };
         let mut commands = [first, second].map(|contract| {
-            let args = Deployment::add_args(&contract, contract.code_hash);
+            let args = Deployment::add_args(&contract);
             deployment.spawn(&args.iter().map(String::as_str).collect::<Vec<_>>())
         });
         let mut succeeded = 0;
@@ -673,7 +754,7 @@ async fn a_start_that_races_contract_add_signs_for_no_row() {
         );
         tokio::time::sleep(READ_POLL).await;
     }
-    let args = Deployment::add_args(&next, next.code_hash);
+    let args = Deployment::add_args(&next);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (status, add) = run_to_end(&args, &env).await;
     deployment.markers.assert_absent(&add);

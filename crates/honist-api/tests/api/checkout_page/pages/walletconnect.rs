@@ -297,6 +297,45 @@ async fn a_walletconnect_session_lost_while_the_batch_waits_is_watched_until_pai
     checkout.close().await;
 }
 
+/// The phone wallet changes the account of its session after the page connected with another. At
+/// the pay click the page sends the phone nothing, says the wallet ended the connection, and its
+/// retry offers the wallets again.
+#[tokio::test]
+async fn a_phone_wallet_that_changes_its_account_gets_no_request_and_the_wallets_are_offered_again()
+{
+    let checkout = Checkout::open(picks_walletconnect(Behavior::default())).await;
+    checkout.ready_with_walletconnect().await;
+    checkout.pick_walletconnect().await;
+    checkout.approve_walletconnect().await;
+    checkout
+        .page
+        .eval(&format!(
+            "honistWalletConnect.setAccounts([{:?}])",
+            format!("{:#x}", unique_address())
+        ))
+        .await;
+    let (state, reason) = checkout.click_pay().await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("refused", "disconnected")
+    );
+    assert_eq!(
+        checkout.page.text("#status").await,
+        json!(super::base_account::DISCONNECTED_TEXT)
+    );
+    assert_eq!(
+        checkout.sent_over_the_session().await,
+        Vec::<String>::new(),
+        "a request reached the phone after it changed its account"
+    );
+    assert_eq!(checkout.requests(), vec![], "a request reached the wallet");
+    checkout.page.click("#retry").await;
+    let (state, _) = checkout.page.settled(&SETTLED).await;
+    assert_eq!(state, "ready", "the retry did not offer the wallets again");
+    checkout.nothing_paid().await;
+    checkout.close().await;
+}
+
 /// The phone wallet sits behind the page's guard: with the guard's check made to refuse every
 /// batch (the page's `checkout.mjs` with one line more), the page stops at its own refusal and no
 /// batch reaches the phone.

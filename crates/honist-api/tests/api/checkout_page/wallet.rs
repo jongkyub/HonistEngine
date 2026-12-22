@@ -38,6 +38,10 @@ const UNKNOWN_BUNDLE: i64 = 5730;
 /// EIP-5792: the status of a batch confirmed on chain, and of one that reverted in full.
 const CALLS_CONFIRMED: u64 = 200;
 const CALLS_REVERTED: u64 = 500;
+/// EIP-5792: the status of a batch that failed off chain, which the wallet never sent.
+const CALLS_FAILED_OFF_CHAIN: u64 = 400;
+/// The id the wallet answers for a batch it fails off chain: no transaction has it.
+const OFF_CHAIN_BATCH: &str = "0x00000000000000000000000000000000000000000000000000000000000ff0ff";
 /// EIP-5792: the version of the answers to `wallet_getCallsStatus`.
 const SEND_CALLS_VERSION: &str = "2.0.0";
 /// The hash the wallet answers for an approval it replaced or dropped: no transaction has it.
@@ -204,6 +208,8 @@ pub struct Behavior {
     /// Whether `wallet_getCallsStatus` answers carry `receipts` as one receipt object, which
     /// EIP-5792 allows for an atomic batch, and not no `receipts` at all.
     pub one_status_receipt: bool,
+    /// Whether the wallet takes each batch, sends nothing, and reports it failed off chain.
+    pub batch_fails_off_chain: bool,
 }
 
 impl Default for Behavior {
@@ -223,6 +229,7 @@ impl Default for Behavior {
             spend_error: None,
             pending_payment_error: None,
             one_status_receipt: false,
+            batch_fails_off_chain: false,
         }
     }
 }
@@ -264,6 +271,9 @@ pub struct TestWallet {
     signatures: Mutex<Vec<Vec<u8>>>,
     /// The methods whose requests wait until the test releases them.
     holds: Mutex<HashMap<String, Arc<Semaphore>>>,
+    /// The methods whose answers wait, after the wallet did what the request asks, until the test
+    /// releases them.
+    answer_holds: Mutex<HashMap<String, Arc<Semaphore>>>,
     /// The error each method's next request is answered with, once.
     next_errors: Mutex<HashMap<String, WalletError>>,
     /// The EIP-5792 status of each batch, by the id the wallet answered.
@@ -280,6 +290,7 @@ impl TestWallet {
             requests: Mutex::new(Vec::new()),
             signatures: Mutex::new(Vec::new()),
             holds: Mutex::new(HashMap::new()),
+            answer_holds: Mutex::new(HashMap::new()),
             next_errors: Mutex::new(HashMap::new()),
             batches: Mutex::new(HashMap::new()),
         }
@@ -328,6 +339,28 @@ impl TestWallet {
     /// Lets every held request of `method` go on, and stops holding it.
     pub fn release(&self, method: &str) {
         if let Some(gate) = self.holds.lock().expect("holds").remove(method) {
+            gate.close();
+        }
+    }
+
+    /// From now on, the wallet does what each request of `method` asks, sends the transaction or
+    /// the batch included, and then keeps its answer, as a wallet that never answers the page,
+    /// until `release_answer`.
+    pub fn hold_answer(&self, method: &str) {
+        self.answer_holds
+            .lock()
+            .expect("answer holds")
+            .insert(method.to_owned(), Arc::new(Semaphore::new(0)));
+    }
+
+    /// Gives the page every kept answer of `method`, and stops keeping them.
+    pub fn release_answer(&self, method: &str) {
+        if let Some(gate) = self
+            .answer_holds
+            .lock()
+            .expect("answer holds")
+            .remove(method)
+        {
             gate.close();
         }
     }
@@ -404,6 +437,22 @@ impl TestWallet {
             // `release` closes the gate, which ends the wait.
             let _ = gate.acquire().await;
         }
+        let answer = self.act(method, params).await;
+        let held = self
+            .answer_holds
+            .lock()
+            .expect("answer holds")
+            .get(method)
+            .cloned();
+        if let Some(gate) = held {
+            // `release_answer` closes the gate, which ends the wait.
+            let _ = gate.acquire().await;
+        }
+        answer
+    }
+
+    /// Does what one request of the page asks, and gives its result or its error.
+    async fn act(&self, method: &str, params: Value) -> Result<Value, WalletError> {
         let next_error = self.next_errors.lock().expect("next errors").remove(method);
         if let Some(error) = next_error {
             return Err(error);
@@ -432,6 +481,13 @@ impl TestWallet {
             "wallet_getCapabilities" => behavior.capabilities,
             "wallet_sendCalls" => match behavior.send_calls {
                 Some(error) => Err(error),
+                None if behavior.batch_fails_off_chain => {
+                    self.batches
+                        .lock()
+                        .expect("batches")
+                        .insert(OFF_CHAIN_BATCH.to_owned(), CALLS_FAILED_OFF_CHAIN);
+                    Ok(json!({"id": OFF_CHAIN_BATCH}))
+                }
                 None => {
                     let failure = self.spend_error(Spend::Batch);
                     match failure {

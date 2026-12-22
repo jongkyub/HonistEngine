@@ -276,6 +276,31 @@ test("each request reads the session again: a request after the wallet moved its
   assert.deepEqual(record.sent, [{ topic: TOPIC, chainId: CHAIN, request: { method: "eth_sendTransaction", params } }]);
 });
 
+test("once the session gave an account, a request after the phone changed that account on the chain is refused with 4100 and sends nothing, while the same account in other letters or after a later eth_requestAccounts passes", async () => {
+  record.wallet.methods = CHECKOUT_METHODS;
+  const provider = await connected(CHECKOUT_METHODS);
+  const params = [{ from: PAYER }];
+  assert.deepEqual(await provider.request({ method: "eth_requestAccounts" }), [PAYER]);
+  record.session.namespaces.eip155.accounts = [`${CHAIN}:0x${PAYER.slice(2).toUpperCase()}`];
+  assert.equal(await provider.request({ method: "eth_chainId" }), "0x14a34", "the same account in capital letters");
+  assert.equal(await provider.request({ method: "eth_sendTransaction", params }), "0xhash", "the same account in capital letters");
+  record.session.namespaces.eip155.accounts = [`${CHAIN}:${OTHER}`, `${CHAIN}:${PAYER}`];
+  assert.deepEqual(await provider.request({ method: "eth_requestAccounts" }), [OTHER, PAYER], "the accounts in another order");
+  record.session.namespaces.eip155.accounts = [`${CHAIN}:${PAYER}`];
+  assert.equal(await provider.request({ method: "eth_chainId" }), "0x14a34", "the account given first, after a later eth_requestAccounts");
+  record.session.namespaces.eip155.accounts = [`${CHAIN}:${OTHER}`, `eip155:1:${PAYER}`];
+  const switchTo = { method: "wallet_switchEthereumChain", params: [{ chainId: "0x14a34" }] };
+  for (const request of [
+    { method: "eth_requestAccounts" },
+    { method: "eth_chainId" },
+    switchTo,
+    ...CHECKOUT_METHODS.map((method) => ({ method, params })),
+  ]) {
+    await assert.rejects(provider.request(request), (error) => error.code === 4100, request.method);
+  }
+  assert.deepEqual(record.sent, [{ topic: TOPIC, chainId: CHAIN, request: { method: "eth_sendTransaction", params } }]);
+});
+
 test("the session's expiry ends it as its deletion does, and the end of another topic's session leaves it", async () => {
   const provider = await connected();
   record.emit("session_delete", { id: 3, topic: "b".repeat(64) });

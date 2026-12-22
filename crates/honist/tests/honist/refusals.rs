@@ -2,10 +2,12 @@
 //! with failure, its last event names the check, and it never listens. Where one test tries
 //! several cases, it writes each case on standard error before it tries it, so a failure names it.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::{Address, B256};
 use alloy_signer_local::PrivateKeySigner;
+use honist_chain::REFETCH_WINDOW_BLOCKS;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -30,6 +32,20 @@ const HEX_DIGITS_PER_BYTE: usize = 2;
 const PREFIX: usize = 2;
 /// The length of `0x` and the hex digits of one byte.
 const PREFIX_AND_ONE_BYTE: usize = PREFIX + HEX_DIGITS_PER_BYTE;
+
+/// The most blocks `https://sepolia.base.org` lets one `eth_getLogs` request span (measured on
+/// 2026-12-17).
+const NARROW_LOG_RANGE: u64 = 200;
+
+/// A JSON-RPC block number in hex.
+fn block_of(value: &Value) -> u64 {
+    u64::from_str_radix(value.as_str().expect("hex").trim_start_matches("0x"), 16).expect("hex")
+}
+
+/// How many blocks the range of an `eth_getLogs` request's params spans.
+fn log_range(params: &Value) -> u64 {
+    block_of(&params[0]["toBlock"]) + 1 - block_of(&params[0]["fromBlock"])
+}
 
 /// A deployment whose checkout contract row is in use: every check passes.
 async fn ready() -> Deployment {
@@ -104,6 +120,41 @@ mod providers {
     #[tokio::test]
     async fn every_failure_of_the_chain_id() {
         every_failure_of(Read::ChainId).await;
+    }
+
+    #[tokio::test]
+    async fn every_failure_of_the_log_window() {
+        every_failure_of(Read::LogWindow).await;
+    }
+
+    /// Each provider in turn refuses an `eth_getLogs` request over more than
+    /// `NARROW_LOG_RANGE` blocks, as `https://sepolia.base.org` does, while the other answers: the
+    /// start refuses with `log_window`, and the reason names that provider. Two providers that
+    /// answer only a request over exactly `REFETCH_WINDOW_BLOCKS` blocks, the window of the chain
+    /// reader's second fetch, let the engine start.
+    #[tokio::test]
+    async fn a_provider_that_refuses_the_log_window() {
+        let deployment = ready().await;
+        deployment.anvil.mine(REFETCH_WINDOW_BLOCKS).await;
+        for (name, proxy) in deployment.proxies() {
+            eprintln!("the {name} provider refuses a range above {NARROW_LOG_RANGE} blocks");
+            proxy.set(Behavior::Faulty(Arc::new(|method, params| {
+                (Read::LogWindow.is(method, params) && log_range(params) > NARROW_LOG_RANGE)
+                    .then_some(Fault::ErrorAnswer)
+            })));
+            let engine = deployment.refused("log_window").await;
+            let last = engine.events().pop().expect("event");
+            assert!(field(&last, "reason").contains(name), "{last}");
+            proxy.set(Behavior::Pass);
+        }
+        for (_, proxy) in deployment.proxies() {
+            proxy.set(Behavior::Faulty(Arc::new(|method, params| {
+                (Read::LogWindow.is(method, params) && log_range(params) != REFETCH_WINDOW_BLOCKS)
+                    .then_some(Fault::ErrorAnswer)
+            })));
+        }
+        let (engine, _) = deployment.start().await;
+        deployment.stop(engine).await;
     }
 
     #[tokio::test]
@@ -194,7 +245,7 @@ mod providers {
                 with(&|url| url.set_username(&user).expect("user name")),
             ),
         ];
-        let add = Deployment::add_args(&deployment.contract, deployment.contract.code_hash);
+        let add = Deployment::add_args(&deployment.contract);
         let add: Vec<&str> = add.iter().map(String::as_str).collect();
         let rows = deployment.rows().await;
         for (name, secondary) in spellings {
@@ -1070,10 +1121,10 @@ mod contract {
         let deployed = checkout::deploy_checkout(&deployment.anvil, other).await;
         // The row names the engine's key as the signer, and the contract checks another.
         deployment
-            .add_row_in_use(&Contract {
+            .add_row_in_use(&checkout::with_expected_code_hash(Contract {
                 signer: deployment.key.address(),
                 ..deployed
-            })
+            }))
             .await;
         deployment.refused("contract_signer").await;
     }
@@ -1139,8 +1190,10 @@ mod contract {
         either_provider_answers_wrong(Read::ReceiverCheckDigest, flip_last).await;
     }
 
+    /// A row in use whose stored code hash is one byte off this release's code hash is refused
+    /// before the engine reads the contract.
     #[tokio::test]
-    async fn a_code_hash_one_byte_off() {
+    async fn a_stored_code_hash_one_byte_off() {
         let deployment = Deployment::new().await;
         let mut code_hash = deployment.contract.code_hash;
         code_hash.0[B256::len_bytes() - 1] ^= 1;
@@ -1150,7 +1203,26 @@ mod contract {
                 ..deployment.contract
             })
             .await;
-        deployment.refused("contract_code_hash").await;
+        let engine = deployment.refused("checkout_contract").await;
+        let last = engine.events().pop().expect("event");
+        assert!(field(&last, "reason").contains("code hash"), "{last}");
+    }
+
+    /// A contract that answers every probe as this release's does, with other code, in a row whose
+    /// stored code hash an owner set by hand to that code's own hash: the start refuses it, because
+    /// the engine compares the stored hash with this release's code hash, and never takes the
+    /// stored one as what the code must be.
+    #[tokio::test]
+    async fn a_row_whose_stored_hash_is_the_deployed_codes_own_is_refused() {
+        let deployment = Deployment::new().await;
+        let impostor = checkout::deploy_impostor(&deployment.anvil, deployment.key.address()).await;
+        deployment.add_row_in_use(&impostor).await;
+        let engine = deployment.refused("checkout_contract").await;
+        let last = engine.events().pop().expect("event");
+        assert!(
+            field(&last, "reason").contains(&impostor.code_hash.to_string()),
+            "{last}"
+        );
     }
 
     #[tokio::test]
@@ -1173,10 +1245,10 @@ mod contract {
     async fn an_address_without_code() {
         let deployment = Deployment::new().await;
         deployment
-            .add_row_in_use(&Contract {
+            .add_row_in_use(&checkout::with_expected_code_hash(Contract {
                 address: Address::repeat_byte(0x77),
                 ..deployment.contract
-            })
+            }))
             .await;
         deployment.refused("contract_retired").await;
     }
@@ -1586,12 +1658,13 @@ mod settings {
     }
 
     /// Each command line exits with failure, names no command, and writes no checkout contract
-    /// row: `contract` with another word than `add` before the flags of `contract add` included.
+    /// row: `contract` with another word than `add` before the flags of `contract add` included,
+    /// and `contract add` with a code hash, which the command computes and never takes.
     #[tokio::test]
     async fn command_lines_honist_does_not_take() {
         let deployment = Deployment::new().await;
         let contract = deployment.contract;
-        let mut remove = Deployment::add_args(&contract, contract.code_hash);
+        let mut remove = Deployment::add_args(&contract);
         remove[1] = "remove".to_owned();
         let mut lines: Vec<Vec<String>> = [
             &[][..],
@@ -1606,6 +1679,9 @@ mod settings {
         .map(|args| args.iter().map(|arg| (*arg).to_owned()).collect())
         .collect();
         lines.push(remove);
+        let mut with_code_hash = Deployment::add_args(&contract);
+        with_code_hash.extend(["--code-hash".to_owned(), contract.code_hash.to_string()]);
+        lines.push(with_code_hash);
         for args in lines {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let (status, engine) = run_to_end(&args, deployment.env()).await;
@@ -1627,7 +1703,7 @@ mod settings {
         (&["migrate"], &[]),
         (
             &["contract", "add"],
-            &["--address", "--signer", "--deployed-block", "--code-hash"],
+            &["--address", "--signer", "--deployed-block"],
         ),
         (
             &["app", "register"],
@@ -1640,7 +1716,7 @@ mod settings {
     /// has none. A webhook URL that is not `https://` passes the command line and fails the page.
     fn wrong_form(flag: &str, marker: &str) -> Option<String> {
         match flag {
-            "--address" | "--signer" | "--code-hash" => Some(format!("0x{marker}")),
+            "--address" | "--signer" => Some(format!("0x{marker}")),
             "--deployed-block" | "--page-lifetime" => Some(format!("1{marker}")),
             "--app-id" => Some(marker.to_owned()),
             "--webhook-url" => Some(format!("ftp://{marker}.example/")),

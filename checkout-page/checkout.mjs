@@ -68,9 +68,11 @@ const ALL_CHAINS = "0x0";
 const ATOMIC_STATUSES = ["supported", "ready"];
 const RECEIPT_SUCCESS = "0x1";
 const MILLISECONDS_PER_SECOND = 1_000;
-/** `timeLeftText` once no time is left. */
+/** `timeLeftText` once no time is left. The time left counts by the faster of the browser's two
+ * clocks (`secondsLeft`), and a clock set forward reaches zero early, so the text says only that a
+ * confirmation may fail. */
 export const TIME_UP_TEXT =
-  "The time to confirm this payment has run out: a confirmation now fails on chain and costs the network fee. Reject the request in your wallet, then reload this page to pay.";
+  "Do not confirm this payment now. A confirmation may fail on chain and cost the network fee. Reject the request in your wallet, then reload this page to pay.";
 const ZERO_ADDRESS = `0x${"0".repeat(40)}`;
 const SIGNATURE_BYTES = 65;
 const SIGNATURE_TEXT = /^0x[0-9a-fA-F]{130}$/;
@@ -374,9 +376,9 @@ export function secondsLeft({ end, blockTime, readAt }, now) {
 }
 
 /** The page's text while a wallet request that carries a receiver check waits for the user, with
- * `seconds` left: the time to confirm, and once none is left, that a confirmation fails on chain
- * and costs the network fee, so the user rejects the request and starts again. The page cannot
- * take back a request it gave the wallet. */
+ * `seconds` left: the time to confirm, and once none is left, that a confirmation may fail on chain
+ * and cost the network fee, so the user rejects the request and starts again. The page cannot take
+ * back a request it gave the wallet. */
 export function timeLeftText(seconds) {
   if (seconds > 0) {
     return `Confirm the payment in your wallet within ${seconds} ${seconds === 1 ? "second" : "seconds"}.`;

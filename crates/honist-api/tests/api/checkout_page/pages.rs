@@ -100,10 +100,10 @@ const TIME_LEFT_TEXT: (&str, [&str; 2]) = (
 );
 /// The page's text once no time to confirm is left (`TIME_UP_TEXT` of
 /// `checkout-page/checkout.mjs`).
-const TIME_UP_TEXT: &str = "The time to confirm this payment has run out: a confirmation now fails \
-                            on chain and costs the network fee. Reject the request in your \
-                            wallet, then reload this page to pay.";
-/// How long before the end of the time to confirm the page says that time is up
+const TIME_UP_TEXT: &str = "Do not confirm this payment now. A confirmation may fail on chain and \
+                            cost the network fee. Reject the request in your wallet, then reload \
+                            this page to pay.";
+/// How long before the end of the time to confirm the page shows `TIME_UP_TEXT`
 /// (`CONFIRM_MARGIN_SECONDS` of `checkout-page/checkout.mjs`).
 const CONFIRM_MARGIN_SECONDS: u64 = 6;
 /// The page's text for an order whose checkout contract names another signing key than the
@@ -112,15 +112,24 @@ const KEY_ROTATED_TEXT: &str =
     "This checkout no longer takes payments. Go back to the app for a new order.";
 /// The state in which the page waits for the user to confirm a wallet request.
 const PAYING: &str = "paying";
-const PAYMENT_FAILED_TEXT: &str = "The payment failed on chain. Nothing was paid.";
+/// The page's text after a payment transaction failed on chain, or a batch failed on chain or off
+/// it, and the chain shows no payment of the order (`MESSAGES.payment_failed` of
+/// `checkout-page/main.mjs`).
+const PAYMENT_FAILED_TEXT: &str = "The payment failed. Nothing was paid.";
+/// The page's text for an order the engine has as expired (`MESSAGES.expired` of
+/// `checkout-page/main.mjs`).
+const EXPIRED_TEXT: &str = "This order expired. Go back to the app for a new order.";
+/// The page's text for a paid order (`MESSAGES.paid` of `checkout-page/main.mjs`).
+const PAID_TEXT: &str = "Paid.";
 /// The page's text after a wallet error at a request that sends, before the wallet's own error
 /// text (`MESSAGES.maybe_sent` of `checkout-page/main.mjs`).
-const MAYBE_SENT_TEXT: &str = "The payment may still have been sent, and the page keeps checking \
-                               the chain for it. Your wallet answered with an error: ";
+const MAYBE_SENT_TEXT: &str = "The page cannot tell what your wallet sent, and keeps checking the \
+                               chain for a payment of this order. Your wallet answered with an \
+                               error: ";
 /// The page's sentence before the text of each stop that follows such an error in the same page
 /// load (`MESSAGES.sent_earlier` of `checkout-page/main.mjs`).
-const SENT_EARLIER_TEXT: &str =
-    "The payment sent earlier may still arrive, and the page keeps checking for it. ";
+const SENT_EARLIER_TEXT: &str = "A payment your wallet may have sent earlier can still arrive, and the page keeps checking for \
+     it. ";
 /// The states a stop that watches moves the page to: the payment on the chain, or the engine's
 /// paid or expired.
 const OUT_OF_A_STOP: [&str; 3] = ["on_chain", "paid", "expired"];
@@ -2663,6 +2672,153 @@ async fn a_batch_that_fails_on_chain_with_one_receipt_object_in_its_status_is_sh
     a_batch_that_fails_on_chain(true).await;
 }
 
+/// The wallet takes the batch, sends nothing, and reports it failed off chain (EIP-5792 status 400,
+/// with no receipt). The page reads the chain, finds no payment, and says the payment failed and
+/// nothing was paid, with a retry.
+#[tokio::test]
+async fn a_batch_that_fails_off_chain_is_shown_failed_with_nothing_paid() {
+    let checkout = Checkout::open(Setup {
+        behavior: Behavior {
+            batch_fails_off_chain: true,
+            ..Behavior::default()
+        },
+        ..Setup::default()
+    })
+    .await;
+    checkout.pay().await;
+    let (state, reason) = checkout.page.state_within(WAIT_SLACK, &ENDED).await;
+    assert_eq!(
+        (state.as_str(), reason.as_str()),
+        ("refused", "payment_failed")
+    );
+    assert_eq!(
+        checkout.page.text("#status").await,
+        json!(PAYMENT_FAILED_TEXT),
+        "the text of a batch that failed off chain"
+    );
+    assert!(!checkout.hidden("retry").await, "no retry offered");
+    assert_eq!(
+        checkout.payment_reads(),
+        1,
+        "the reads of the order's payment"
+    );
+    checkout.nothing_paid().await;
+    checkout.close().await;
+}
+
+// While a wallet request that carries a receiver check waits, the page reads the engine and the
+// order's payer on the chain, so a wallet that never answers leaves no false text.
+
+/// Opens a page with a wallet that takes the batch, connects, and clicks pay. With `answer_kept`,
+/// the wallet sends the batch and keeps its answer; without it, the batch's window stays open and
+/// nothing is sent. Returns once the page has asked for the batch.
+async fn batch_window_open(answer_kept: bool) -> Checkout {
+    let checkout = Checkout::open(Setup::default()).await;
+    checkout.connect().await;
+    if answer_kept {
+        checkout.wallet.hold_answer("wallet_sendCalls");
+    } else {
+        checkout.wallet.hold("wallet_sendCalls");
+    }
+    checkout.page.click("#pay").await;
+    checkout.window_open("wallet_sendCalls").await;
+    checkout
+}
+
+/// Checks that the page asked the wallet for nothing after the batch: the requests of connecting,
+/// of the pay click, and of the batch, and no `wallet_getCallsStatus`.
+fn asked_nothing_after_the_batch(checkout: &Checkout) {
+    let expected = [
+        checkout.connected(),
+        checkout.pay_click(),
+        checkout.batch_requests(),
+    ]
+    .concat();
+    assert_eq!(
+        checkout.wallet.requests(),
+        expected,
+        "a wallet request after the batch"
+    );
+}
+
+/// Checks that the page shows paid, with no pay button and no retry.
+async fn shows_paid(checkout: &Checkout) {
+    let (state, reason) = checkout.page.settled(&SETTLED).await;
+    assert_eq!((state.as_str(), reason.as_str()), ("paid", ""));
+    assert_eq!(checkout.page.text("#status").await, json!(PAID_TEXT));
+    assert!(checkout.hidden("pay").await, "a pay button on a paid order");
+    assert!(checkout.hidden("retry").await, "a retry on a paid order");
+}
+
+/// The wallet sends the batch and never answers the page. The page shows the payment on the chain
+/// by its own read of the order's payer, then paid once the engine says so, and asks the wallet
+/// nothing more.
+#[tokio::test]
+async fn a_batch_the_wallet_sent_and_never_answered_shows_the_payment_then_paid() {
+    let checkout = batch_window_open(true).await;
+    the_stop_shows_the_payment_on_the_chain(&checkout).await;
+    checkout.paid_on_chain().await;
+    shows_paid(&checkout).await;
+    asked_nothing_after_the_batch(&checkout);
+    checkout.close().await;
+}
+
+/// The wallet sends the batch and answers only after the page shows paid. The late answer changes
+/// nothing on the screen and starts nothing: no wallet request and no read of the engine or the
+/// chain.
+#[tokio::test]
+async fn a_batch_the_wallet_answers_after_the_page_shows_paid_changes_nothing() {
+    let checkout = batch_window_open(true).await;
+    the_stop_shows_the_payment_on_the_chain(&checkout).await;
+    checkout.wallet.release_answer("wallet_sendCalls");
+    reads_nothing_more(&checkout, "the wallet's late answer").await;
+    shows_paid(&checkout).await;
+    asked_nothing_after_the_batch(&checkout);
+    checkout.paid_on_chain().await;
+    checkout.close().await;
+}
+
+/// The batch's window stays open, the wallet sends nothing, and the engine expires the order. The
+/// page shows the order expired by its own read of the engine, then reads nothing more and asks
+/// the wallet nothing more.
+#[tokio::test]
+async fn a_batch_never_sent_on_an_order_that_expires_shows_it_expired() {
+    let checkout = batch_window_open(false).await;
+    checkout.api.expire(&checkout.order_id).await;
+    let (state, reason) = checkout
+        .page
+        .state_within(ENGINE_POLL + ANSWER_TIME_LIMIT + WAIT_SLACK, &ENDED)
+        .await;
+    assert_eq!((state.as_str(), reason.as_str()), ("expired", ""));
+    assert_eq!(checkout.page.text("#status").await, json!(EXPIRED_TEXT));
+    reads_nothing_more(&checkout, "the order expired").await;
+    asked_nothing_after_the_batch(&checkout);
+    checkout.nothing_paid().await;
+    checkout.close().await;
+}
+
+/// The batch's window stays open while the engine says the order is paid, and the user then
+/// rejects the batch. The page shows paid by its own read of the engine, and the late rejection
+/// changes nothing on the screen and starts nothing.
+#[tokio::test]
+async fn a_rejection_after_the_engine_says_paid_changes_nothing() {
+    let checkout = batch_window_open(false).await;
+    checkout
+        .wallet
+        .fail_next("wallet_sendCalls", WalletError::new(USER_REJECTED));
+    checkout.paid_once_the_engine_says_so().await;
+    checkout.wallet.release("wallet_sendCalls");
+    reads_nothing_more(&checkout, "the user's late rejection").await;
+    shows_paid(&checkout).await;
+    asked_nothing_after_the_batch(&checkout);
+    assert_eq!(
+        checkout.chain.order_paid().await.len(),
+        0,
+        "an OrderPaid log"
+    );
+    checkout.close().await;
+}
+
 // A wallet request the user does not confirm ends at the time limit, and a wallet error offers a
 // retry.
 
@@ -4249,12 +4405,16 @@ async fn a_stop_after_an_error_at_the_batch_shows_the_engines_paid_while_the_nod
     checkout.close().await;
 }
 
-/// The wallet answers the batch with an error, having sent nothing, the app replaces its payout
-/// wallet, and the user reloads the page and pays again: the check stops at the replaced receiver
-/// with the reason's own text, and the stop reads nothing more.
+/// The wallet answers the batch with an error, having sent nothing, the error's watch reads the
+/// order's payer once, the app replaces its payout wallet, and the user reloads the page and pays
+/// again: the check stops at the replaced receiver with the reason's own text, and the stop reads
+/// nothing more.
 #[tokio::test]
 async fn a_reload_after_an_error_at_the_batch_starts_without_the_stops_watch() {
     let checkout = an_error_at(Guarded::Batch).await;
+    // The reload follows a round of the error's watch, as a user's reload follows the error by
+    // seconds, so a page that keeps the error anywhere has kept it before the reload.
+    reads_the_payer_again(&checkout, checkout.payment_reads()).await;
     checkout.replace_receiver(Kind::Purchase).await;
     let shown = checkout.pay().await;
     stops_and_reads_nothing_more(
