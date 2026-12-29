@@ -128,7 +128,10 @@ const DOMAIN_COLUMNS: [(&str, &[&str]); 6] = [
 /// kinds of order history row in docs/data-model.md.
 const ENUMS: [(&str, &[&str]); 4] = [
     ("order_kind", &["purchase", "send"]),
-    ("order_status", &["waiting", "paid", "finalized", "expired"]),
+    (
+        "order_status",
+        &["waiting", "unsafe", "finalized", "expired"],
+    ),
     (
         "order_history_event",
         &[
@@ -144,7 +147,7 @@ const ENUMS: [(&str, &[&str]); 4] = [
     (
         "message_kind",
         &[
-            "paid",
+            "unsafe",
             "finalized",
             "reversed",
             "expired",
@@ -330,7 +333,7 @@ const FUNCTIONS: [(&str, bool, &[&str]); 16] = [
     ("orders_check_new()", false, &[]),
     ("orders_check_reversal()", false, &[]),
     ("orders_check_update()", false, &[]),
-    ("payment_records_check_paid_order()", false, &[]),
+    ("payment_records_check_unsafe_order()", false, &[]),
     ("payout_pages_check_update()", false, &[]),
     ("payout_wallet_for_new_order(uuid)", true, &[HTTP_ROLE]),
 ];

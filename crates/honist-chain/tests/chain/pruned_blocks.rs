@@ -1,7 +1,8 @@
 //! Payment records whose block fingerprint the database no longer holds, after a prune below the
 //! finalized block. A record is read from its own row: the order's own record, the earliest live
-//! record that matches an order, the records the check of every poll applies, and the paid orders
-//! the finality step reads are each found without their block's fingerprint, and the poll goes on.
+//! record that matches an order, the records the check of every poll applies, and the `unsafe`
+//! orders the finality step reads are each found without their block's fingerprint, and the poll
+//! goes on.
 
 use crate::support::CHAIN;
 use crate::support::alerts::Alerts;
@@ -51,7 +52,7 @@ async fn a_second_payment_of_a_finalized_order_whose_own_block_is_pruned_alerts_
     assert_eq!(raised[0].field("record"), record.id.to_string());
     assert_eq!(
         kinds(&shop, &order).await,
-        vec!["paid", "finalized", "duplicate_payment"]
+        vec!["unsafe", "finalized", "duplicate_payment"]
     );
 
     shop.chain.anvil.mine(1).await;
@@ -67,7 +68,7 @@ async fn a_second_payment_of_a_finalized_order_whose_own_block_is_pruned_alerts_
 /// block, which the reader prunes, while the order's own record, two blocks on, is above it. A
 /// reorg drops the order's own record.
 #[tokio::test]
-async fn a_paid_order_whose_record_is_dropped_moves_to_an_older_record_of_a_pruned_block() {
+async fn an_unsafe_order_whose_record_is_dropped_moves_to_an_older_record_of_a_pruned_block() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open_moving(InUse::Fake).await;
     let terms = shop.terms().await;
@@ -101,7 +102,7 @@ async fn a_paid_order_whose_record_is_dropped_moves_to_an_older_record_of_a_prun
     );
     assert_eq!(
         kinds(&shop, &order).await,
-        vec!["paid", "duplicate_payment"]
+        vec!["unsafe", "duplicate_payment"]
     );
     assert_eq!(names(&alerts.take()), vec!["duplicate_payment"]);
 
@@ -111,7 +112,7 @@ async fn a_paid_order_whose_record_is_dropped_moves_to_an_older_record_of_a_prun
     shop.poll().await;
     assert!(!is_stored(&shop, older.block).await);
     assert!(is_stored(&shop, newer.block).await);
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
 
     // The recovery moves the order to the older record, whose block lies below the finalized
     // level, so the finality step of the same poll finalizes the order with it.
@@ -126,13 +127,13 @@ async fn a_paid_order_whose_record_is_dropped_moves_to_an_older_record_of_a_prun
     assert_eq!(
         shop.db.history(order.id).await[2..],
         [
-            History::new(3, "record_dropped", "paid", "paid", newer_record.id),
-            History::new(4, "status_change", "paid", "finalized", older_record.id),
+            History::new(3, "record_dropped", "unsafe", "unsafe", newer_record.id),
+            History::new(4, "status_change", "unsafe", "finalized", older_record.id),
         ]
     );
     assert_eq!(
         kinds(&shop, &order).await,
-        vec!["paid", "duplicate_payment", "finalized"]
+        vec!["unsafe", "duplicate_payment", "finalized"]
     );
     assert_eq!(alerts.take(), vec![]);
 }
@@ -164,9 +165,9 @@ async fn the_check_pays_an_order_with_a_payment_of_a_pruned_block() {
     let state = shop.db.order(order.id).await;
     assert_eq!(
         (state.status.as_str(), state.payment_record_id),
-        ("paid", Some(record.id))
+        ("unsafe", Some(record.id))
     );
-    assert_eq!(kinds(&shop, &order).await, vec!["paid"]);
+    assert_eq!(kinds(&shop, &order).await, vec!["unsafe"]);
     assert_eq!(alerts.take(), vec![]);
 }
 
@@ -175,7 +176,7 @@ async fn the_check_pays_an_order_with_a_payment_of_a_pruned_block() {
 /// next poll pays the order, and the finality step finalizes it by the hash the record carries,
 /// each with its history row and message. The unknown order id alerts once.
 #[tokio::test]
-async fn an_order_created_after_its_payment_is_finalized_is_paid_then_finalized() {
+async fn an_order_created_after_its_payment_is_finalized_is_unsafe_then_finalized() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open_moving(InUse::Checkout).await;
     let terms = shop.terms().await;
@@ -200,15 +201,15 @@ async fn an_order_created_after_its_payment_is_finalized_is_paid_then_finalized(
     assert_eq!(
         shop.db.history(order.id).await,
         vec![
-            History::new(1, "status_change", "waiting", "paid", record.id),
-            History::new(2, "status_change", "paid", "finalized", record.id),
+            History::new(1, "status_change", "waiting", "unsafe", record.id),
+            History::new(2, "status_change", "unsafe", "finalized", record.id),
         ]
     );
-    assert_eq!(kinds(&shop, &order).await, vec!["paid", "finalized"]);
+    assert_eq!(kinds(&shop, &order).await, vec!["unsafe", "finalized"]);
 
     shop.chain.anvil.mine(1).await;
     shop.poll().await;
     assert_eq!(shop.db.history(order.id).await.len(), 2);
-    assert_eq!(kinds(&shop, &order).await, vec!["paid", "finalized"]);
+    assert_eq!(kinds(&shop, &order).await, vec!["unsafe", "finalized"]);
     assert_eq!(alerts.take(), vec![]);
 }

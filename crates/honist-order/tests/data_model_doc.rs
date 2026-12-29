@@ -7,7 +7,7 @@ const DOC: &str = include_str!("../../../docs/data-model.md");
 
 const STATUSES: [OrderStatus; 4] = [
     OrderStatus::Waiting,
-    OrderStatus::Paid,
+    OrderStatus::Unsafe,
     OrderStatus::Finalized,
     OrderStatus::Expired,
 ];
@@ -15,7 +15,7 @@ const STATUSES: [OrderStatus; 4] = [
 // No catch-all arm, so a new `OrderStatus` variant stops this file compiling
 // until it joins `STATUSES`.
 const _: () = match STATUSES[0] {
-    OrderStatus::Waiting | OrderStatus::Paid | OrderStatus::Finalized | OrderStatus::Expired => (),
+    OrderStatus::Waiting | OrderStatus::Unsafe | OrderStatus::Finalized | OrderStatus::Expired => {}
 };
 
 const FACTS: [ChainFact; 7] = [
@@ -56,7 +56,7 @@ fn table_after(heading: &str) -> Vec<Vec<&'static str>> {
 fn status(text: &str) -> OrderStatus {
     match text {
         "waiting" => OrderStatus::Waiting,
-        "paid" => OrderStatus::Paid,
+        "unsafe" => OrderStatus::Unsafe,
         "finalized" => OrderStatus::Finalized,
         "expired" => OrderStatus::Expired,
         other => panic!("unknown status {other:?}"),
@@ -138,7 +138,7 @@ fn expected(cell: &str) -> Effect {
         to => {
             let to = status(to);
             let message = match to {
-                OrderStatus::Paid => OrderMessage::Paid,
+                OrderStatus::Unsafe => OrderMessage::Unsafe,
                 OrderStatus::Waiting => OrderMessage::Reversed,
                 OrderStatus::Finalized => OrderMessage::Finalized,
                 OrderStatus::Expired => OrderMessage::Expired(
@@ -215,7 +215,7 @@ fn every_grid_cell_matches_transition() {
 
 fn message(text: &str) -> (OrderMessage, bool) {
     match text {
-        "`paid`" => (OrderMessage::Paid, false),
+        "`unsafe`" => (OrderMessage::Unsafe, false),
         "`finalized`" => (OrderMessage::Finalized, false),
         "`reversed`" => (OrderMessage::Reversed, false),
         "`expired`, reason deadline" => (OrderMessage::Expired(ExpiryReason::Deadline), false),

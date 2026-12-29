@@ -436,10 +436,10 @@ pub async fn add_message(db: &TestDb, app: AppId, body: &str) -> Uuid {
     event_id
 }
 
-/// A purchase order of `app` that a payment record moved to paid, with its history row and its
-/// `paid` message, written as the engine's one write path writes them. Returns the message's
+/// A purchase order of `app` that a payment record moved to `unsafe`, with its history row and its
+/// `unsafe` message, written as the engine's one write path writes them. Returns the message's
 /// event id.
-pub async fn add_paid_order_message(db: &TestDb, app: &TestApp, body: &str) -> Uuid {
+pub async fn add_unsafe_order_message(db: &TestDb, app: &TestApp, body: &str) -> Uuid {
     let token = unique_address();
     let token_id: i64 = sqlx::query_scalar(
         "INSERT INTO tokens (chain_id, address, decimals) VALUES ($1, $2, 6) RETURNING id",
@@ -512,7 +512,7 @@ pub async fn add_paid_order_message(db: &TestDb, app: &TestApp, body: &str) -> U
     .await
     .expect("payment record");
     sqlx::query(
-        "UPDATE orders SET status = 'paid', sequence = 1, payment_record_id = $2, payer = $3 \
+        "UPDATE orders SET status = 'unsafe', sequence = 1, payment_record_id = $2, payer = $3 \
          WHERE id = $1",
     )
     .bind(order_id)
@@ -520,11 +520,11 @@ pub async fn add_paid_order_message(db: &TestDb, app: &TestApp, body: &str) -> U
     .bind(&payer)
     .execute(&mut *tx)
     .await
-    .expect("paid");
+    .expect("unsafe");
     sqlx::query(
         "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, new_status, \
              payment_record_id, block_number) \
-         VALUES ($1, $2, 1, 'status_change', 'waiting', 'paid', $3, 1000)",
+         VALUES ($1, $2, 1, 'status_change', 'waiting', 'unsafe', $3, 1000)",
     )
     .bind(Db(app.id))
     .bind(order_id)
@@ -534,7 +534,7 @@ pub async fn add_paid_order_message(db: &TestDb, app: &TestApp, body: &str) -> U
     .expect("history");
     sqlx::query(
         "INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
-         VALUES ($1, $2, $3, 1, 'paid', $4)",
+         VALUES ($1, $2, $3, 1, 'unsafe', $4)",
     )
     .bind(event_id)
     .bind(Db(app.id))
@@ -542,8 +542,8 @@ pub async fn add_paid_order_message(db: &TestDb, app: &TestApp, body: &str) -> U
     .bind(body)
     .execute(&mut *tx)
     .await
-    .expect("paid message");
-    tx.commit().await.expect("commit paid");
+    .expect("unsafe message");
+    tx.commit().await.expect("commit unsafe");
     event_id
 }
 

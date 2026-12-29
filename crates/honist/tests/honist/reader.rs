@@ -349,23 +349,23 @@ async fn a_reader_whose_database_step_ran_out_of_time_starts_again_and_stores_la
     deployment.stop(engine).await;
 }
 
-/// Moves `order`, a paid order, to finalized as the engine's one write path does: the update, its
-/// history row, and its message, in one transaction.
+/// Moves `order`, an `unsafe` order, to finalized as the engine's one write path does: the update,
+/// its history row, and its message, in one transaction.
 async fn finalize(deployment: &Deployment, order: &str, paid_in: u64) {
     let mut tx = deployment.db.superuser.begin().await.expect("begin");
     let (app, sequence, record): (String, i64, i64) = sqlx::query_as(
         "UPDATE orders SET status = 'finalized', sequence = sequence + 1 \
-         WHERE id = $1::uuid AND status = 'paid' \
+         WHERE id = $1::uuid AND status = 'unsafe' \
          RETURNING app_id::text, new.sequence, payment_record_id",
     )
     .bind(order)
     .fetch_one(&mut *tx)
     .await
-    .expect("a paid order");
+    .expect("an unsafe order");
     sqlx::query(
         "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, new_status, \
              payment_record_id, block_number) \
-         VALUES ($1::uuid, $2::uuid, $3, 'status_change', 'paid', 'finalized', $4, $5)",
+         VALUES ($1::uuid, $2::uuid, $3, 'status_change', 'unsafe', 'finalized', $4, $5)",
     )
     .bind(&app)
     .bind(order)
@@ -389,8 +389,8 @@ async fn finalize(deployment: &Deployment, order: &str, paid_in: u64) {
     tx.commit().await.expect("commit");
 }
 
-/// Waits until the reader has marked `order` paid.
-async fn wait_paid(deployment: &Deployment, order: &str) {
+/// Waits until the reader has marked `order` `unsafe`.
+async fn wait_unsafe(deployment: &Deployment, order: &str) {
     let deadline = Instant::now() + SOON;
     loop {
         let status: String =
@@ -399,7 +399,7 @@ async fn wait_paid(deployment: &Deployment, order: &str) {
                 .fetch_one(&deployment.db.superuser)
                 .await
                 .expect("status");
-        if status == "paid" {
+        if status == "unsafe" {
             return;
         }
         assert!(
@@ -422,7 +422,7 @@ async fn a_replaced_finalized_payment_stops_the_reader_for_good() {
     assert_eq!(status, SIGNED, "{order}");
     let id = order["id"].as_str().expect("order id").to_owned();
     let paid_in = checkout::pay(&deployment.anvil, &address, app.id, &order).await;
-    wait_paid(&deployment, &id).await;
+    wait_unsafe(&deployment, &id).await;
     finalize(&deployment, &id, paid_in).await;
 
     // anvil's finalized block stays far below the head, so the reader takes the payment's block,

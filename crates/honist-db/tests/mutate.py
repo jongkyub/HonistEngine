@@ -126,13 +126,13 @@ HAND_SCHEMA_MUTANTS = [
     ("block_fingerprints.block_time as bigint", "block_time uint64 NOT NULL", "block_time bigint NOT NULL"),
     ("history sequence accepts 0", "CHECK (sequence >= 1)", "CHECK (sequence >= 0)"),
     ("history sequence refuses 1", "CHECK (sequence >= 1)", "CHECK (sequence >= 2)"),
-    ("paid-record check covers finalized too", "WHERE payment_record_id = NEW.id AND status = 'paid'",
-     "WHERE payment_record_id = NEW.id AND status IN ('paid', 'finalized')"),
-    ("paid-record check covers finalized instead of paid", "WHERE payment_record_id = NEW.id AND status = 'paid'",
+    ("unsafe-record check covers finalized too", "WHERE payment_record_id = NEW.id AND status = 'unsafe'",
+     "WHERE payment_record_id = NEW.id AND status IN ('unsafe', 'finalized')"),
+    ("unsafe-record check covers finalized instead of unsafe", "WHERE payment_record_id = NEW.id AND status = 'unsafe'",
      "WHERE payment_record_id = NEW.id AND status = 'finalized'"),
-    ("paid-record check refuses a live record", "WHERE id = NEW.id AND dropped_at IS NOT NULL",
+    ("unsafe-record check refuses a live record", "WHERE id = NEW.id AND dropped_at IS NOT NULL",
      "WHERE id = NEW.id AND dropped_at IS NULL"),
-    ("paid-record check reads the record as the update left it, not at commit",
+    ("unsafe-record check reads the record as the update left it, not at commit",
      "EXISTS (SELECT FROM payment_records WHERE id = NEW.id AND dropped_at IS NOT NULL)",
      "NEW.dropped_at IS NOT NULL"),
     ("finalize check only when the record changes too",
@@ -145,7 +145,7 @@ HAND_SCHEMA_MUTANTS = [
     ("temporary objects not revoked from PUBLIC",
      "DO $$ BEGIN EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', current_database()); END $$;\n", ""),
     ("functions executable by PUBLIC", "REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;\n", ""),
-    # A paid order goes back to waiting only from the record it left, dropped at commit.
+    # An unsafe order goes back to waiting only from the record it left, dropped at commit.
     ("reversal check reads the record the order points at after the update",
      "WHERE id = OLD.payment_record_id AND dropped_at IS NULL",
      "WHERE id = NEW.payment_record_id AND dropped_at IS NULL"),
@@ -392,13 +392,13 @@ EQUIVALENT = {
         "with no stored row, tip is all null, so NEW.parent_hash <> tip.hash is null and the IF is not taken",
     "operand orders_check_history: drop `new_status = NEW.status` from `order_id = NEW.id AND sequence = NEW.sequence AND old_status = OLD.status AND new_status = NEW.status`":
         "order_history_current_status makes the row of sequence n carry the status update n set, and only update n has sequence n",
-    "operand order_message_kind: drop `old_status = 'paid'` from `event = 'status_change' AND old_status = 'paid' AND new_status = 'waiting'`":
-        "orders_status_step allows only paid to waiting into waiting, and orders_update_has_history makes a row's old status the order's",
-    "operand order_message_kind: drop `new_status = 'waiting'` from `event = 'status_change' AND old_status = 'paid' AND new_status = 'waiting'`":
-        "the arms before it answer every status_change into paid, finalized, or expired, so a status_change "
-        "from paid that reaches this arm goes to waiting",
-    "operand order_message_kind: drop `event = 'status_change'` from `event = 'status_change' AND old_status = 'paid' AND new_status = 'waiting'`":
-        "order_history_status_change_check makes every stored row from paid to waiting a status_change",
+    "operand order_message_kind: drop `old_status = 'unsafe'` from `event = 'status_change' AND old_status = 'unsafe' AND new_status = 'waiting'`":
+        "orders_status_step allows only unsafe to waiting into waiting, and orders_update_has_history makes a row's old status the order's",
+    "operand order_message_kind: drop `new_status = 'waiting'` from `event = 'status_change' AND old_status = 'unsafe' AND new_status = 'waiting'`":
+        "the arms before it answer every status_change into unsafe, finalized, or expired, so a status_change "
+        "from unsafe that reaches this arm goes to waiting",
+    "operand order_message_kind: drop `event = 'status_change'` from `event = 'status_change' AND old_status = 'unsafe' AND new_status = 'waiting'`":
+        "order_history_status_change_check makes every stored row from unsafe to waiting a status_change",
     "where payout_wallet_for_new_order: `id = app` made true":
         "row-level security binds the function's owner too, so it shows the function only the app the inserting "
         "transaction set, and the orders policy makes NEW.app_id that app",

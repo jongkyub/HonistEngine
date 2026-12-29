@@ -133,7 +133,7 @@ struct Batches {
     /// The due orders of the stored-payer read, and the windows and the by-hash log requests of the
     /// second fetch: the expiry step, whose second fetch takes its orders from the same due orders.
     expiry: Batch,
-    /// The paid orders of the finality step, with the header at the finalized block.
+    /// The `unsafe` orders of the finality step, with the header at the finalized block.
     finality: Batch,
     /// The blocks of a log recheck.
     recheck: Batch,
@@ -232,7 +232,7 @@ pub enum ReaderError {
     FinalizedPaymentReplaced { chain: u64, orders: Vec<OrderId> },
     #[error(
         "chain {chain}: both providers return another hash than the stored one for block \
-         {number}, which holds a paid order's payment record and lies at or below the finalized \
+         {number}, which holds an unsafe order's payment record and lies at or below the finalized \
          block {finalized}; the reader finalized nothing and stopped"
     )]
     PaymentBlockReplaced {

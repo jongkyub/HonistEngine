@@ -52,7 +52,7 @@ async fn a_statement_that_waits_for_a_lock_ends_the_poll_within_one_poll_interva
     assert_eq!(raised[0].name, "lock_timeout");
 }
 
-/// A provider that does not answer holds the next poll, and every `paid` message it would write,
+/// A provider that does not answer holds the next poll, and every `unsafe` message it would write,
 /// back by at most two poll intervals (`PROVIDER_CALL_TIMEOUT`).
 #[tokio::test]
 async fn a_provider_that_does_not_answer_ends_the_poll_within_two_poll_intervals() {

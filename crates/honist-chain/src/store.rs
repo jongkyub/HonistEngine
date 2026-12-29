@@ -398,10 +398,10 @@ pub(crate) async fn delete_from(
 
 /// The first block number the prune keeps, or `None` when nothing holds one: the lowest of the
 /// block of a live payment record that is not applied yet and whose order id an order holds, the
-/// block of the record a paid order of the chain points at, and the `created_block` of a waiting
-/// order of the chain, where the second fetch of that order starts. The prune does not wait for a
-/// record whose order id no order holds: the record carries its own block number and hash, and no
-/// reorg drops a block at or below the finalized level.
+/// block of the record an `unsafe` order of the chain points at, and the `created_block` of a
+/// waiting order of the chain, where the second fetch of that order starts. The prune does not wait
+/// for a record whose order id no order holds: the record carries its own block number and hash,
+/// and no reorg drops a block at or below the finalized level.
 pub(crate) async fn prune_bound(
     conn: &mut PgConnection,
     chain: ChainId,
@@ -413,7 +413,7 @@ pub(crate) async fn prune_bound(
                      AND EXISTS (SELECT FROM orders o WHERE o.id = r.order_id)), \
              (SELECT min(r.block_number) FROM orders o \
                  JOIN payment_records r ON r.id = o.payment_record_id \
-                 WHERE o.status = 'paid' AND r.chain_id = $1), \
+                 WHERE o.status = 'unsafe' AND r.chain_id = $1), \
              (SELECT min(o.created_block) FROM orders o \
                  JOIN checkout_contracts c ON c.id = o.checkout_contract_id \
                  WHERE o.status = 'waiting' AND c.chain_id = $1))",
@@ -922,9 +922,9 @@ pub(crate) async fn first_block_past(
     number.map(from_db).transpose()
 }
 
-/// A paid order of the chain and the payment record it points at: a candidate for finality.
+/// An `unsafe` order of the chain and the payment record it points at: a candidate for finality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PaidOrder {
+pub(crate) struct UnsafeOrder {
     pub order: OrderId,
     pub record: i64,
     /// The number and hash of the record's block.
@@ -934,24 +934,24 @@ pub(crate) struct PaidOrder {
     pub position: CheckPosition,
 }
 
-/// A [`PaidOrder`] as its columns: order id, record id, and the record's block number, block hash,
-/// and log index.
-type PaidTuple = (Db<OrderId>, i64, i64, Db<B256>, i64);
+/// An [`UnsafeOrder`] as its columns: order id, record id, and the record's block number, block
+/// hash, and log index.
+type UnsafeTuple = (Db<OrderId>, i64, i64, Db<B256>, i64);
 
-/// At most `limit` paid orders of the chain whose payment record lies in a block up to
+/// At most `limit` `unsafe` orders of the chain whose payment record lies in a block up to
 /// `finalized`, after `after` in the block and log order of the records. The record is read from
 /// its own row, whether or not the database still holds its block's fingerprint.
-pub(crate) async fn paid_orders(
+pub(crate) async fn unsafe_orders(
     conn: &mut PgConnection,
     chain: ChainId,
     finalized: u64,
     after: CheckPosition,
     limit: i64,
-) -> Result<Vec<PaidOrder>, sqlx::Error> {
-    let rows: Vec<PaidTuple> = sqlx::query_as(
+) -> Result<Vec<UnsafeOrder>, sqlx::Error> {
+    let rows: Vec<UnsafeTuple> = sqlx::query_as(
         "SELECT o.id, r.id, r.block_number, r.block_hash, r.log_index \
          FROM orders o JOIN payment_records r ON r.id = o.payment_record_id \
-         WHERE o.status = 'paid' AND r.chain_id = $1 AND r.block_number <= $2 \
+         WHERE o.status = 'unsafe' AND r.chain_id = $1 AND r.block_number <= $2 \
              AND (r.block_number, r.log_index) > ($3, $4) \
          ORDER BY r.block_number, r.log_index LIMIT $5",
     )
@@ -964,7 +964,7 @@ pub(crate) async fn paid_orders(
     .await?;
     rows.into_iter()
         .map(|(order, record, number, hash, log_index)| {
-            Ok(PaidOrder {
+            Ok(UnsafeOrder {
                 order: order.0,
                 record,
                 number: from_db(number)?,
@@ -1136,7 +1136,7 @@ impl HistoryEvent {
 pub(crate) const fn status_to_db(status: OrderStatus) -> &'static str {
     match status {
         OrderStatus::Waiting => "waiting",
-        OrderStatus::Paid => "paid",
+        OrderStatus::Unsafe => "unsafe",
         OrderStatus::Finalized => "finalized",
         OrderStatus::Expired => "expired",
     }
@@ -1145,7 +1145,7 @@ pub(crate) const fn status_to_db(status: OrderStatus) -> &'static str {
 fn status_from_db(label: &str) -> Result<OrderStatus, sqlx::Error> {
     [
         OrderStatus::Waiting,
-        OrderStatus::Paid,
+        OrderStatus::Unsafe,
         OrderStatus::Finalized,
         OrderStatus::Expired,
     ]

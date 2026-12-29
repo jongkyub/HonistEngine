@@ -226,8 +226,8 @@ REFETCH_TO = "            let to = past.map_or(safe.number, |past| past.saturati
 WAITING_BOUND = "                 WHERE o.status = 'waiting' AND c.chain_id = $1))\",\n"
 UNKNOWN_KEPT = "                     AND EXISTS (SELECT FROM orders o WHERE o.id = r.order_id)), \\\n"
 SAFE_BELOW = "        if levels.safe < levels.finalized {\n"
-REPLACED_STOP = "        if let Some(replaced) = paid.iter().find(|paid| {\n"
-FINAL_FILTER = "            .filter(|paid| returned.get(&paid.number) == Some(&paid.hash))\n"
+REPLACED_STOP = "        if let Some(replaced) = unsafe_orders.iter().find(|order| {\n"
+FINAL_FILTER = "            .filter(|order| returned.get(&order.number) == Some(&order.hash))\n"
 PRUNE_BELOW = ("    let below = store::prune_bound(tx, chain)\n        .await?\n"
                "        .map_or(finalized, |bound| bound.min(finalized));\n")
 SETTLE_CALL = ("        let highest = progress.last.or(tip.map(|tip| tip.number));\n"
@@ -647,9 +647,9 @@ WRONG_VERSIONS = [
            "        Some(first) if false && first.id != record.id => Meaning::Fact(")),
     wrong("a payment in a block at the deadline counts as late", "payments.rs",
           ("    !order.deadline.admits(block_time)", "    block_time >= order.deadline.unix_seconds()")),
-    wrong("a paid order whose payment moved to a replacement block is reversed", "payments.rs",
-          ("OrderStatus::Paid => earliest.map_or(Decision::Dropped, Decision::MoveTo),",
-           "OrderStatus::Paid => earliest.map_or(Decision::Dropped, |_| Decision::Dropped),")),
+    wrong("an `unsafe` order whose payment moved to a replacement block is reversed", "payments.rs",
+          ("OrderStatus::Unsafe => earliest.map_or(Decision::Dropped, Decision::MoveTo),",
+           "OrderStatus::Unsafe => earliest.map_or(Decision::Dropped, |_| Decision::Dropped),")),
     wrong("a payment for an unknown order id is marked applied", "orders.rs",
           ("            Meaning::UnknownOrder => {\n",
            "            Meaning::UnknownOrder => {\n                store::mark_applied(tx, record.id).await?;\n")),
@@ -730,9 +730,9 @@ WRONG_VERSIONS = [
           ("            let own_live = store::is_live(tx, own.id).await?;", "            let own_live = true;")),
     wrong("a move to a replacement payment keeps the pointer", "orders.rs",
           (MOVE_CHANGE, "                        pointer: Pointer::Keep,\n                        message: None,\n")),
-    wrong("a move to a replacement payment sends paid", "orders.rs",
+    wrong("a move to a replacement payment sends `unsafe`", "orders.rs",
           (MOVE_CHANGE, MOVE_CHANGE.replace(
-              "message: None,", "message: Some(crate::message::MessageData::Paid { payer: other.payer }),"))),
+              "message: None,", "message: Some(crate::message::MessageData::Unsafe { payer: other.payer }),"))),
     wrong("a dropped second payment writes no history row", "orders.rs",
           ("        for record in carried {\n            if Some(record.id) != own.map(|own| own.id) {\n"
            "                record_event(tx, record, HistoryEvent::RecordDropped).await?;\n            }\n        }\n", "")),
@@ -867,7 +867,7 @@ WRONG_VERSIONS = [
            "            sqlx::query_scalar(\"SELECT pg_try_advisory_lock($1)\")\n"
            "                .bind(key)\n                .fetch_one(&mut *conn)\n                .await?\n        };")),
     # Message bodies.
-    wrong("the paid message names the payer in lower case", "message.rs",
+    wrong("the `unsafe` message names the payer in lower case", "message.rs",
           ('"payer": payer.to_checksum(None)}', '"payer": payer.to_string().to_lowercase()}')),
     wrong("the amount in a message is a JSON number", "message.rs",
           ('"amount": order.amount.get().to_string(),', '"amount": order.amount.get().to::<u64>(),')),
@@ -992,19 +992,19 @@ WRONG_VERSIONS = [
     # Fact e, finality: both providers return the record's block hash at a number at or below the
     # lower finalized number.
     wrong("a replaced payment block at the finalized level does not stop the reader", "reader/levels.rs",
-          (REPLACED_STOP, "        if let Some(replaced) = paid.iter().filter(|_| false).find(|paid| {\n")),
+          (REPLACED_STOP, "        if let Some(replaced) = unsafe_orders.iter().filter(|_| false).find(|order| {\n")),
     wrong("finality by the block number alone", "reader/levels.rs",
-          (REPLACED_STOP, "        if let Some(replaced) = paid.iter().filter(|_| false).find(|paid| {\n"),
-          (FINAL_FILTER, "            .filter(|paid| returned.contains_key(&paid.number))\n")),
+          (REPLACED_STOP, "        if let Some(replaced) = unsafe_orders.iter().filter(|_| false).find(|order| {\n"),
+          (FINAL_FILTER, "            .filter(|order| returned.contains_key(&order.number))\n")),
     wrong("finality at the safe level", "reader/levels.rs",
           ("        self.at_finalized(levels.finalized).await", "        self.at_finalized(levels.safe).await")),
     wrong("finality from the primary's hash alone", "reader/levels.rs",
           ("                (Some(Some(primary)), Some(Some(secondary))) if primary == secondary => {",
            "                (Some(Some(primary)), Some(Some(_))) => {")),
     wrong("the finalized message carries no payer", "message.rs",
-          ("            Self::Paid { payer } | Self::Finalized { payer } => {\n"
+          ("            Self::Unsafe { payer } | Self::Finalized { payer } => {\n"
            "                json!({\"order\": order, \"payer\": payer.to_checksum(None)})\n            }\n",
-           "            Self::Paid { payer } => {\n"
+           "            Self::Unsafe { payer } => {\n"
            "                json!({\"order\": order, \"payer\": payer.to_checksum(None)})\n            }\n"
            "            Self::Finalized { .. } => json!({\"order\": order}),\n")),
     wrong("the expired message names the order id reason for a deadline", "message.rs",
@@ -1019,9 +1019,9 @@ WRONG_VERSIONS = [
                                             "finalized + 10, |bound| bound.min(finalized + 10)"))),
     wrong("the prune's transaction ignores the bound", "settle.rs",
           (PRUNE_BELOW, "    let below = finalized;\n")),
-    wrong("the prune goes past a paid order's block", "store.rs",
-          ("                 WHERE o.status = 'paid' AND r.chain_id = $1), \\\n",
-           "                 WHERE o.status = 'paid' AND r.chain_id = $1 AND false), \\\n")),
+    wrong("the prune goes past an `unsafe` order's block", "store.rs",
+          ("                 WHERE o.status = 'unsafe' AND r.chain_id = $1), \\\n",
+           "                 WHERE o.status = 'unsafe' AND r.chain_id = $1 AND false), \\\n")),
     wrong("the prune goes past a record that is not applied", "store.rs",
           (UNKNOWN_KEPT, UNKNOWN_KEPT.replace(")), \\", ") AND false), \\"))),
     wrong("the prune waits for a record no order holds", "store.rs",
@@ -1042,16 +1042,16 @@ WRONG_VERSIONS = [
            "             AND NOT EXISTS (SELECT FROM orders o WHERE o.id = r.order_id)\",\n"
            "    )\n    .bind(Db(chain))\n    .bind(to_db(below)?)\n    .execute(&mut **tx)\n    .await?;\n"
            "    let deleted = sqlx::query(\n        \"DELETE FROM block_fingerprints WHERE chain_id = $1 AND number < $2 \\\n")),
-    wrong("the finality step reads only paid orders whose record's block fingerprint is stored", "store.rs",
+    wrong("the finality step reads only `unsafe` orders whose record's block fingerprint is stored", "store.rs",
           ("         FROM orders o JOIN payment_records r ON r.id = o.payment_record_id \\\n"
-           "         WHERE o.status = 'paid' AND r.chain_id = $1 AND r.block_number <= $2 \\\n",
+           "         WHERE o.status = 'unsafe' AND r.chain_id = $1 AND r.block_number <= $2 \\\n",
            "         FROM orders o JOIN payment_records r ON r.id = o.payment_record_id \\\n"
            "             JOIN block_fingerprints f ON f.chain_id = r.chain_id AND f.number = r.block_number \\\n"
            "                 AND f.hash = r.block_hash \\\n"
-           "         WHERE o.status = 'paid' AND r.chain_id = $1 AND r.block_number <= $2 \\\n")),
+           "         WHERE o.status = 'unsafe' AND r.chain_id = $1 AND r.block_number <= $2 \\\n")),
     wrong("the finality step's position does not move", "reader/levels.rs",
-          ("            Some(last) if paid.len() == limit as usize => last.position,\n",
-           "            Some(_) if paid.len() == limit as usize => after,\n")),
+          ("            Some(last) if unsafe_orders.len() == limit as usize => last.position,\n",
+           "            Some(_) if unsafe_orders.len() == limit as usize => after,\n")),
     wrong("the finality step never starts over", "reader/levels.rs",
           ("            Some(_) | None => CHECK_START,\n", "            Some(_) | None => after,\n")),
     wrong("the prune in a poll whose providers do not return the stored hash at the finalized number",
@@ -1194,9 +1194,9 @@ WRONG_VERSIONS = [
               "            match (primary, secondary) {\n",
               "            let (primary, secondary) = (primary.or(secondary), secondary.or(primary));\n"
               "            match (primary, secondary) {\n"))),
-    wrong("a paid order without both hashes counts as a replaced block", "reader/levels.rs",
-          ("                .is_some_and(|hash| *hash != paid.hash)\n",
-           "                .is_none_or(|hash| *hash != paid.hash)\n")),
+    wrong("an `unsafe` order without both hashes counts as a replaced block", "reader/levels.rs",
+          ("                .is_some_and(|hash| *hash != order.hash)\n",
+           "                .is_none_or(|hash| *hash != order.hash)\n")),
     wrong("one failed finality header stops the finality step", "reader/levels.rs",
           ("                    self.disagree(*number, primary, secondary);\n                }\n"
            "                _ => {}\n",

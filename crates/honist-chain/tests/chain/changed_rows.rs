@@ -83,8 +83,8 @@ async fn pay(chain: &TestChain, checkout: &Checkout, fake: &Fake, terms: &OrderT
 }
 
 /// Checks that every block up to the head is stored, the block of `paid` with its one payment
-/// record, which holds its transfer and pays `order`, and that the order has one message, `paid`.
-async fn assert_paid(db: &TestDb, chain: &TestChain, order: &Order, paid: Run) {
+/// record, which holds its transfer and pays `order`, and that the order has one message, `unsafe`.
+async fn assert_unsafe(db: &TestDb, chain: &TestChain, order: &Order, paid: Run) {
     let stored = db.stored(CHAIN).await;
     assert_eq!(stored, chain.blocks(stored[0].number).await);
     let records = db.records(CHAIN).await;
@@ -103,7 +103,7 @@ async fn assert_paid(db: &TestDb, chain: &TestChain, order: &Order, paid: Run) {
     let state = db.order(order.id).await;
     assert_eq!(
         (state.status.as_str(), state.payment_record_id),
-        ("paid", Some(record.id))
+        ("unsafe", Some(record.id))
     );
     let kinds: Vec<String> = db
         .messages(order.id)
@@ -111,7 +111,7 @@ async fn assert_paid(db: &TestDb, chain: &TestChain, order: &Order, paid: Run) {
         .into_iter()
         .map(|message| message.kind)
         .collect();
-    assert_eq!(kinds, vec!["paid"]);
+    assert_eq!(kinds, vec!["unsafe"]);
 }
 
 #[tokio::test]
@@ -144,7 +144,7 @@ async fn a_contract_row_added_during_a_poll_stops_the_store_and_the_next_poll_pa
     assert_eq!(alerts.take(), vec![]);
 
     poll_until_idle(&mut reader).await;
-    assert_paid(&db, &chain, &order, paid).await;
+    assert_unsafe(&db, &chain, &order, paid).await;
     assert_eq!(alerts.take(), vec![]);
 }
 
@@ -182,7 +182,7 @@ async fn a_contract_row_added_during_a_recovery_stops_the_store_and_the_next_pol
     assert_eq!(alerts.take(), vec![]);
 
     poll_until_idle(&mut reader).await;
-    assert_paid(&db, &chain, &order, paid).await;
+    assert_unsafe(&db, &chain, &order, paid).await;
     assert_eq!(alerts.take(), vec![]);
 }
 
@@ -223,7 +223,7 @@ async fn a_token_row_added_during_a_poll_stops_its_store_and_the_next_poll_finds
     assert_eq!(alerts.take(), vec![]);
 
     poll_until_idle(&mut reader).await;
-    assert_paid(&db, &chain, &order, paid).await;
+    assert_unsafe(&db, &chain, &order, paid).await;
     assert_eq!(alerts.take(), vec![]);
 }
 
@@ -267,7 +267,7 @@ async fn a_checkout_contract_row_that_takes_the_place_of_another_during_a_poll_s
     assert_eq!(alerts.take(), vec![]);
 
     poll_until_idle(&mut reader).await;
-    assert_paid(&db, &chain, &order, paid).await;
+    assert_unsafe(&db, &chain, &order, paid).await;
     assert_eq!(alerts.take(), vec![]);
 }
 
@@ -311,6 +311,6 @@ async fn a_row_verified_or_retired_during_a_poll_does_not_stop_its_store() {
     })
     .await;
     assert_eq!(polled, Polled::Idle);
-    assert_paid(&db, &chain, &order, paid).await;
+    assert_unsafe(&db, &chain, &order, paid).await;
     assert_eq!(alerts.take(), vec![]);
 }

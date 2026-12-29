@@ -70,8 +70,8 @@ async fn expired_during_the_write(held: bool) {
         assert_eq!(names(&raised), vec!["token_transfer_missing"]);
         assert_eq!(raised[0].field("record"), record.id.to_string());
     } else {
-        assert_eq!(shop.db.order(order.id).await.status, "paid");
-        assert_eq!(kinds(&shop, &order).await, vec!["expired", "paid"]);
+        assert_eq!(shop.db.order(order.id).await.status, "unsafe");
+        assert_eq!(kinds(&shop, &order).await, vec!["expired", "unsafe"]);
         assert_eq!(alerts.take(), vec![]);
     }
 }
@@ -147,6 +147,6 @@ async fn a_deadlock_with_another_session_ends_the_poll_with_a_lock_timeout_alert
     assert!(!shop.record_of(paid.transaction).await.applied);
 
     shop.reader().poll().await.expect("poll");
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_eq!(alerts.take(), vec![]);
 }

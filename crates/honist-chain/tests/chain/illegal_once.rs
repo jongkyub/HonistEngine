@@ -25,12 +25,12 @@ async fn drop_and_bring_back(shop: &mut Shop, steps: Vec<abi::FakeCheckout::Step
     shop.poll().await;
 }
 
-/// paid/g and finalized/g: a held payment of a paid or a finalized order, over one and two
+/// `unsafe`/g and finalized/g: a held payment of an `unsafe` or a finalized order, over one and two
 /// drop-and-return cycles, with a restart between the two.
 #[tokio::test]
-async fn a_held_payment_of_a_paid_or_finalized_order_is_illegal_once() {
+async fn a_held_payment_of_an_unsafe_or_finalized_order_is_illegal_once() {
     let (alerts, _guard) = Alerts::catch();
-    for status in ["paid", "finalized"] {
+    for status in ["unsafe", "finalized"] {
         let mut shop = Shop::open(InUse::Fake).await;
         let order = shop.order().await;
         shop.fake_pay(&order).await;
@@ -72,7 +72,7 @@ async fn a_held_payment_of_a_paid_or_finalized_order_is_illegal_once() {
             assert_eq!(alerts.take(), vec![], "{status}, {cycle}");
         }
 
-        if status == "paid" {
+        if status == "unsafe" {
             // The same record then meets the order finalized: another cell of the grid, so one
             // more `illegal` row and alert.
             shop.db.seed_status(order.id, "finalized").await;
@@ -83,7 +83,7 @@ async fn a_held_payment_of_a_paid_or_finalized_order_is_illegal_once() {
                 .filter(|row| row.event == "illegal")
                 .map(|row| row.old_status.as_str())
                 .collect();
-            assert_eq!(cells, vec!["paid", "finalized"]);
+            assert_eq!(cells, vec!["unsafe", "finalized"]);
             let raised = alerts.take();
             assert_eq!(names(&raised), vec!["illegal_status_event"]);
             assert_eq!(raised[0].field("status"), "finalized");

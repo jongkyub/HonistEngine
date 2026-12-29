@@ -66,16 +66,16 @@ const NOT_FOUND: u16 = 404;
 
 /// A kind of order message the test receives, as `docs/requirements.md` gives it in its table of
 /// messages and in its appendix, "Webhooks": the message's `type`, the order status it names, and
-/// whether it adds the address of the wallet that paid (`paid` and `finalized` do).
+/// whether it adds the address of the wallet that paid (`unsafe` and `finalized` do).
 struct Kind {
     name: &'static str,
     status: &'static str,
     payer: bool,
 }
 
-const PAID: Kind = Kind {
-    name: "paid",
-    status: "paid",
+const UNSAFE: Kind = Kind {
+    name: "unsafe",
+    status: "unsafe",
     payer: true,
 };
 const FINALIZED: Kind = Kind {
@@ -139,19 +139,19 @@ const GRID_TESTS: [&str; 27] = [
     "order_status::a_history_row_that_calls_for_a_message_has_it_at_commit",
     "order_status::a_history_row_has_a_sequence_of_at_least_one",
     // honist-db: column a, a matching payment, and column g, a payment without its transfer.
-    "order_status::a_paid_order_points_at_a_record_and_carries_its_payer",
+    "order_status::an_unsafe_order_points_at_a_record_and_carries_its_payer",
     "order_status::an_order_points_only_at_a_record_with_its_terms_digest",
     "order_status::an_order_starts_pointing_only_at_a_live_record_with_its_transfer",
     "order_status::an_applied_record_without_its_transfer_pays_no_order",
     "order_status::an_order_points_only_at_a_record_that_names_it",
     "order_status::two_orders_never_share_a_terms_digest",
-    "order_status::no_paid_message_commits_without_a_matching_payment_record",
+    "order_status::no_unsafe_message_commits_without_a_matching_payment_record",
     // honist-db: column b, a dropped payment.
-    "order_status::no_paid_order_points_at_a_dropped_record_at_commit",
-    "order_status::a_reorg_that_moves_the_paid_order_off_its_dropped_record_commits",
-    "order_status::a_record_restored_while_its_paid_order_points_at_it_commits",
+    "order_status::no_unsafe_order_points_at_a_dropped_record_at_commit",
+    "order_status::a_reorg_that_moves_the_unsafe_order_off_its_dropped_record_commits",
+    "order_status::a_record_restored_while_its_unsafe_order_points_at_it_commits",
     "order_status::a_finalized_order_whose_record_is_dropped_commits",
-    "order_status::a_paid_order_goes_back_to_waiting_only_from_a_dropped_record",
+    "order_status::an_unsafe_order_goes_back_to_waiting_only_from_a_dropped_record",
     "order_status::a_restored_record_pays_its_order_again",
     "order_status::a_drop_and_a_payment_of_one_record_at_the_same_moment_do_not_both_commit",
     "order_status::a_record_drop_at_one_snapshot_per_transaction_is_refused",
@@ -273,8 +273,8 @@ async fn prove_payout(address: &str, registration: Registration) -> App {
 }
 
 /// Point 1. The app server creates an order, a wallet pays it through the checkout contract, and
-/// the app's webhook server receives `paid`. While anvil's safe block holds the payment and its
-/// finalized block does not, the order stays paid and no `finalized` comes. Once the finalized
+/// the app's webhook server receives `unsafe`. While anvil's safe block holds the payment and its
+/// finalized block does not, the order stays `unsafe` and no `finalized` comes. Once the finalized
 /// block holds the payment, `finalized` comes. Each message is signed with the app's webhook
 /// secret and carries the order's terms and the wallet that paid. The receiver's USDC rises by the
 /// order's amount. Returns the order's id.
@@ -288,8 +288,8 @@ async fn purchase(deployment: &Deployment, address: &str, app: &App, hook: &Hook
     reads(point, address, app, &id, "waiting").await;
 
     let (paid_in, payer) = pay(anvil, address, app, &order, point).await;
-    received(point, hook, app, &order, Some(payer), &PAID, 1).await;
-    reads(point, address, app, &id, "paid").await;
+    received(point, hook, app, &order, Some(payer), &UNSAFE, 1).await;
+    reads(point, address, app, &id, "unsafe").await;
     let after = usdc_balance(anvil, app).await;
     assert_eq!(
         after,
@@ -324,7 +324,7 @@ async fn purchase(deployment: &Deployment, address: &str, app: &App, hook: &Hook
         "{point}, while anvil's finalized block {finalized_below} is below the payment's block \
          {paid_in} and its safe block {safe} is not, once the engine has stored block {later}"
     );
-    reads(&moment, address, app, &id, "paid").await;
+    reads(&moment, address, app, &id, "unsafe").await;
     let early: Vec<String> = messages_of(hook, &id)
         .into_iter()
         .filter(|message| message.starts_with(FINALIZED.name))
@@ -344,9 +344,9 @@ async fn purchase(deployment: &Deployment, address: &str, app: &App, hook: &Hook
     reads(point, address, app, &id, "finalized").await;
     println!(
         "{point} holds: order {id} was paid in block {paid_in} by {payer}, and the receiver's \
-         USDC went from {before} to {after}; `paid` came as sequence 1; while anvil's safe block \
+         USDC went from {before} to {after}; `unsafe` came as sequence 1; while anvil's safe block \
          was {safe} and its finalized block {finalized_below}, once the engine had stored block \
-         {later}, the API read the order as paid and no `finalized` had come; `finalized` came \
+         {later}, the API read the order as unsafe and no `finalized` had come; `finalized` came \
          as sequence 2 once anvil's finalized block was {finalized}; each message was signed with \
          the app's webhook secret and carried the payer {payer} and the order's kind, user, \
          token, amount, deadline, and request id as `POST /v1/orders` gave them, with the app's \
@@ -355,7 +355,7 @@ async fn purchase(deployment: &Deployment, address: &str, app: &App, hook: &Hook
     id
 }
 
-/// Point 2. A second order is paid, and once `paid` has come, anvil replaces the payment's block
+/// Point 2. A second order is paid, and once `unsafe` has come, anvil replaces the payment's block
 /// with a block that holds no transaction. The app's webhook server receives `reversed`, and the
 /// API reads the order as waiting again.
 async fn reorg(deployment: &Deployment, address: &str, app: &App, hook: &Hook) {
@@ -364,7 +364,7 @@ async fn reorg(deployment: &Deployment, address: &str, app: &App, hook: &Hook) {
     let order = create_order(deployment, address, app, "reorged", point).await;
     let id = text(&order, "id").to_owned();
     let (paid_in, payer) = pay(anvil, address, app, &order, point).await;
-    received(point, hook, app, &order, Some(payer), &PAID, 1).await;
+    received(point, hook, app, &order, Some(payer), &UNSAFE, 1).await;
 
     let head = anvil.head().await;
     assert_eq!(
@@ -394,7 +394,7 @@ async fn reorg(deployment: &Deployment, address: &str, app: &App, hook: &Hook) {
     let read = reads(point, address, app, &id, "waiting").await;
     assert_eq!(read["payer"], Value::Null, "{point}: {read}");
     println!(
-        "{point} holds: order {id} was paid in block {paid_in} ({}), and `paid` came as sequence \
+        "{point} holds: order {id} was paid in block {paid_in} ({}), and `unsafe` came as sequence \
          1; anvil replaced block {paid_in} with {}, which holds no transaction; `reversed` came as \
          sequence 2, signed with the app's webhook secret; the API reads the order as waiting, with \
          no payer",
@@ -480,7 +480,7 @@ async fn two_apps(deployment: &mut Deployment, address: &str, first_hook: &Hook,
     let order = create_order(deployment, address, &app, "second-app", point).await;
     let id = text(&order, "id").to_owned();
     let (paid_in, payer) = pay(&deployment.anvil, address, &app, &order, point).await;
-    received(point, &hook, &app, &order, Some(payer), &PAID, 1).await;
+    received(point, &hook, &app, &order, Some(payer), &UNSAFE, 1).await;
 
     let (status, answer) = read_order(point, address, &app.api_key, first).await;
     let unknown = Uuid::now_v7().to_string();
@@ -495,7 +495,7 @@ async fn two_apps(deployment: &mut Deployment, address: &str, first_hook: &Hook,
         "{point}: the answer for the first app's order differs from the answer for an unknown \
          order"
     );
-    reads(point, address, &app, &id, "paid").await;
+    reads(point, address, &app, &id, "unsafe").await;
     let leaked: Vec<String> = first_hook
         .received()
         .iter()
@@ -509,9 +509,9 @@ async fn two_apps(deployment: &mut Deployment, address: &str, first_hook: &Hook,
     );
     println!(
         "{point} holds: app {} registered, and its order {id} was paid in block {paid_in}, with \
-         `paid` at its own webhook server; its key reads the first app's order {first} as \
+         `unsafe` at its own webhook server; its key reads the first app's order {first} as \
          {status} {}, the same answer as for the unknown order {unknown}, and its own order as \
-         paid; the first app's webhook server holds {} messages, none of order {id}",
+         unsafe; the first app's webhook server holds {} messages, none of order {id}",
         app.id.as_uuid(),
         answer["code"].as_str().unwrap_or_default(),
         first_hook.received().len()

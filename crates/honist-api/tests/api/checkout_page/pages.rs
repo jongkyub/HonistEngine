@@ -58,13 +58,13 @@ const SETTLED: [&str; 10] = [
     "sent",
     "maybe_sent",
     "on_chain",
-    "paid",
+    "unsafe",
     "finalized",
     "expired",
     "unavailable",
 ];
 /// The states that end a payment the page sent or saw on the chain.
-const ENDED: [&str; 3] = ["refused", "paid", "expired"];
+const ENDED: [&str; 3] = ["refused", "unsafe", "expired"];
 /// The states the page shows once it has sent a payment or seen one on the chain, and those that
 /// end a payment: from none of them does the page ask the wallet anything before a click.
 const PAST_PAYING: [&str; 6] = [
@@ -72,7 +72,7 @@ const PAST_PAYING: [&str; 6] = [
     "maybe_sent",
     "on_chain",
     "refused",
-    "paid",
+    "unsafe",
     "expired",
 ];
 /// The page's texts the tests read (`MESSAGES` of `checkout-page/main.mjs`).
@@ -119,7 +119,7 @@ const PAYMENT_FAILED_TEXT: &str = "The payment failed. Nothing was paid.";
 /// The page's text for an order the engine has as expired (`MESSAGES.expired` of
 /// `checkout-page/main.mjs`).
 const EXPIRED_TEXT: &str = "This order expired. Go back to the app for a new order.";
-/// The page's text for a paid order (`MESSAGES.paid` of `checkout-page/main.mjs`).
+/// The page's text for a paid order (`MESSAGES.unsafe` of `checkout-page/main.mjs`).
 const PAID_TEXT: &str = "Paid.";
 /// The page's text after a wallet error at a request that sends, before the wallet's own error
 /// text (`MESSAGES.maybe_sent` of `checkout-page/main.mjs`).
@@ -131,11 +131,11 @@ const MAYBE_SENT_TEXT: &str = "The page cannot tell what your wallet sent, and k
 const SENT_EARLIER_TEXT: &str = "A payment your wallet may have sent earlier can still arrive, and the page keeps checking for \
      it. ";
 /// The states a stop that watches moves the page to: the payment on the chain, or the engine's
-/// paid or expired.
-const OUT_OF_A_STOP: [&str; 3] = ["on_chain", "paid", "expired"];
+/// `unsafe` or expired.
+const OUT_OF_A_STOP: [&str; 3] = ["on_chain", "unsafe", "expired"];
 /// The states the page may show once it has seen that a request it sent failed on chain or did
 /// not land: the payment on the chain, or an end.
-const AFTER_A_FAILURE: [&str; 4] = ["on_chain", "refused", "paid", "expired"];
+const AFTER_A_FAILURE: [&str; 4] = ["on_chain", "refused", "unsafe", "expired"];
 /// The first call of the page's read of the order's payment right before a text that says nothing
 /// was paid (`paymentCalls` of `checkout-page/checkout.mjs`), and no other read of the page's.
 const PAYMENT_READ: &str = "eth_blockNumber";
@@ -1056,22 +1056,22 @@ impl Checkout {
     }
 
     /// Checks that the page shows the payment as sent, and not as paid, until the engine says the
-    /// order is paid: it reads the order twice more and still shows it sent. Then the order is
-    /// paid as the chain reader would mark it, and the page shows it paid.
+    /// order is paid: it reads the order twice more and still shows it sent. Then the order
+    /// becomes `unsafe` as the chain reader would mark it, and the page shows it paid.
     async fn paid_only_once_the_engine_says_so(&self) {
         self.still_waits("sent").await;
         self.paid_once_the_engine_says_so().await;
     }
 
-    /// Marks the order paid as the chain reader would, and checks that the page shows it paid by
-    /// its next read of the engine.
+    /// Marks the order `unsafe` as the chain reader would, and checks that the page shows it paid
+    /// by its next read of the engine.
     async fn paid_once_the_engine_says_so(&self) {
         self.api.pay(&self.order_id, self.chain.payer).await;
         let (state, reason) = self
             .page
             .state_within(ENGINE_POLL + ANSWER_TIME_LIMIT + WAIT_SLACK, &ENDED)
             .await;
-        assert_eq!((state.as_str(), reason.as_str()), ("paid", ""));
+        assert_eq!((state.as_str(), reason.as_str()), ("unsafe", ""));
         assert!(self.hidden("pay").await, "a pay button on a paid order");
     }
 
@@ -1882,7 +1882,7 @@ async fn an_order_the_engine_has_as_paid_shows_paid_with_no_pay_button() {
     let checkout = Checkout::open(Setup::default()).await;
     checkout.api.pay(&checkout.order_id, unique_address()).await;
     let (state, reason) = checkout.load().await;
-    assert_eq!((state.as_str(), reason.as_str()), ("paid", ""));
+    assert_eq!((state.as_str(), reason.as_str()), ("unsafe", ""));
     assert!(checkout.hidden("pay").await, "a pay button on a paid order");
     assert_eq!(
         checkout
@@ -2744,7 +2744,7 @@ fn asked_nothing_after_the_batch(checkout: &Checkout) {
 /// Checks that the page shows paid, with no pay button and no retry.
 async fn shows_paid(checkout: &Checkout) {
     let (state, reason) = checkout.page.settled(&SETTLED).await;
-    assert_eq!((state.as_str(), reason.as_str()), ("paid", ""));
+    assert_eq!((state.as_str(), reason.as_str()), ("unsafe", ""));
     assert_eq!(checkout.page.text("#status").await, json!(PAID_TEXT));
     assert!(checkout.hidden("pay").await, "a pay button on a paid order");
     assert!(checkout.hidden("retry").await, "a retry on a paid order");
@@ -4002,7 +4002,7 @@ async fn a_node_down_at_the_retry_of_a_pending_payment(node_answers_again: bool)
             .await;
         assert_eq!(
             (state.as_str(), reason.as_str()),
-            ("paid", ""),
+            ("unsafe", ""),
             "the stop's watch did not show the engine's paid"
         );
         assert!(checkout.hidden("retry").await, "a retry on a paid order");
@@ -4301,7 +4301,7 @@ async fn the_watch_of_an_earlier_stop_does_not_change_a_later_state() {
         .pay(&checkout.order_id, checkout.chain.payer)
         .await;
     reads_nothing_more(&checkout, "the permit signature's window opened").await;
-    let (state, _) = checkout.page.settled(&[PAYING, "paid"]).await;
+    let (state, _) = checkout.page.settled(&[PAYING, "unsafe"]).await;
     assert_eq!(
         state, PAYING,
         "a watch of an earlier stop changed the screen"
@@ -4311,7 +4311,7 @@ async fn the_watch_of_an_earlier_stop_does_not_change_a_later_state() {
         .page
         .state_within(ENGINE_READ_GAP + WAIT_SLACK, &ENDED)
         .await;
-    assert_eq!((state.as_str(), reason.as_str()), ("paid", ""));
+    assert_eq!((state.as_str(), reason.as_str()), ("unsafe", ""));
     checkout.paid_on_chain().await;
     checkout.close().await;
 }
@@ -4398,7 +4398,7 @@ async fn a_stop_after_an_error_at_the_batch_shows_the_engines_paid_while_the_nod
         .await;
     assert_eq!(
         (state.as_str(), reason.as_str()),
-        ("paid", ""),
+        ("unsafe", ""),
         "the stop's watch did not show the engine's paid"
     );
     assert!(checkout.hidden("retry").await, "a retry on a paid order");

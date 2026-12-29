@@ -79,7 +79,7 @@ async fn a_history_row_takes_its_transactions_time() {
     let db = TestDb::new().await;
     let rows = seed_app(&db, seed_engine(&db).await).await;
     let mut tx = db.worker.begin().await.unwrap();
-    update_order(&mut *tx, rows.order, "paid", Some(rows.record))
+    update_order(&mut *tx, rows.order, "unsafe", Some(rows.record))
         .await
         .unwrap();
     insert_history(
@@ -89,8 +89,8 @@ async fn a_history_row_takes_its_transactions_time() {
             order: rows.order,
             sequence: SEEDED_SEQUENCE + 1,
             event: "illegal",
-            old_status: "paid",
-            new_status: "paid",
+            old_status: "unsafe",
+            new_status: "unsafe",
             payment_record_id: None,
             block_number: Some(CREATED_BLOCK),
         },
@@ -114,7 +114,7 @@ async fn the_owner_can_still_append_history() {
     let rows = seed_app(&db, seed_engine(&db).await).await;
     let mut tx = db.owner.begin().await.unwrap();
     set_app(&mut tx, rows.app).await;
-    update_order(&mut *tx, rows.order, "paid", Some(rows.record))
+    update_order(&mut *tx, rows.order, "unsafe", Some(rows.record))
         .await
         .unwrap();
     insert_history(
@@ -124,8 +124,8 @@ async fn the_owner_can_still_append_history() {
             order: rows.order,
             sequence: SEEDED_SEQUENCE + 1,
             event: "illegal",
-            old_status: "paid",
-            new_status: "paid",
+            old_status: "unsafe",
+            new_status: "unsafe",
             payment_record_id: None,
             block_number: Some(1),
         },
@@ -148,7 +148,7 @@ async fn a_history_row_of_an_older_sequence_is_refused() {
     let rows = seed_app(&db, seed_engine(&db).await).await;
     let mut tx = db.worker.begin().await.unwrap();
     for _ in 0..UPDATES {
-        update_order(&mut *tx, rows.order, "paid", Some(rows.record))
+        update_order(&mut *tx, rows.order, "unsafe", Some(rows.record))
             .await
             .unwrap();
     }
@@ -159,8 +159,8 @@ async fn a_history_row_of_an_older_sequence_is_refused() {
             order: rows.order,
             sequence: SEEDED_SEQUENCE + 1,
             event: "illegal",
-            old_status: "paid",
-            new_status: "paid",
+            old_status: "unsafe",
+            new_status: "unsafe",
             payment_record_id: None,
             block_number: Some(CREATED_BLOCK),
         },

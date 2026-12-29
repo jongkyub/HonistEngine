@@ -2,7 +2,7 @@
 //! below the lower `finalized` number, at most `MAX_PRUNED_PER_POLL` per poll, only in a poll in
 //! which both providers return the stored hash at that number, and never a row at or above the
 //! block of a live record that is not applied and whose order id an order holds, the block of a
-//! record a paid order points at, or the `created_block` of a waiting order of the chain.
+//! record an `unsafe` order points at, or the `created_block` of a waiting order of the chain.
 
 use alloy_primitives::{B256, U256};
 use honist_chain::MAX_PRUNED_PER_POLL;
@@ -92,10 +92,10 @@ async fn no_prune_while_a_provider_returns_another_hash_at_the_finalized_number(
     assert_eq!(alerts.take(), vec![]);
 }
 
-/// The paid order's payment block is not finalized, because one provider returns another hash
+/// The `unsafe` order's payment block is not finalized, because one provider returns another hash
 /// for it: the prune keeps that block and every block above it.
 #[tokio::test]
-async fn the_prune_keeps_the_block_of_an_unfinalized_paid_order() {
+async fn the_prune_keeps_the_block_of_an_unfinalized_unsafe_order() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open_moving(InUse::Checkout).await;
     let order = shop.order().await;
@@ -107,7 +107,7 @@ async fn the_prune_keeps_the_block_of_an_unfinalized_paid_order() {
     replace_hash(&shop.chain.secondary, payment.block);
     shop.chain.anvil.mine(FINALIZED_LAG + 2).await;
     shop.poll().await;
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_eq!(lowest(&shop).await, payment.block);
     assert_eq!(names(&alerts.take()), vec!["providers_disagree"]);
 }

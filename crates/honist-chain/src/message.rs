@@ -35,8 +35,8 @@ impl Payment {
 /// What a message adds to the order snapshot, one variant per message kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MessageData {
-    /// `paid`: the payer.
-    Paid { payer: Address },
+    /// `unsafe`: the payer.
+    Unsafe { payer: Address },
     /// `finalized`: the payer.
     Finalized { payer: Address },
     /// `reversed`: nothing.
@@ -53,7 +53,7 @@ impl MessageData {
     /// The `message_kind` label, which is also the body's `type`.
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::Paid { .. } => "paid",
+            Self::Unsafe { .. } => "unsafe",
             Self::Finalized { .. } => "finalized",
             Self::Reversed => "reversed",
             Self::Expired { .. } => "expired",
@@ -64,7 +64,7 @@ impl MessageData {
 
     fn data(&self, order: Value) -> Value {
         match self {
-            Self::Paid { payer } | Self::Finalized { payer } => {
+            Self::Unsafe { payer } | Self::Finalized { payer } => {
                 json!({"order": order, "payer": payer.to_checksum(None)})
             }
             Self::Reversed => json!({"order": order}),

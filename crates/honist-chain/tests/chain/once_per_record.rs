@@ -136,20 +136,20 @@ async fn a_second_payment_that_comes_back_is_sent_once() {
             state.sequence,
             state.payment_record_id
         ),
-        ("paid", 4, Some(first_record.id))
+        ("unsafe", 4, Some(first_record.id))
     );
     assert_eq!(
         shop.db.history(order.id).await,
         vec![
-            History::new(1, "status_change", "waiting", "paid", first_record.id),
-            History::new(2, "duplicate_payment", "paid", "paid", second_record.id),
-            History::new(3, "record_dropped", "paid", "paid", second_record.id),
-            History::new(4, "record_restored", "paid", "paid", second_record.id),
+            History::new(1, "status_change", "waiting", "unsafe", first_record.id),
+            History::new(2, "duplicate_payment", "unsafe", "unsafe", second_record.id),
+            History::new(3, "record_dropped", "unsafe", "unsafe", second_record.id),
+            History::new(4, "record_restored", "unsafe", "unsafe", second_record.id),
         ]
     );
     assert_eq!(
         kinds(&shop, order.id).await,
-        vec!["paid", "duplicate_payment"]
+        vec!["unsafe", "duplicate_payment"]
     );
     assert_eq!(
         by_record(&alerts.take()),
@@ -196,7 +196,7 @@ async fn a_late_second_payment_that_comes_back_alerts_once() {
     );
     assert_eq!(
         kinds(&shop, order.id).await,
-        vec!["paid", "duplicate_payment"]
+        vec!["unsafe", "duplicate_payment"]
     );
 }
 

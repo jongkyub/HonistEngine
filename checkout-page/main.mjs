@@ -64,7 +64,8 @@ const HTTP_NOT_FOUND = 404;
 // The status of the receiver route's refusal of an order whose checkout contract names another
 // signing key than the engine's (SIGNING_KEY_ROTATED).
 const HTTP_CONFLICT = 409;
-const PAID_STATUSES = ["paid", "finalized"];
+// The statuses of an order the engine has a payment of. The page shows both as paid.
+const PAID_STATUSES = ["unsafe", "finalized"];
 // How often the page counts down the time left to confirm a payment.
 const COUNTDOWN_MILLISECONDS = 1_000;
 // The reasons of a check after which the pay click may simply be tried again.
@@ -94,7 +95,7 @@ const MESSAGES = {
   approving: "Waiting for the approval to reach the chain.",
   sent: "Payment sent. Waiting for the network to confirm it.",
   [ON_CHAIN]: "A payment for this order is on the chain. Waiting for the network to confirm it.",
-  paid: "Paid.",
+  unsafe: "Paid.",
   finalized: "Paid.",
   expired: "This order expired. Go back to the app for a new order.",
   receiver_changed: "The receiver of this order has changed. Go back to the app for a new order.",
@@ -581,7 +582,7 @@ async function watch(state, { shown = {}, next = async () => null } = {}) {
     if (ended()) return undefined;
     if (latest !== null && PAID_STATUSES.includes(latest.status)) {
       endWatch();
-      show("paid");
+      show("unsafe");
       return undefined;
     }
     if (latest?.status === "expired") {

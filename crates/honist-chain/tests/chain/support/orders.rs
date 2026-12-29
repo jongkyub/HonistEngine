@@ -423,7 +423,7 @@ impl TestDb {
 
     /// Moves `order` to `status` as the engine's one write path does, as the worker: the update,
     /// its history row, and the message the row calls for. Expires a waiting order or finalizes a
-    /// paid one.
+    /// `unsafe` one.
     pub async fn seed_status(&self, order: OrderId, status: &str) {
         self.status_change(order, status)
             .await
@@ -481,9 +481,9 @@ impl TestDb {
         tx
     }
 
-    /// Moves paid `order` back to waiting as another session would, as the superuser: drops the
-    /// payment record it points at, then writes the update, its history row, and its `reversed`
-    /// message.
+    /// Moves `order`, an `unsafe` one, back to waiting as another session would, as the superuser:
+    /// drops the payment record it points at, then writes the update, its history row, and its
+    /// `reversed` message.
     pub async fn reverse(&self, order: OrderId) {
         let mut tx = self.superuser.begin().await.expect("begin");
         let (app, sequence, record): (Db<AppId>, i64, i64) = sqlx::query_as(
@@ -492,7 +492,7 @@ impl TestDb {
         .bind(Db(order))
         .fetch_one(&mut *tx)
         .await
-        .expect("paid order");
+        .expect("unsafe order");
         sqlx::query("UPDATE payment_records SET dropped_at = now() WHERE id = $1")
             .bind(record)
             .execute(&mut *tx)
@@ -510,7 +510,7 @@ impl TestDb {
         sqlx::query(
             "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
                  new_status, payment_record_id) \
-             VALUES ($1, $2, $3, 'status_change', 'paid', 'waiting', $4)",
+             VALUES ($1, $2, $3, 'status_change', 'unsafe', 'waiting', $4)",
         )
         .bind(Db(app.0))
         .bind(Db(order))

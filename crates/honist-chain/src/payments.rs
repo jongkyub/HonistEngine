@@ -251,15 +251,15 @@ pub(crate) enum Decision {
 
 /// What the drop of `status`'s order's own payment record decides, given whether that record is
 /// live now and the earliest live record that matches the order. An order never moves to another
-/// record while its own record is live, and a paid order never goes back to waiting while a live
-/// record matches it. A finalized order is the grid's finalized/b cell whatever else matches: the
-/// app was told that its payment is final.
+/// record while its own record is live, and an `unsafe` order never goes back to waiting while a
+/// live record matches it. A finalized order is the grid's finalized/b cell whatever else matches:
+/// the app was told that its payment is final.
 pub(crate) fn decide(status: OrderStatus, own_live: bool, earliest: Option<RecordRow>) -> Decision {
     if own_live {
         return Decision::Keep;
     }
     match status {
-        OrderStatus::Paid => earliest.map_or(Decision::Dropped, Decision::MoveTo),
+        OrderStatus::Unsafe => earliest.map_or(Decision::Dropped, Decision::MoveTo),
         OrderStatus::Waiting | OrderStatus::Finalized | OrderStatus::Expired => Decision::Dropped,
     }
 }
@@ -617,11 +617,11 @@ mod tests {
     }
 
     #[test]
-    fn a_drop_moves_or_reverses_only_a_paid_order_whose_own_record_is_dropped() {
+    fn a_drop_moves_or_reverses_only_an_unsafe_order_whose_own_record_is_dropped() {
         let other = record(2, true);
         for status in [
             OrderStatus::Waiting,
-            OrderStatus::Paid,
+            OrderStatus::Unsafe,
             OrderStatus::Finalized,
             OrderStatus::Expired,
         ] {
@@ -634,7 +634,7 @@ mod tests {
             assert_eq!(decide(status, false, None), Decision::Dropped, "{status:?}");
         }
         assert_eq!(
-            decide(OrderStatus::Paid, false, Some(other.clone())),
+            decide(OrderStatus::Unsafe, false, Some(other.clone())),
             Decision::MoveTo(other.clone())
         );
         assert_eq!(

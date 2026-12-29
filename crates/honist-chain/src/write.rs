@@ -128,7 +128,7 @@ pub(crate) fn plan(status: OrderStatus, fact: Fact<'_>) -> Option<Plan> {
         Outcome::PaymentHeld => HistoryEvent::PaymentHeld,
     };
     let pointer = match outcome {
-        Outcome::Move(Move::Paid) => match fact {
+        Outcome::Move(Move::Unsafe) => match fact {
             Fact::Payment(_, record) => Pointer::Set {
                 record: record.id,
                 payer: record.payer,
@@ -144,7 +144,7 @@ pub(crate) fn plan(status: OrderStatus, fact: Fact<'_>) -> Option<Plan> {
     };
     let (data, alert) = match fact {
         Fact::Payment(PaymentFact::Matching, record) => (
-            MessageData::Paid {
+            MessageData::Unsafe {
                 payer: record.payer,
             },
             None,
@@ -220,7 +220,7 @@ pub(crate) async fn write(
 mod tests {
     use alloy_primitives::{Address, B256};
     use honist_checkout::OrderId;
-    use honist_order::OrderStatus::{Expired, Finalized, Paid, Waiting};
+    use honist_order::OrderStatus::{Expired, Finalized, Unsafe, Waiting};
 
     use super::*;
 
@@ -282,11 +282,11 @@ mod tests {
         const SAFE_BLOCK: u64 = 12;
         let this = record(RECORD_ID, 0x22);
         let first = record(FIRST_ID, 0x11);
-        let paid_pointer = Pointer::Set {
+        let unsafe_pointer = Pointer::Set {
             record: RECORD_ID,
             payer: this.payer,
         };
-        let paid = MessageData::Paid { payer: this.payer };
+        let unsafe_message = MessageData::Unsafe { payer: this.payer };
         let duplicate = MessageData::DuplicatePayment {
             first: Payment::of(&first),
             second: Payment::of(&this),
@@ -322,7 +322,11 @@ mod tests {
             })
         };
         let cells = [
-            (Waiting, a, change(moved, Paid, paid_pointer, paid.clone())),
+            (
+                Waiting,
+                a,
+                change(moved, Unsafe, unsafe_pointer, unsafe_message.clone()),
+            ),
             (Waiting, b, illegal(Waiting, false)),
             (Waiting, c, change(moved, Expired, Pointer::Keep, deadline)),
             (
@@ -343,24 +347,28 @@ mod tests {
                     FactAlert::TokenTransferMissing,
                 ),
             ),
-            (Paid, a, None),
+            (Unsafe, a, None),
             (
-                Paid,
+                Unsafe,
                 b,
                 change(moved, Waiting, Pointer::Clear, MessageData::Reversed),
             ),
-            (Paid, c, None),
-            (Paid, d, id_used_in(Paid)),
-            (Paid, e, change(moved, Finalized, Pointer::Keep, finalized)),
+            (Unsafe, c, None),
+            (Unsafe, d, id_used_in(Unsafe)),
             (
-                Paid,
+                Unsafe,
+                e,
+                change(moved, Finalized, Pointer::Keep, finalized),
+            ),
+            (
+                Unsafe,
                 f,
                 alerting(
-                    change(duplicate_event, Paid, Pointer::Keep, duplicate.clone()),
+                    change(duplicate_event, Unsafe, Pointer::Keep, duplicate.clone()),
                     FactAlert::DuplicatePayment,
                 ),
             ),
-            (Paid, g, illegal(Paid, false)),
+            (Unsafe, g, illegal(Unsafe, false)),
             (Finalized, a, None),
             (Finalized, b, illegal(Finalized, true)),
             (Finalized, c, None),
@@ -375,7 +383,11 @@ mod tests {
                 ),
             ),
             (Finalized, g, illegal(Finalized, false)),
-            (Expired, a, change(moved, Paid, paid_pointer, paid)),
+            (
+                Expired,
+                a,
+                change(moved, Unsafe, unsafe_pointer, unsafe_message),
+            ),
             (Expired, b, illegal(Expired, false)),
             (Expired, c, None),
             (Expired, d, id_used_in(Expired)),

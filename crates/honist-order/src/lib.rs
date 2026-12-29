@@ -4,7 +4,9 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OrderStatus {
     Waiting,
-    Paid,
+    /// A matching payment record lies in a block at the OP Stack's `unsafe` level, the tag
+    /// `latest`. Nothing is wrong with the payment.
+    Unsafe,
     Finalized,
     Expired,
 }
@@ -40,7 +42,7 @@ pub enum ExpiryReason {
 /// The six order messages. Only `expired` carries a reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OrderMessage {
-    Paid,
+    Unsafe,
     Finalized,
     Reversed,
     Expired(ExpiryReason),
@@ -52,8 +54,8 @@ pub enum OrderMessage {
 /// message the change sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Move {
-    /// To paid, sends `paid`.
-    Paid,
+    /// To `unsafe`, sends `unsafe`.
+    Unsafe,
     /// Back to waiting, sends `reversed`.
     Reversed,
     /// To finalized, sends `finalized`.
@@ -81,7 +83,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn new_status(self) -> Option<OrderStatus> {
         match self {
-            Self::Move(Move::Paid) => Some(OrderStatus::Paid),
+            Self::Move(Move::Unsafe) => Some(OrderStatus::Unsafe),
             Self::Move(Move::Reversed) => Some(OrderStatus::Waiting),
             Self::Move(Move::Finalized) => Some(OrderStatus::Finalized),
             Self::Move(Move::Expired(_)) => Some(OrderStatus::Expired),
@@ -93,7 +95,7 @@ impl Outcome {
 
     pub fn message(self) -> Option<OrderMessage> {
         match self {
-            Self::Move(Move::Paid) => Some(OrderMessage::Paid),
+            Self::Move(Move::Unsafe) => Some(OrderMessage::Unsafe),
             Self::Move(Move::Reversed) => Some(OrderMessage::Reversed),
             Self::Move(Move::Finalized) => Some(OrderMessage::Finalized),
             Self::Move(Move::Expired(reason)) => Some(OrderMessage::Expired(reason)),
@@ -113,7 +115,7 @@ impl Outcome {
             | Self::DuplicatePayment
             | Self::PaymentHeld => true,
             Self::Move(
-                Move::Paid
+                Move::Unsafe
                 | Move::Reversed
                 | Move::Finalized
                 | Move::Expired(ExpiryReason::Deadline),
@@ -161,7 +163,7 @@ pub fn transition(status: OrderStatus, fact: ChainFact) -> Result<Outcome, Illeg
     });
     match status {
         OrderStatus::Waiting => match fact {
-            ChainFact::MatchingPayment => Ok(Outcome::Move(Move::Paid)),
+            ChainFact::MatchingPayment => Ok(Outcome::Move(Move::Unsafe)),
             ChainFact::PaymentDropped => illegal,
             ChainFact::DeadlinePassedAtSafe => {
                 Ok(Outcome::Move(Move::Expired(ExpiryReason::Deadline)))
@@ -171,7 +173,7 @@ pub fn transition(status: OrderStatus, fact: ChainFact) -> Result<Outcome, Illeg
             ChainFact::SecondMatchingPayment => illegal,
             ChainFact::HeldPayment => Ok(Outcome::PaymentHeld),
         },
-        OrderStatus::Paid => match fact {
+        OrderStatus::Unsafe => match fact {
             ChainFact::MatchingPayment => Ok(Outcome::NoChange),
             ChainFact::PaymentDropped => Ok(Outcome::Move(Move::Reversed)),
             ChainFact::DeadlinePassedAtSafe => Ok(Outcome::NoChange),
@@ -194,7 +196,7 @@ pub fn transition(status: OrderStatus, fact: ChainFact) -> Result<Outcome, Illeg
             ChainFact::HeldPayment => illegal,
         },
         OrderStatus::Expired => match fact {
-            ChainFact::MatchingPayment => Ok(Outcome::Move(Move::Paid)),
+            ChainFact::MatchingPayment => Ok(Outcome::Move(Move::Unsafe)),
             ChainFact::PaymentDropped => illegal,
             ChainFact::DeadlinePassedAtSafe => Ok(Outcome::NoChange),
             ChainFact::OrderIdUsed => Ok(Outcome::NoChangeAlert),

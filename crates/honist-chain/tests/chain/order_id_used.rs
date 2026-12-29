@@ -203,16 +203,16 @@ async fn a_record_of_the_order_id_with_other_terms_dropped_before_the_safe_level
     assert_eq!(alerts.take(), vec![]);
 }
 
-/// d in a paid, a finalized, and an expired order: no status change and no message, one
+/// d in an `unsafe`, a finalized, and an expired order: no status change and no message, one
 /// `order_id_used` history row that names the record, and the alert.
 #[tokio::test]
-async fn paid_finalized_and_expired_d_keep_the_status_and_alert() {
+async fn unsafe_finalized_and_expired_d_keep_the_status_and_alert() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open_moving(InUse::Fake).await;
-    for status in ["paid", "finalized", "expired"] {
+    for status in ["unsafe", "finalized", "expired"] {
         let order = shop.order_due().await;
         match status {
-            "paid" => {
+            "unsafe" => {
                 shop.fake_pay(&order).await;
                 shop.poll().await;
             }

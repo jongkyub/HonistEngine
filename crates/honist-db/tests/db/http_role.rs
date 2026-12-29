@@ -96,7 +96,7 @@ async fn the_http_role_inserts_only_undelivered_wallet_linked_messages_and_reads
 
     let mut tx = db.http.begin(app.id).await.unwrap();
     assert_eq!(
-        constraint(insert_message(&mut *tx, app.id, "paid", None, None).await),
+        constraint(insert_message(&mut *tx, app.id, "unsafe", None, None).await),
         "messages_order_check"
     );
     drop(tx);

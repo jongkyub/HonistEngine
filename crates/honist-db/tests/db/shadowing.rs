@@ -68,7 +68,7 @@ async fn a_temporary_table_of_the_worker_changes_no_check() {
         let mut tx = db.worker.begin().await.unwrap();
         hide(&mut tx, every_record_live).await;
         assert_eq!(
-            constraint(update_order(&mut *tx, waiting.id, "paid", Some(record)).await),
+            constraint(update_order(&mut *tx, waiting.id, "unsafe", Some(record)).await),
             refused_by
         );
     }
@@ -86,7 +86,7 @@ async fn a_temporary_table_of_the_worker_changes_no_check() {
     );
     drop(tx);
 
-    // A paid order goes back to waiting only from a dropped record.
+    // An `unsafe` order goes back to waiting only from a dropped record.
     let mut tx = db.worker.begin().await.unwrap();
     hide(
         &mut tx,
@@ -102,11 +102,11 @@ async fn a_temporary_table_of_the_worker_changes_no_check() {
         "orders_reversed_record_dropped"
     );
 
-    // No paid order points at a dropped record at commit.
+    // No `unsafe` order points at a dropped record at commit.
     let mut tx = db.worker.begin().await.unwrap();
     hide(&mut tx, "CREATE TEMP TABLE orders (LIKE public.orders)").await;
     mark_dropped(&mut tx, paid.record, true).await;
-    assert_eq!(constraint(tx.commit().await), "orders_paid_record_live");
+    assert_eq!(constraint(tx.commit().await), "orders_unsafe_record_live");
 
     // Every update has its history row at commit.
     let other = NewOrder::purchase(app, engine);

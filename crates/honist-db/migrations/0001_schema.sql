@@ -40,7 +40,7 @@ CREATE DOMAIN nonnegative_bigint AS bigint
     CONSTRAINT nonnegative_bigint_check CHECK (VALUE >= 0);
 
 CREATE TYPE order_kind AS ENUM ('purchase', 'send');
-CREATE TYPE order_status AS ENUM ('waiting', 'paid', 'finalized', 'expired');
+CREATE TYPE order_status AS ENUM ('waiting', 'unsafe', 'finalized', 'expired');
 CREATE TYPE order_history_event AS ENUM (
     'status_change',
     'record_dropped',
@@ -51,7 +51,7 @@ CREATE TYPE order_history_event AS ENUM (
     'illegal'
 );
 CREATE TYPE message_kind AS ENUM (
-    'paid',
+    'unsafe',
     'finalized',
     'reversed',
     'expired',
@@ -69,10 +69,10 @@ CREATE FUNCTION order_message_kind(
 LANGUAGE sql IMMUTABLE
 SET search_path = pg_catalog, public, pg_temp
 RETURN CASE
-    WHEN event = 'status_change' AND new_status = 'paid' THEN 'paid'::message_kind
+    WHEN event = 'status_change' AND new_status = 'unsafe' THEN 'unsafe'::message_kind
     WHEN event = 'status_change' AND new_status = 'finalized' THEN 'finalized'::message_kind
     WHEN event = 'status_change' AND new_status = 'expired' THEN 'expired'::message_kind
-    WHEN event = 'status_change' AND old_status = 'paid' AND new_status = 'waiting' THEN 'reversed'::message_kind
+    WHEN event = 'status_change' AND old_status = 'unsafe' AND new_status = 'waiting' THEN 'reversed'::message_kind
     WHEN event = 'duplicate_payment' THEN 'duplicate_payment'::message_kind
     WHEN event = 'payment_held' THEN 'payment_held'::message_kind
 END;
@@ -268,9 +268,9 @@ CREATE TABLE orders (
     CONSTRAINT orders_one_per_terms_digest UNIQUE (terms_digest),
     -- A send names its receiving user, and a purchase names none.
     CONSTRAINT orders_receiving_user_id_check CHECK ((kind = 'send') = (receiving_user_id IS NOT NULL)),
-    -- Paid and finalized are the statuses with a payment record, and the payer comes with it.
-    CONSTRAINT orders_paid_has_record CHECK (
-        (status IN ('paid', 'finalized')) = (payment_record_id IS NOT NULL)
+    -- Unsafe and finalized are the statuses with a payment record, and the payer comes with it.
+    CONSTRAINT orders_unsafe_has_record CHECK (
+        (status IN ('unsafe', 'finalized')) = (payment_record_id IS NOT NULL)
     ),
     CONSTRAINT orders_payer_with_record CHECK ((payer IS NULL) = (payment_record_id IS NULL)),
     -- The record's payer and terms digest are the order's. Checked only when the order has a
@@ -577,7 +577,7 @@ CREATE TRIGGER orders_check_new
 
 -- An update raises the sequence by exactly one, moves the status along one step of the grid or
 -- keeps it, points the order only at a payment record that names the order and has a matching
--- transfer, and only at a live one when it starts pointing at it, makes a paid order finalized
+-- transfer, and only at a live one when it starts pointing at it, makes an unsafe order finalized
 -- only while its payment record is live, and expires a waiting order only while no live payment
 -- record carries its terms, with a transfer or without one (a held payment).
 CREATE FUNCTION orders_check_update() RETURNS trigger
@@ -592,11 +592,11 @@ BEGIN
             USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_sequence_step';
     END IF;
     IF NEW.status <> OLD.status AND (OLD.status, NEW.status) NOT IN (
-        ('waiting', 'paid'),
+        ('waiting', 'unsafe'),
         ('waiting', 'expired'),
-        ('paid', 'waiting'),
-        ('paid', 'finalized'),
-        ('expired', 'paid')
+        ('unsafe', 'waiting'),
+        ('unsafe', 'finalized'),
+        ('expired', 'unsafe')
     ) THEN
         RAISE EXCEPTION 'order % cannot move from % to %', OLD.id, OLD.status, NEW.status
             USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_status_step';
@@ -618,7 +618,7 @@ BEGIN
         RAISE EXCEPTION 'order % cannot point at payment record %, which names order %', OLD.id, paying.id, paying.order_id
             USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_record_names_order';
     END IF;
-    IF OLD.status = 'paid' AND NEW.status = 'finalized' AND paying.dropped_at IS NOT NULL THEN
+    IF OLD.status = 'unsafe' AND NEW.status = 'finalized' AND paying.dropped_at IS NOT NULL THEN
         RAISE EXCEPTION 'order % cannot become finalized while payment record % is dropped', OLD.id, paying.id
             USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_finalized_record_live';
     END IF;
@@ -665,8 +665,8 @@ CREATE CONSTRAINT TRIGGER orders_update_has_history
 -- At commit, an order that went back to waiting left a dropped payment record, so one live
 -- payment never pays an order twice. A reorg drops the record in an earlier transaction, or in
 -- the same one before or after it moves the order back to waiting. The update may come before
--- the drop, so the check runs at commit and reads the record as it stands then. Only a paid
--- order points at a record and moves to waiting (orders_paid_has_record, orders_status_step), so
+-- the drop, so the check runs at commit and reads the record as it stands then. Only an unsafe
+-- order points at a record and moves to waiting (orders_unsafe_has_record, orders_status_step), so
 -- the record the update left names that case.
 CREATE FUNCTION orders_check_reversal() RETURNS trigger
 LANGUAGE plpgsql
@@ -736,18 +736,18 @@ CREATE CONSTRAINT TRIGGER order_history_has_message
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION order_history_check_message();
 
--- At commit, no paid order points at a dropped payment record: a reorg that drops a paid order's
--- record moves the order back to waiting, or to a live replacement record, in the same
+-- At commit, no unsafe order points at a dropped payment record: a reorg that drops an unsafe
+-- order's record moves the order back to waiting, or to a live replacement record, in the same
 -- transaction. The check reads the record and the orders as they stand at commit, so the drop
 -- and the order update may come in either order, and a record dropped and restored in one
 -- transaction passes. A finalized order whose record is dropped is the grid's illegal case, which
--- the engine records and commits, so only paid is checked. An order starts pointing only at a
--- live record (orders_record_live), so an update of the record is the one way a paid order comes
+-- the engine records and commits, so only unsafe is checked. An order starts pointing only at a
+-- live record (orders_record_live), so an update of the record is the one way an unsafe order comes
 -- to point at a dropped one. An order update that points at the record locks it FOR SHARE, so the
 -- drop waits for that transaction to end, and a transaction at REPEATABLE READ or SERIALIZABLE
 -- that drops a record is refused (payment_records_drop_read_committed): its one snapshot would
--- not show the paid order the other transaction committed while the drop waited.
-CREATE FUNCTION payment_records_check_paid_order() RETURNS trigger
+-- not show the unsafe order the other transaction committed while the drop waited.
+CREATE FUNCTION payment_records_check_unsafe_order() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
 AS $$
@@ -757,19 +757,19 @@ BEGIN
             RAISE EXCEPTION 'payment record % is dropped only at read committed, not at %', NEW.id, current_setting('transaction_isolation')
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'payment_records_drop_read_committed';
         END IF;
-        IF EXISTS (SELECT FROM orders WHERE payment_record_id = NEW.id AND status = 'paid') THEN
-            RAISE EXCEPTION 'a paid order points at dropped payment record %', NEW.id
-                USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_paid_record_live';
+        IF EXISTS (SELECT FROM orders WHERE payment_record_id = NEW.id AND status = 'unsafe') THEN
+            RAISE EXCEPTION 'an unsafe order points at dropped payment record %', NEW.id
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_unsafe_record_live';
         END IF;
     END IF;
     RETURN NULL;
 END
 $$;
 
-CREATE CONSTRAINT TRIGGER orders_paid_record_live
+CREATE CONSTRAINT TRIGGER orders_unsafe_record_live
     AFTER UPDATE ON payment_records
     DEFERRABLE INITIALLY DEFERRED
-    FOR EACH ROW EXECUTE FUNCTION payment_records_check_paid_order();
+    FOR EACH ROW EXECUTE FUNCTION payment_records_check_unsafe_order();
 
 -- Row-level security (docs/adr/0002-row-level-security-on-http-path-only.md). Each policy shows
 -- a row only when its app equals the app the transaction set with SET LOCAL. FORCE makes the

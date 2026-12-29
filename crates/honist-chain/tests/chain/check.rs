@@ -69,7 +69,7 @@ async fn the_check_goes_on_after_a_full_batch_and_alerts_what_it_applies() {
     shop.reader().poll().await.expect("poll");
     assert_eq!(
         state(&shop, &paid).await,
-        ("paid".to_owned(), vec!["paid".to_owned()])
+        ("unsafe".to_owned(), vec!["unsafe".to_owned()])
     );
     assert_eq!(
         state(&shop, &held).await,
@@ -109,6 +109,6 @@ async fn the_check_pays_an_order_in_a_poll_whose_provider_does_not_answer() {
     shop.reader().poll().await.expect("poll");
     assert_eq!(
         state(&shop, &order).await,
-        ("paid".to_owned(), vec!["paid".to_owned()])
+        ("unsafe".to_owned(), vec!["unsafe".to_owned()])
     );
 }

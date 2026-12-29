@@ -28,7 +28,7 @@ fn checksum(address: Address) -> String {
 }
 
 #[tokio::test]
-async fn waiting_a_a_matching_payment_pays_the_order_with_a_paid_message() {
+async fn waiting_a_a_matching_payment_pays_the_order_with_an_unsafe_message() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Checkout).await;
     let order = shop.order().await;
@@ -40,7 +40,7 @@ async fn waiting_a_a_matching_payment_pays_the_order_with_a_paid_message() {
     assert!(record.applied);
     assert_eq!(
         shop.db.order(order.id).await,
-        state("paid", 1, Some(&record))
+        state("unsafe", 1, Some(&record))
     );
     assert_eq!(
         shop.db.history(order.id).await,
@@ -48,7 +48,7 @@ async fn waiting_a_a_matching_payment_pays_the_order_with_a_paid_message() {
             1,
             "status_change",
             "waiting",
-            "paid",
+            "unsafe",
             record.id
         )]
     );
@@ -57,8 +57,8 @@ async fn waiting_a_a_matching_payment_pays_the_order_with_a_paid_message() {
     assert_message(
         &messages[0],
         1,
-        "paid",
-        json!({"order": order.snapshot("paid", 1), "payer": checksum(shop.checkout.payer)}),
+        "unsafe",
+        json!({"order": order.snapshot("unsafe", 1), "payer": checksum(shop.checkout.payer)}),
     );
     assert_eq!(alerts.take(), vec![]);
 }
@@ -106,7 +106,7 @@ async fn waiting_g_a_held_payment_keeps_the_order_waiting_with_a_payment_held_me
 /// The order already points at the record, as after a reorg moved it to a replacement record
 /// that is not applied yet: applying the record changes nothing.
 #[tokio::test]
-async fn paid_a_the_order_s_own_record_applied_again_changes_nothing() {
+async fn unsafe_a_the_order_s_own_record_applied_again_changes_nothing() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Checkout).await;
     let order = shop.order().await;
@@ -120,7 +120,7 @@ async fn paid_a_the_order_s_own_record_applied_again_changes_nothing() {
     assert!(shop.record_of(payment.transaction).await.applied);
     assert_eq!(
         shop.db.order(order.id).await,
-        state("paid", 1, Some(&record))
+        state("unsafe", 1, Some(&record))
     );
     assert_eq!(shop.db.history(order.id).await.len(), 1);
     assert_eq!(shop.db.messages(order.id).await.len(), 1);
@@ -128,7 +128,7 @@ async fn paid_a_the_order_s_own_record_applied_again_changes_nothing() {
 }
 
 #[tokio::test]
-async fn paid_b_a_reorg_that_drops_the_payment_reverses_the_order() {
+async fn unsafe_b_a_reorg_that_drops_the_payment_reverses_the_order() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Checkout).await;
     let order = shop.order().await;
@@ -145,8 +145,8 @@ async fn paid_b_a_reorg_that_drops_the_payment_reverses_the_order() {
     assert_eq!(
         shop.db.history(order.id).await,
         vec![
-            History::new(1, "status_change", "waiting", "paid", record.id),
-            History::new(2, "status_change", "paid", "waiting", record.id),
+            History::new(1, "status_change", "waiting", "unsafe", record.id),
+            History::new(2, "status_change", "unsafe", "waiting", record.id),
         ]
     );
     let messages = shop.db.messages(order.id).await;
@@ -161,7 +161,7 @@ async fn paid_b_a_reorg_that_drops_the_payment_reverses_the_order() {
 }
 
 #[tokio::test]
-async fn paid_f_a_second_payment_sends_duplicate_payment_and_keeps_the_first() {
+async fn unsafe_f_a_second_payment_sends_duplicate_payment_and_keeps_the_first() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Fake).await;
     let order = shop.order().await;
@@ -175,13 +175,13 @@ async fn paid_f_a_second_payment_sends_duplicate_payment_and_keeps_the_first() {
     assert!(second_record.applied);
     assert_eq!(
         shop.db.order(order.id).await,
-        state("paid", 2, Some(&first_record))
+        state("unsafe", 2, Some(&first_record))
     );
     assert_eq!(
         shop.db.history(order.id).await,
         vec![
-            History::new(1, "status_change", "waiting", "paid", first_record.id),
-            History::new(2, "duplicate_payment", "paid", "paid", second_record.id),
+            History::new(1, "status_change", "waiting", "unsafe", first_record.id),
+            History::new(2, "duplicate_payment", "unsafe", "unsafe", second_record.id),
         ]
     );
     let messages = shop.db.messages(order.id).await;
@@ -191,7 +191,7 @@ async fn paid_f_a_second_payment_sends_duplicate_payment_and_keeps_the_first() {
         2,
         "duplicate_payment",
         json!({
-            "order": order.snapshot("paid", 2),
+            "order": order.snapshot("unsafe", 2),
             "payments": [
                 payment_json(first.transaction, shop.checkout.payer),
                 payment_json(second.transaction, shop.checkout.payer),
@@ -204,7 +204,7 @@ async fn paid_f_a_second_payment_sends_duplicate_payment_and_keeps_the_first() {
 }
 
 #[tokio::test]
-async fn paid_g_a_held_payment_of_a_paid_order_is_illegal_and_alerts() {
+async fn unsafe_g_a_held_payment_of_an_unsafe_order_is_illegal_and_alerts() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open(InUse::Fake).await;
     let order = shop.order().await;
@@ -218,16 +218,16 @@ async fn paid_g_a_held_payment_of_a_paid_order_is_illegal_and_alerts() {
     assert!(held_record.applied);
     assert_eq!(
         shop.db.order(order.id).await,
-        state("paid", 2, Some(&paid_record))
+        state("unsafe", 2, Some(&paid_record))
     );
     assert_eq!(
         shop.db.history(order.id).await[1],
-        History::new(2, "illegal", "paid", "paid", held_record.id)
+        History::new(2, "illegal", "unsafe", "unsafe", held_record.id)
     );
     assert_eq!(shop.db.messages(order.id).await.len(), 1);
     let raised = alerts.take();
     assert_eq!(names(&raised), vec!["illegal_status_event"]);
-    assert_eq!(raised[0].field("status"), "paid");
+    assert_eq!(raised[0].field("status"), "unsafe");
     assert_eq!(raised[0].field("record"), held_record.id.to_string());
 }
 
@@ -378,19 +378,19 @@ async fn expired_a_a_matching_payment_pays_an_expired_order() {
     let record = shop.record_of(payment.transaction).await;
     assert_eq!(
         shop.db.order(order.id).await,
-        state("paid", 2, Some(&record))
+        state("unsafe", 2, Some(&record))
     );
     assert_eq!(
         shop.db.history(order.id).await[1],
-        History::new(2, "status_change", "expired", "paid", record.id)
+        History::new(2, "status_change", "expired", "unsafe", record.id)
     );
     let messages = shop.db.messages(order.id).await;
     assert_eq!(messages.len(), 2);
     assert_message(
         &messages[1],
         2,
-        "paid",
-        json!({"order": order.snapshot("paid", 2), "payer": checksum(shop.checkout.payer)}),
+        "unsafe",
+        json!({"order": order.snapshot("unsafe", 2), "payer": checksum(shop.checkout.payer)}),
     );
     assert_eq!(alerts.take(), vec![]);
 }

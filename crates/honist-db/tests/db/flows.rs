@@ -61,7 +61,7 @@ async fn record_event(
 /// a transaction of the worker as the chain reader writes it: illegal facts while waiting, a held
 /// payment that a reorg then drops, expiry, an order id used with other terms and a held payment
 /// while expired, the matching payment, a second payment, an illegal fact, and a used order id
-/// while paid, finalization, and a second payment, an illegal fact, a used order id, and the
+/// while `unsafe`, finalization, and a second payment, an illegal fact, a used order id, and the
 /// record's drop while finalized.
 #[tokio::test]
 async fn one_order_walks_every_grid_cell_that_records_something() {
@@ -165,17 +165,17 @@ async fn one_order_walks_every_grid_cell_that_records_something() {
         &mut tx,
         id,
         "status_change",
-        ("expired", "paid"),
+        ("expired", "unsafe"),
         Some(paying),
         Some(paying),
     )
     .await;
     tx.commit().await.unwrap();
 
-    // Paid, then finalized.
+    // `Unsafe`, then finalized.
     for (old_status, new_status) in [
-        ("paid", "paid"),
-        ("paid", "finalized"),
+        ("unsafe", "unsafe"),
+        ("unsafe", "finalized"),
         ("finalized", "finalized"),
     ] {
         if old_status != new_status {
@@ -250,7 +250,7 @@ async fn one_order_walks_every_grid_cell_that_records_something() {
             "payment_held",
             "expired",
             "payment_held",
-            "paid",
+            "unsafe",
             "duplicate_payment",
             "finalized",
             "duplicate_payment"

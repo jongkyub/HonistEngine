@@ -200,7 +200,7 @@ async fn one_spoiled_order_of_two(case: Case, paid: bool) {
         let record = shop.record_of(payment.transaction).await;
         assert_eq!(state.payment_record_id, Some(record.id), "{case:?}");
         assert!(
-            matches!(state.status.as_str(), "paid" | "finalized"),
+            matches!(state.status.as_str(), "unsafe" | "finalized"),
             "{case:?}: {state:?}"
         );
         assert_eq!(

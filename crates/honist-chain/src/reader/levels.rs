@@ -14,7 +14,7 @@ use crate::alert::{Alert, Level, Step, Waited, raise};
 use crate::facts::BlockFacts;
 use crate::provider::{CallAnswer, Levels, Pair, ProviderName, Refetch, window_count};
 use crate::store::{
-    self, CHECK_START, CheckoutRow, Contracts, EXPIRY_START, PaidOrder, SafeBlock, Waiting,
+    self, CHECK_START, CheckoutRow, Contracts, EXPIRY_START, SafeBlock, UnsafeOrder, Waiting,
 };
 use crate::{
     MAX_FINALIZED_LAG_BLOCKS, MAX_ORDERS_PER_STEP, MAX_PRUNED_PER_POLL,
@@ -521,25 +521,25 @@ impl ChainReader {
     }
 
     /// Fact e and the prune, at the lower `finalized` number `finalized`. Both providers returning
-    /// the hash of a paid order's payment record's block at its number finalizes the order. Both
-    /// returning the same other hash there stops the reader: the stored chain is not the
+    /// the hash of an `unsafe` order's payment record's block at its number finalizes the order.
+    /// Both returning the same other hash there stops the reader: the stored chain is not the
     /// finalized chain. Each block's header answers stand alone: a block whose header request one
     /// provider failed finalizes nothing and stops nothing, after `provider_unreachable`, and the
-    /// other blocks go on. The paid orders are read after the finality step's position, and the
-    /// next poll goes on after the last one read, or from the first paid order once this read is
-    /// not full. Then, when both providers return the stored hash at `finalized` itself, deletes
+    /// other blocks go on. The `unsafe` orders are read after the finality step's position, and the
+    /// next poll goes on after the last one read, or from the first `unsafe` order once this read
+    /// is not full. Then, when both providers return the stored hash at `finalized` itself, deletes
     /// the lowest stored blocks below it.
     async fn at_finalized(&mut self, finalized: u64) -> Result<(), Stop> {
         let chain = self.chain;
         let limit = order_limit(&self.batches.finality);
         let after = self.finality_from;
-        let paid = self
+        let unsafe_orders = self
             .step(Waited::Step(Step::Finality), async |conn| {
-                store::paid_orders(conn, chain, finalized, after, i64::from(limit)).await
+                store::unsafe_orders(conn, chain, finalized, after, i64::from(limit)).await
             })
             .await?;
-        let next = match paid.last() {
-            Some(last) if paid.len() == limit as usize => last.position,
+        let next = match unsafe_orders.last() {
+            Some(last) if unsafe_orders.len() == limit as usize => last.position,
             Some(_) | None => CHECK_START,
         };
         let prunable = self
@@ -560,7 +560,7 @@ impl ChainReader {
         } else {
             None
         };
-        let mut numbers: Vec<u64> = paid.iter().map(|paid| paid.number).collect();
+        let mut numbers: Vec<u64> = unsafe_orders.iter().map(|order| order.number).collect();
         numbers.extend(stored_at_finalized.map(|_| finalized));
         numbers.sort_unstable();
         numbers.dedup();
@@ -588,10 +588,10 @@ impl ChainReader {
                 _ => {}
             }
         }
-        if let Some(replaced) = paid.iter().find(|paid| {
+        if let Some(replaced) = unsafe_orders.iter().find(|order| {
             returned
-                .get(&paid.number)
-                .is_some_and(|hash| *hash != paid.hash)
+                .get(&order.number)
+                .is_some_and(|hash| *hash != order.hash)
         }) {
             raise(&Alert::FinalizedPaymentBlockReplaced {
                 chain,
@@ -606,9 +606,9 @@ impl ChainReader {
             }
             .into());
         }
-        let final_orders: Vec<PaidOrder> = paid
+        let final_orders: Vec<UnsafeOrder> = unsafe_orders
             .into_iter()
-            .filter(|paid| returned.get(&paid.number) == Some(&paid.hash))
+            .filter(|order| returned.get(&order.number) == Some(&order.hash))
             .collect();
         if !final_orders.is_empty() {
             let alerts = self

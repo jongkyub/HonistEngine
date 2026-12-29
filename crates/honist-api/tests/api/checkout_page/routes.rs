@@ -252,7 +252,7 @@ async fn the_order_for_the_page_holds_the_signed_terms_and_what_the_page_shows()
 
     api.pay(id, unique_address()).await;
     let paid = get(&api, &order_path(app.id, id)).await.reply.json();
-    assert_eq!(paid["status"], "paid");
+    assert_eq!(paid["status"], "unsafe");
 }
 
 #[tokio::test]

@@ -133,7 +133,7 @@ async fn an_order_points_only_at_existing_engine_rows() {
     tx.commit().await.unwrap();
 
     let missing_record = sqlx::query(
-        "UPDATE orders SET status = 'paid', sequence = sequence + 1, payment_record_id = $2, \
+        "UPDATE orders SET status = 'unsafe', sequence = sequence + 1, payment_record_id = $2, \
              payer = $3 \
          WHERE id = $1",
     )
@@ -365,8 +365,8 @@ async fn a_history_row_names_its_cause_and_takes_each_sequence_once() {
         order: rows.order,
         sequence: SEEDED_SEQUENCE + 1,
         event: "illegal",
-        old_status: "paid",
-        new_status: "paid",
+        old_status: "unsafe",
+        new_status: "unsafe",
         payment_record_id: None,
         block_number: Some(CREATED_BLOCK),
     };
@@ -383,7 +383,7 @@ async fn a_history_row_names_its_cause_and_takes_each_sequence_once() {
         (missing_record, FOREIGN_KEY_VIOLATION),
     ] {
         let mut tx = db.worker.begin().await.unwrap();
-        update_order(&mut *tx, rows.order, "paid", Some(rows.record))
+        update_order(&mut *tx, rows.order, "unsafe", Some(rows.record))
             .await
             .unwrap();
         assert_eq!(
@@ -405,7 +405,7 @@ async fn a_history_row_names_its_cause_and_takes_each_sequence_once() {
     );
     drop(tx);
     let mut tx = db.worker.begin().await.unwrap();
-    update_order(&mut *tx, rows.order, "paid", Some(rows.record))
+    update_order(&mut *tx, rows.order, "unsafe", Some(rows.record))
         .await
         .unwrap();
     // A payment record alone is a cause.
@@ -432,9 +432,9 @@ async fn an_order_message_names_its_order_and_sequence_and_a_wallet_message_neit
         ("wallet_linked", Some(rows.order), None),
         ("wallet_linked", None, seeded),
         ("wallet_linked", Some(rows.order), seeded),
-        ("paid", None, None),
-        ("paid", Some(rows.order), None),
-        ("paid", None, seeded),
+        ("unsafe", None, None),
+        ("unsafe", Some(rows.order), None),
+        ("unsafe", None, seeded),
     ];
     for (kind, order, sequence) in refused {
         assert_eq!(
@@ -464,7 +464,7 @@ async fn an_order_message_takes_each_sequence_once() {
             insert_message(
                 &db.worker,
                 rows.app,
-                "paid",
+                "unsafe",
                 Some(rows.order),
                 Some(SEEDED_SEQUENCE)
             )
@@ -531,7 +531,9 @@ async fn an_order_message_names_an_existing_order() {
     let db = TestDb::new().await;
     let app = seed_bare_app(&db).await.id;
     assert_eq!(
-        constraint(insert_message(&db.worker, app, "paid", Some(OrderId::new_v7()), Some(1)).await),
+        constraint(
+            insert_message(&db.worker, app, "unsafe", Some(OrderId::new_v7()), Some(1)).await
+        ),
         "messages_order_history_fkey"
     );
 }

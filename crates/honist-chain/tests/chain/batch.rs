@@ -131,7 +131,7 @@ fn refusal_alert(raised: &Raised) -> bool {
 }
 
 /// The reader catches up `BEHIND` blocks behind `which` limited by `refusal`: it stores every
-/// block of the chain once, each payment pays its order once with one `paid` message, and a
+/// block of the chain once, each payment pays its order once with one `unsafe` message, and a
 /// refusal raises no alert that a refusal is not, such as `provider_null_headers` for an error
 /// taken as a null header. Once the limit is lifted, the reader's header batches grow back to
 /// `MAX_BLOCKS_PER_POLL`.
@@ -168,11 +168,11 @@ async fn catches_up(refusal: Refusal, which: Limited) {
                 state.sequence,
                 state.payment_record_id
             ),
-            ("paid", 1, Some(record.id))
+            ("unsafe", 1, Some(record.id))
         );
         let messages = shop.db.messages(order.id).await;
         let kinds: Vec<&str> = messages.iter().map(|m| m.kind.as_str()).collect();
-        assert_eq!(kinds, vec!["paid"]);
+        assert_eq!(kinds, vec!["unsafe"]);
     }
     let raised = alerts.take();
     let other: Vec<&Raised> = raised.iter().filter(|r| !refusal_alert(r)).collect();
@@ -287,7 +287,7 @@ async fn a_reorg_deeper_than_a_second_of_requests_is_recovered_behind_the_limit(
         shop.reader().poll().await.expect("poll");
     }
     let record = shop.record_of(payment.transaction).await;
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
 
     let head = shop.chain.anvil.head().await;
     assert!(head - payment.block < DEEP);

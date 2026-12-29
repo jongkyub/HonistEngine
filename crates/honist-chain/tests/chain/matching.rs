@@ -157,7 +157,7 @@ async fn a_transfer_that_differs_in_any_field_or_place_leaves_the_payment_held()
     shop.poll().await;
     let record = shop.record_of(run.transaction).await;
     assert_eq!(record.transfer, Some(record.log_index + 1));
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_eq!(alerts.take(), vec![]);
 }
 
@@ -199,7 +199,7 @@ async fn two_payments_competing_for_one_transfer_pay_only_the_first() {
             (second.id, run.transaction, 1, None),
         ]
     );
-    assert_eq!(shop.db.order(first.id).await.status, "paid");
+    assert_eq!(shop.db.order(first.id).await.status, "unsafe");
     assert_eq!(shop.db.history(second.id).await[0].event, "payment_held");
     let raised = alerts.take();
     assert_eq!(names(&raised), vec!["token_transfer_missing"]);
@@ -230,7 +230,7 @@ async fn two_payments_competing_for_one_transfer_pay_only_the_first() {
         .map(|record| record.transfer)
         .collect();
     assert_eq!(transfers, vec![Some(2), Some(3)]);
-    assert_eq!(shop.db.order(third.id).await.status, "paid");
-    assert_eq!(shop.db.order(fourth.id).await.status, "paid");
+    assert_eq!(shop.db.order(third.id).await.status, "unsafe");
+    assert_eq!(shop.db.order(fourth.id).await.status, "unsafe");
     assert_eq!(alerts.take(), vec![]);
 }

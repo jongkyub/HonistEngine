@@ -954,14 +954,14 @@ impl TestApi {
         }
     }
 
-    /// Records a payment of `order_id` from `payer` and moves the order to paid, as the chain
+    /// Records a payment of `order_id` from `payer` and moves the order to `unsafe`, as the chain
     /// reader does: the payment record, the status change, its history row, and its message.
     pub async fn pay(&self, order_id: &str, payer: Address) {
         self.record_payment(order_id, payer, false).await;
     }
 
-    /// As `pay`, and in the same transaction moves the paid order on to finalized, so a reader of
-    /// the order never sees it paid.
+    /// As `pay`, and in the same transaction moves the `unsafe` order on to finalized, so a reader
+    /// of the order never sees it `unsafe`.
     pub async fn pay_finalized(&self, order_id: &str, payer: Address) {
         self.record_payment(order_id, payer, true).await;
     }
@@ -1030,7 +1030,7 @@ impl TestApi {
         .await
         .expect("payment record");
         let app: Db<AppId> = sqlx::query_scalar(
-            "UPDATE orders SET status = 'paid', sequence = sequence + 1, \
+            "UPDATE orders SET status = 'unsafe', sequence = sequence + 1, \
                  payment_record_id = $2, payer = $3 \
              WHERE id = $1 RETURNING app_id",
         )
@@ -1039,11 +1039,11 @@ impl TestApi {
         .bind(Db(payer))
         .fetch_one(&mut *tx)
         .await
-        .expect("paid");
+        .expect("unsafe");
         sqlx::query(
             "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
                  new_status, payment_record_id) \
-             VALUES ($1, $2, 1, 'status_change', 'waiting', 'paid', $3)",
+             VALUES ($1, $2, 1, 'status_change', 'waiting', 'unsafe', $3)",
         )
         .bind(app)
         .bind(id)
@@ -1053,7 +1053,7 @@ impl TestApi {
         .expect("history");
         sqlx::query(
             "INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
-             VALUES ($1, $2, $3, 1, 'paid', '{}')",
+             VALUES ($1, $2, $3, 1, 'unsafe', '{}')",
         )
         .bind(Uuid::now_v7())
         .bind(app)
@@ -1072,7 +1072,7 @@ impl TestApi {
             sqlx::query(
                 "INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
                      new_status, payment_record_id) \
-                 VALUES ($1, $2, 2, 'status_change', 'paid', 'finalized', $3)",
+                 VALUES ($1, $2, 2, 'status_change', 'unsafe', 'finalized', $3)",
             )
             .bind(app)
             .bind(id)

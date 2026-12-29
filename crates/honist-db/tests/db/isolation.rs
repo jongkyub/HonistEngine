@@ -181,8 +181,8 @@ async fn the_http_role_inserts_no_row_for_another_app() {
         order: t.b.order,
         sequence: SEEDED_SEQUENCE + 1,
         event: "illegal",
-        old_status: "paid",
-        new_status: "paid",
+        old_status: "unsafe",
+        new_status: "unsafe",
         payment_record_id: None,
         block_number: Some(1),
     };
@@ -275,14 +275,14 @@ async fn a_row_of_one_app_cannot_point_at_an_order_of_another() {
         order,
         sequence: next,
         event: "duplicate_payment",
-        old_status: "paid",
-        new_status: "paid",
+        old_status: "unsafe",
+        new_status: "unsafe",
         payment_record_id: None,
         block_number: Some(1),
     };
     // Through the worker, which row-level security does not limit.
     let mut tx = t.db.worker.begin().await.unwrap();
-    update_order(&mut *tx, t.b.order, "paid", Some(t.b.record))
+    update_order(&mut *tx, t.b.order, "unsafe", Some(t.b.record))
         .await
         .unwrap();
     assert_eq!(
@@ -291,7 +291,7 @@ async fn a_row_of_one_app_cannot_point_at_an_order_of_another() {
     );
     drop(tx);
     let mut tx = t.db.worker.begin().await.unwrap();
-    update_order(&mut *tx, t.b.order, "paid", Some(t.b.record))
+    update_order(&mut *tx, t.b.order, "unsafe", Some(t.b.record))
         .await
         .unwrap();
     insert_history(&mut *tx, &history(t.b.app, t.b.order))
@@ -314,13 +314,13 @@ async fn a_row_of_one_app_cannot_point_at_an_order_of_another() {
     // Through the HTTP role scoped to the row's own app.
     let mut tx = t.db.http.begin(t.a.app).await.unwrap();
     assert_eq!(
-        sqlstate(insert_message(&mut *tx, t.a.app, "paid", Some(t.b.order), Some(next)).await),
+        sqlstate(insert_message(&mut *tx, t.a.app, "unsafe", Some(t.b.order), Some(next)).await),
         INSUFFICIENT_PRIVILEGE
     );
     drop(tx);
     // The same rows pointing at the app's own order go in.
     let mut tx = t.db.worker.begin().await.unwrap();
-    update_order(&mut *tx, t.a.order, "paid", Some(t.a.record))
+    update_order(&mut *tx, t.a.order, "unsafe", Some(t.a.record))
         .await
         .unwrap();
     insert_history(&mut *tx, &history(t.a.app, t.a.order))

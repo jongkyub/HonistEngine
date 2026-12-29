@@ -14,8 +14,8 @@ use crate::support::orders::{History, RECEIVING_USER, assert_message};
 use crate::support::shop::{InUse, Shop, names};
 
 /// A matching payment in a block whose time is past the order's deadline alerts in every status:
-/// waiting and expired (the order is paid), paid and finalized (a duplicate payment). A payment
-/// in a block whose time is the deadline itself is on time.
+/// waiting and expired (the order becomes `unsafe`), `unsafe` and finalized (a duplicate payment).
+/// A payment in a block whose time is the deadline itself is on time.
 #[tokio::test]
 async fn a_matching_payment_past_the_deadline_alerts_in_every_status() {
     let (alerts, _guard) = Alerts::catch();
@@ -30,11 +30,11 @@ async fn a_matching_payment_past_the_deadline_alerts_in_every_status() {
     shop.chain.anvil.set_next_block_time(deadline).await;
     shop.fake_pay(&order).await;
     shop.poll().await;
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_eq!(alerts.take(), vec![]);
 
     // Every block from now on is past the deadline.
-    for status in ["paid", "finalized"] {
+    for status in ["unsafe", "finalized"] {
         if status == "finalized" {
             shop.db.seed_status(order.id, "finalized").await;
         }
@@ -65,7 +65,7 @@ async fn a_matching_payment_past_the_deadline_alerts_in_every_status() {
         }
         shop.fake_pay(&order).await;
         shop.poll().await;
-        assert_eq!(shop.db.order(order.id).await.status, "paid", "{status}");
+        assert_eq!(shop.db.order(order.id).await.status, "unsafe", "{status}");
         assert_eq!(
             names(&alerts.take()),
             vec!["late_payment_after_deadline"],
@@ -105,14 +105,14 @@ async fn a_payment_for_an_unknown_order_id_is_kept_and_pays_the_order_once_it_ap
     shop.chain.anvil.mine(1).await;
     shop.poll().await;
     assert!(shop.record_of(payment.transaction).await.applied);
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_eq!(
         shop.db.history(order.id).await,
         vec![History::new(
             1,
             "status_change",
             "waiting",
-            "paid",
+            "unsafe",
             record.id
         )]
     );
@@ -282,14 +282,14 @@ async fn a_crash_before_the_commit_leaves_nothing_and_the_next_reader_writes_it_
     shop.chain.anvil.mine(1).await;
     shop.poll().await;
     let record = shop.record_of(payment.transaction).await;
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_eq!(
         shop.db.history(order.id).await,
         vec![History::new(
             1,
             "status_change",
             "waiting",
-            "paid",
+            "unsafe",
             record.id
         )]
     );
@@ -328,8 +328,8 @@ async fn two_live_matching_payments_never_both_pay_one_order() {
         vec![(run.transaction, 0, Some(1)), (run.transaction, 2, Some(3))]
     );
     let expected = vec![
-        History::new(1, "status_change", "waiting", "paid", records[0].id),
-        History::new(2, "duplicate_payment", "paid", "paid", records[1].id),
+        History::new(1, "status_change", "waiting", "unsafe", records[0].id),
+        History::new(2, "duplicate_payment", "unsafe", "unsafe", records[1].id),
     ];
     assert_eq!(shop.db.history(order.id).await, expected);
     assert_eq!(names(&alerts.take()), vec!["duplicate_payment"]);
@@ -348,7 +348,7 @@ async fn two_live_matching_payments_never_both_pay_one_order() {
             .into_iter()
             .map(|message| message.kind)
             .collect();
-        assert_eq!(kinds, vec!["paid", "duplicate_payment"]);
+        assert_eq!(kinds, vec!["unsafe", "duplicate_payment"]);
     }
     assert_eq!(alerts.take(), vec![]);
 }
@@ -371,7 +371,7 @@ async fn a_send_s_message_names_the_receiving_user() {
     shop.pay(&order).await;
     shop.poll().await;
 
-    let mut snapshot = order.snapshot("paid", 1);
+    let mut snapshot = order.snapshot("unsafe", 1);
     snapshot["kind"] = json!("send");
     snapshot["receiving_user_id"] = json!(RECEIVING_USER);
     let messages = shop.db.messages(order.id).await;
@@ -379,7 +379,7 @@ async fn a_send_s_message_names_the_receiving_user() {
     assert_message(
         &messages[0],
         1,
-        "paid",
+        "unsafe",
         json!({"order": snapshot, "payer": shop.checkout.payer.to_checksum(None)}),
     );
     assert_eq!(alerts.take(), vec![]);

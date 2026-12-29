@@ -83,7 +83,7 @@ const RECOVERY_BASE = 27n;
 const RECOVERY_IDS = [27n, 28n];
 const DIGITS = /^(?:0|[1-9][0-9]*)$/;
 const ORDER_KINDS = ["purchase", "send"];
-const ORDER_STATUSES = ["waiting", "paid", "finalized", "expired"];
+const ORDER_STATUSES = ["waiting", "unsafe", "finalized", "expired"];
 
 /** How long the page waits for its approval to reach the chain. Base Sepolia made one block every
  * 0.2 seconds where docs/requirements.md measured it (the line on finality), so about 300 blocks

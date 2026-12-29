@@ -79,8 +79,12 @@ The engine's second signature for an order, made just before a payment. It says 
 _Avoid_: receiver proof, freshness signature
 
 **Order status** (order 상태):
-Where an order stands: waiting, paid, finalized, or expired. Expired means either that the deadline passed at a safe block with no live payment record carrying the order's terms, or that the order id was used on its checkout contract with other terms. An expired order still turns paid when a matching payment record appears.
+Where an order stands: waiting, unsafe, finalized, or expired. Expired means either that the deadline passed at a safe block with no live payment record carrying the order's terms, or that the order id was used on its checkout contract with other terms. An expired order still turns unsafe when a matching payment record appears.
 _Avoid_: state
+
+**Unsafe** (unsafe):
+The order status that says the order's matching payment record lies in a block at the `unsafe` level, the newest level a node gives, under the tag `latest`. The name is the OP Stack's term for a block whose data is not posted to Ethereum yet, so a reorg can still drop the payment. It does not mean that anything is wrong with the payment. An order stays unsafe after its payment's block becomes safe, until that block is finalized.
+_Avoid_: paid (as a status)
 
 **Request id** (요청 ID):
 The app server's unique id for one order-creation request; repeating it yields the same order. It can be the app's own order id, and every message about the order carries it.
@@ -143,7 +147,7 @@ A payment record that is not marked dropped.
 _Avoid_: active record, valid payment
 
 **Matching payment record** (맞는 결제 기록):
-A payment record that makes an order paid. It comes from the checkout contract the order was signed for, its terms digest equals the order's stored terms digest, and the same transaction moves exactly the order's amount of the token from the payer to the receiver. Each token transfer counts for one payment record only.
+A payment record that turns an order unsafe. It comes from the checkout contract the order was signed for, its terms digest equals the order's stored terms digest, and the same transaction moves exactly the order's amount of the token from the payer to the receiver. Each token transfer counts for one payment record only.
 _Avoid_: valid payment, confirmed payment
 
 **Dropped** (드롭):
@@ -157,7 +161,7 @@ _Avoid_: block header
 ## Messages
 
 **Message** (메시지):
-A signed notification from the engine to an app server. The six order messages are `paid`, `finalized`, `reversed`, `expired`, `duplicate_payment`, and `payment_held`. The one wallet message is `wallet_linked`.
+A signed notification from the engine to an app server. The six order messages are `unsafe`, `finalized`, `reversed`, `expired`, `duplicate_payment`, and `payment_held`. The one wallet message is `wallet_linked`.
 _Avoid_: webhook event, notification, 발신 메시지
 
 **Event id** (이벤트 ID):
@@ -165,5 +169,5 @@ The identifier one message keeps across every delivery attempt.
 _Avoid_: message id, delivery id
 
 **Reversed** (reversed):
-The message sent when a paid order's payment record is dropped before it is finalized and no other payment record matches. The order goes back to waiting. It is never an order status.
+The message sent when an unsafe order's payment record is dropped before it is finalized and no other payment record matches. The order goes back to waiting. It is never an order status.
 _Avoid_: refunded, cancelled

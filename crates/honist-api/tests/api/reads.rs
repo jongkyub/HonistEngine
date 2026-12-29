@@ -56,10 +56,10 @@ async fn a_lookup_returns_the_stored_order_and_the_status_the_worker_set() {
     let payer = unique_address();
     api.pay(order["id"].as_str().unwrap(), payer).await;
     let paid = api.get(&app.key, &path).await.json();
-    assert_eq!(paid["status"], "paid");
+    assert_eq!(paid["status"], "unsafe");
     assert_eq!(address_of(&paid["payer"]), payer);
     let mut expected = order.clone();
-    expected["status"] = "paid".into();
+    expected["status"] = "unsafe".into();
     expected["payer"] = paid["payer"].clone();
     assert_eq!(paid, expected);
     assert_eq!(all_pages(&api, &app, USER).await, vec![expected]);

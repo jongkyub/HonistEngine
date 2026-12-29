@@ -3,7 +3,7 @@
 //! block's checkout contract logs into payment records, applies each record to its order through
 //! the one write path of an order's status, recovers from a reorg, and runs once per chain
 //! (`docs/data-model.md`, "Rules that keep the data correct"). An app delivers goods when the
-//! engine says an order is paid, so the reader never stores a block that one provider alone
+//! engine says an order is `unsafe`, so the reader never stores a block that one provider alone
 //! vouches for.
 
 mod alert;
@@ -43,7 +43,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// The longest one provider call may take before the provider counts as unreachable for that
 /// poll. The read of a poll range is one call: the batch of header requests and the batch of log
 /// requests that follows it share one bound. Two poll intervals:
-/// a provider that answers slower than that holds every `paid` message back by more than ten
+/// a provider that answers slower than that holds every `unsafe` message back by more than ten
 /// Base Sepolia blocks. A starting value until unit U15 measures the providers.
 pub const PROVIDER_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 

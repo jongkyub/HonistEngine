@@ -363,7 +363,7 @@ async fn a_phone_wallet_gets_no_request_the_pages_guard_refuses() {
 }
 
 /// The page ends the phone wallet's session when its first read of the paid order shows it
-/// finalized: the watch shows a finalized order paid, as it shows a paid one.
+/// finalized: the watch shows a finalized order paid, as it shows an `unsafe` one.
 #[tokio::test]
 async fn the_walletconnect_session_ends_when_the_order_is_first_seen_finalized() {
     let checkout = Checkout::open(picks_walletconnect(Behavior::default())).await;
@@ -384,7 +384,7 @@ async fn the_walletconnect_session_ends_when_the_order_is_first_seen_finalized()
         .await;
     assert_eq!(
         (state.as_str(), reason.as_str()),
-        ("paid", ""),
+        ("unsafe", ""),
         "a finalized order"
     );
     let topic = checkout.page.eval("honistWalletConnect.topic").await;

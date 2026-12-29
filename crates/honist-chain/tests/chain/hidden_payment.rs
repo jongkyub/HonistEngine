@@ -154,8 +154,8 @@ async fn a_hidden_payment_below_the_finalized_level_is_found_on_the_second_fetch
     assert_eq!(
         shop.db.history(order.id).await,
         vec![
-            History::new(1, "status_change", "waiting", "paid", record.id),
-            History::new(2, "status_change", "paid", "finalized", record.id),
+            History::new(1, "status_change", "waiting", "unsafe", record.id),
+            History::new(2, "status_change", "unsafe", "finalized", record.id),
         ]
     );
     let raised = alerts.take();
@@ -286,7 +286,7 @@ async fn more_stuck_orders_than_one_poll_fetches_for_each_get_a_fetch_within_two
 /// stores its block without the record, and forgets its recheck on a restart. Past the deadline, the
 /// contract holds a payer: the order does not expire, the second fetch finds the log on both
 /// providers, the reader reads the block's logs again by its stored hash and stores the record,
-/// and the order is paid, with the alert that names the recovery.
+/// and the order becomes `unsafe`, with the alert that names the recovery.
 #[tokio::test]
 async fn a_payment_the_second_fetch_finds_pays_the_order_and_alerts() {
     let (alerts, _guard) = Alerts::catch();
@@ -307,7 +307,7 @@ async fn a_payment_the_second_fetch_finds_pays_the_order_and_alerts() {
     let state = shop.db.order(order.id).await;
     assert_eq!(
         (state.status.as_str(), state.payment_record_id),
-        ("paid", Some(record.id))
+        ("unsafe", Some(record.id))
     );
     assert_eq!(
         shop.db.history(order.id).await,
@@ -315,7 +315,7 @@ async fn a_payment_the_second_fetch_finds_pays_the_order_and_alerts() {
             1,
             "status_change",
             "waiting",
-            "paid",
+            "unsafe",
             record.id
         )]
     );
@@ -364,7 +364,7 @@ async fn a_block_read_again_leaves_its_recorded_payment_as_it_is() {
         .await;
     shop.poll().await;
     let seen_state = shop.db.order(seen.id).await;
-    assert_eq!(seen_state.status, "paid");
+    assert_eq!(seen_state.status, "unsafe");
     let seen_history = shop.db.history(seen.id).await;
     assert_eq!(shop.db.records(CHAIN).await.len(), 1);
     assert_eq!(alerts.take(), vec![]);
@@ -558,9 +558,9 @@ fn payer_alert<'a>(raised: &'a [Raised], order: &Order) -> &'a Raised {
 
 /// Each order's search of the second fetch stands alone. Two hidden payments, and the secondary
 /// answers the search of the first order's `OrderPaid` logs with an error of its own: the second
-/// order is paid in that poll, and the first stays waiting, with `provider_unreachable` and an
-/// alert that names no payment found, as the primary's search alone counts for nothing. Once the
-/// secondary answers, the first order is paid.
+/// order becomes `unsafe` in that poll, and the first stays waiting, with `provider_unreachable`
+/// and an alert that names no payment found, as the primary's search alone counts for nothing. Once
+/// the secondary answers, the first order becomes `unsafe`.
 #[tokio::test]
 async fn a_search_one_provider_refuses_leaves_only_its_order_waiting() {
     let (alerts, _guard) = Alerts::catch();
@@ -621,9 +621,9 @@ async fn a_search_one_provider_refuses_leaves_only_its_order_waiting() {
 
 /// Each block's log request of the second fetch stands alone. Two hidden payments, and the
 /// secondary answers the log request of the first payment's block by its hash with an error of its
-/// own: the second order is paid in that poll, and the first stays waiting, with
+/// own: the second order becomes `unsafe` in that poll, and the first stays waiting, with
 /// `provider_unreachable` and an alert that names no payment found, as the primary's log answer
-/// alone stores nothing. Once the secondary answers, the first order is paid.
+/// alone stores nothing. Once the secondary answers, the first order becomes `unsafe`.
 #[tokio::test]
 async fn a_log_request_one_provider_refuses_leaves_only_its_block_unread() {
     let (alerts, _guard) = Alerts::catch();

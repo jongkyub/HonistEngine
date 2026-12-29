@@ -81,7 +81,7 @@ pub enum Alert {
         block_time: u64,
         deadline: u64,
     },
-    /// A second matching payment record for a paid or finalized order.
+    /// A second matching payment record for an `unsafe` or finalized order.
     DuplicatePayment(PaymentAlert),
     /// A payment record that carries an order's terms with no matching token transfer.
     TokenTransferMissing(PaymentAlert),
@@ -177,8 +177,8 @@ pub enum Alert {
         answer: Bytes,
     },
     /// Both providers return another hash than the stored one for block `number`, the block of a
-    /// paid order's payment record at or below the lower `finalized` number: the stored chain is
-    /// not the finalized chain at that height. Nothing was finalized, and the reader stopped.
+    /// `unsafe` order's payment record at or below the lower `finalized` number: the stored chain
+    /// is not the finalized chain at that height. Nothing was finalized, and the reader stopped.
     FinalizedPaymentBlockReplaced {
         chain: ChainId,
         number: u64,

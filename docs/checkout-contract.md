@@ -26,7 +26,7 @@ The signature also covers the chain id and the contract address, through the EIP
 
 Before it signs, the engine stores the order's terms and their digest, the terms digest. It stores the deadline in whole seconds, the unit the contract compares. It then signs that stored digest, and the signed terms leave the engine only after the order is saved. So the stored terms and the signed terms cannot differ, and the engine can match a payment by its terms digest.
 
-There is no payer field. Whoever holds the signed terms can pay from their own wallet, unless that wallet is the receiver. They pay only with their own tokens and only to the signed receiver. The contract reports who paid in its event, and the engine passes that address to the app in its `paid` and `finalized` messages.
+There is no payer field. Whoever holds the signed terms can pay from their own wallet, unless that wallet is the receiver. They pay only with their own tokens and only to the signed receiver. The contract reports who paid in its event, and the engine passes that address to the app in its `unsafe` and `finalized` messages.
 
 ## The receiver check
 

@@ -1,7 +1,7 @@
 //! A message that the app server accepts.
 
 use crate::support::{
-    Behavior, Receiver, TestDb, TestKey, add_app, add_message, add_paid_order_message, unix_now,
+    Behavior, Receiver, TestDb, TestKey, add_app, add_message, add_unsafe_order_message, unix_now,
     verify,
 };
 
@@ -60,13 +60,13 @@ async fn a_delivered_message_verifies_carries_the_stored_body_and_is_delivered_o
 }
 
 #[tokio::test]
-async fn a_paid_message_seeded_with_its_order_and_history_is_delivered() {
+async fn an_unsafe_message_seeded_with_its_order_and_history_is_delivered() {
     let db = TestDb::new().await;
     let key = TestKey::random();
     let receiver = Receiver::start(Behavior::Status(OK)).await;
     let app = add_app(&db, &key, &receiver.url()).await;
-    let body = "{\"type\":\"paid\",\"request_id\":\"request-1\",\"sequence\":1}";
-    let event_id = add_paid_order_message(&db, &app, body).await;
+    let body = "{\"type\":\"unsafe\",\"request_id\":\"request-1\",\"sequence\":1}";
+    let event_id = add_unsafe_order_message(&db, &app, body).await;
 
     assert_eq!(db.dispatcher(&key).await.poll().await.expect("poll"), 1);
 

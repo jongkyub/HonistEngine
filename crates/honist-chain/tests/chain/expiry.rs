@@ -213,11 +213,11 @@ async fn an_order_with_a_held_payment_never_expires() {
     assert_eq!(alerts.take(), vec![]);
 }
 
-/// c in a paid order: a matching payment keeps the order paid, whatever the time, and no
+/// c in an `unsafe` order: a matching payment keeps the order `unsafe`, whatever the time, and no
 /// `expired` message ever goes out. The payment lies past the deadline, in the same poll as the
 /// block that moves the safe level past it.
 #[tokio::test]
-async fn paid_c_a_paid_order_past_its_deadline_stays_paid() {
+async fn unsafe_c_an_unsafe_order_past_its_deadline_stays_unsafe() {
     let (alerts, _guard) = Alerts::catch();
     let mut shop = Shop::open_moving(InUse::Fake).await;
     let order = shop.order_due().await;
@@ -233,7 +233,7 @@ async fn paid_c_a_paid_order_past_its_deadline_stays_paid() {
     let state = shop.db.order(order.id).await;
     assert_eq!(
         (state.status.as_str(), state.payment_record_id),
-        ("paid", Some(record.id))
+        ("unsafe", Some(record.id))
     );
     assert_eq!(
         shop.db.history(order.id).await,
@@ -241,7 +241,7 @@ async fn paid_c_a_paid_order_past_its_deadline_stays_paid() {
             1,
             "status_change",
             "waiting",
-            "paid",
+            "unsafe",
             record.id
         )]
     );
@@ -263,7 +263,7 @@ async fn a_dropped_payment_past_the_deadline_gives_reversed_then_expired() {
     let payment = shop.pay(&order).await;
     shop.poll().await;
     let record = shop.record_of(payment.transaction).await;
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
 
     shop.chain.anvil.reorg(1).await;
     let late = shop.pass_deadline(&order).await;
@@ -281,14 +281,14 @@ async fn a_dropped_payment_past_the_deadline_gives_reversed_then_expired() {
     assert_eq!(
         shop.db.history(order.id).await,
         vec![
-            History::new(1, "status_change", "waiting", "paid", record.id),
-            History::new(2, "status_change", "paid", "waiting", record.id),
+            History::new(1, "status_change", "waiting", "unsafe", record.id),
+            History::new(2, "status_change", "unsafe", "waiting", record.id),
             History::at_block(3, "status_change", "waiting", "expired", late),
         ]
     );
     let messages = shop.db.messages(order.id).await;
     let kinds: Vec<&str> = messages.iter().map(|m| m.kind.as_str()).collect();
-    assert_eq!(kinds, vec!["paid", "reversed", "expired"]);
+    assert_eq!(kinds, vec!["unsafe", "reversed", "expired"]);
     assert_message(&messages[2], 3, "expired", deadline_data(&order, 3));
     assert_eq!(alerts.take(), vec![]);
 }

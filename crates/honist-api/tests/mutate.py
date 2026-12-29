@@ -767,7 +767,7 @@ PAGE_WATCH_LOOP = ("    await sleep(ENGINE_POLL_MILLISECONDS);\n"
                    "    if (ended()) return undefined;\n"
                    "    if (latest !== null && PAID_STATUSES.includes(latest.status)) {\n"
                    "      endWatch();\n"
-                   "      show(\"paid\");\n"
+                   "      show(\"unsafe\");\n"
                    "      return undefined;\n"
                    "    }\n"
                    "    if (latest?.status === \"expired\") {\n"
@@ -2233,7 +2233,7 @@ MUTANTS = [Mutant(*m) for m in [
     ("a payment on the chain refused, not watched until the engine says paid", PAGE_MAIN,
      "  if (error instanceof Stopped && error.reason === ON_CHAIN) return watch(ON_CHAIN);\n", ""),
     ("a payment on the chain shown paid before the engine says so", PAGE_MAIN,
-     "error.reason === ON_CHAIN) return watch(ON_CHAIN);", "error.reason === ON_CHAIN) return show(\"paid\");"),
+     "error.reason === ON_CHAIN) return watch(ON_CHAIN);", "error.reason === ON_CHAIN) return show(\"unsafe\");"),
     ("any failure at load shown as an order not found", PAGE_MAIN,
      "      refuse(\"load_failed\", load);", "      show(\"unavailable\");"),
     ("an order not found at load shown as not loaded", PAGE_MAIN,
@@ -2377,7 +2377,7 @@ MUTANTS = [Mutant(*m) for m in [
      "    if (overtaken()) return;\n    endWatch();\n    await stopped(error);",
      "    endWatch();\n    await stopped(error);", (LATE_REJECTION,)),
     ("the engine's paid leaves the pay that waits on the wallet running", PAGE_MAIN,
-     "      endWatch();\n      show(\"paid\");", "      show(\"paid\");", (LATE_REJECTION,)),
+     "      endWatch();\n      show(\"unsafe\");", "      show(\"unsafe\");", (LATE_REJECTION,)),
     # A phone wallet that changed its account gets no request (`sessionProvider` of walletconnect.mjs).
     ("a phone wallet's changed account not checked", PAGE_WALLETCONNECT,
      PAGE_ACCOUNT_CHECK, "      if (false) {\n", (WALLETCONNECT_ACCOUNT_CHANGED, PAGE_SCRIPTS)),
@@ -2428,7 +2428,7 @@ MUTANTS = [Mutant(*m) for m in [
      "    if (chain !== order.chainId) {\n      try {", "    if (false) {\n      try {"),
     ("an order shown paid once the wallet answers", PAGE_MAIN,
      "  const failed = failureWatch({ sent, wallet, readNode, timeLimit });\n",
-     "  show(\"paid\");\n  return;\n"),
+     "  show(\"unsafe\");\n  return;\n"),
     ("an order paid in the engine offered for payment on load", PAGE_MAIN,
      "  if (order.status !== \"waiting\") {\n    show(order.status);\n    return;\n  }\n", ""),
     ("the app name written as HTML", PAGE_MAIN,
@@ -2767,9 +2767,9 @@ MUTANTS = [Mutant(*m) for m in [
      "  await connect(provider);\n}\n\n/** Shows the `wc:` address",
      "  await connect(provider);\n  wallet = { request: (method, params) => provider.request({ method, params }) };\n}"
      "\n\n/** Shows the `wc:` address", (WALLETCONNECT_GUARD,)),
-    ("the checkout page's watch takes only a paid order as paid", PAGE_MAIN,
+    ("the checkout page's watch takes only an `unsafe` order as paid", PAGE_MAIN,
      "    if (latest !== null && PAID_STATUSES.includes(latest.status)) {",
-     "    if (latest !== null && latest.status === \"paid\") {", (WALLETCONNECT_FINALIZED,)),
+     "    if (latest !== null && latest.status === \"unsafe\") {", (WALLETCONNECT_FINALIZED,)),
     ("Base Account's rejection in its window at a send read as a closed window", PAGE_WALLETS,
      " && error?.message === WINDOW_CLOSED", "", (PAGE_SCRIPTS,)),
     ("Base Account's closed window at a request that sends nothing read as no rejection", PAGE_WALLETS,

@@ -156,9 +156,9 @@ async fn a_provider_that_fails_every_second_fetch_window_never_slows_the_blocks(
     );
 }
 
-/// The secondary answers every header request of a paid order's block, which only the finality
+/// The secondary answers every header request of an `unsafe` order's block, which only the finality
 /// step asks for once the stored tip is past it, with an error: the finality step fails in every
-/// poll. The reader stores every new block in every poll, and the order stays paid.
+/// poll. The reader stores every new block in every poll, and the order stays `unsafe`.
 #[tokio::test]
 async fn a_provider_that_fails_every_finality_header_never_slows_the_blocks() {
     let (alerts, _guard) = Alerts::catch();
@@ -169,7 +169,7 @@ async fn a_provider_that_fails_every_finality_header_never_slows_the_blocks() {
     shop.chain.anvil.mine(1).await;
     shop.poll().await;
     assert_eq!(tip(&shop).await, payment.block + 1);
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     let number = json!(format!("{:#x}", payment.block));
     let failed = fail(&shop.chain.secondary, move |method, params| {
         method == "eth_getBlockByNumber" && params[0] == number
@@ -181,7 +181,7 @@ async fn a_provider_that_fails_every_finality_header_never_slows_the_blocks() {
         failed.load(Ordering::Relaxed) >= STEP_FAILURES,
         "{failed:?}"
     );
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     assert_only(&alerts.take(), &["provider_unreachable"]);
 }
 
@@ -297,7 +297,7 @@ async fn providers_that_answer_batches_of_two_let_the_reader_catch_up() {
         shop.db.stored(CHAIN).await,
         shop.chain.blocks(shop.checkout.deployed).await
     );
-    assert_eq!(shop.db.order(order.id).await.status, "paid");
+    assert_eq!(shop.db.order(order.id).await.status, "unsafe");
     let refused: usize = [&shop.chain.primary, &shop.chain.secondary]
         .iter()
         .map(|proxy| proxy.refused())

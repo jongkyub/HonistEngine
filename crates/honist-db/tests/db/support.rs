@@ -718,22 +718,22 @@ pub async fn change_order(
 }
 
 fn status_label(status: &str) -> &'static str {
-    ["waiting", "paid", "finalized", "expired"]
+    ["waiting", "unsafe", "finalized", "expired"]
         .into_iter()
         .find(|label| *label == status)
         .unwrap_or_else(|| panic!("unknown order status {status}"))
 }
 
-/// Inserts a record that carries `order`'s terms and moves the order from waiting to paid, as
+/// Inserts a record that carries `order`'s terms and moves the order from waiting to `unsafe`, as
 /// the worker. Returns the record.
 pub async fn pay(db: &TestDb, order: &NewOrder, engine: Engine) -> i64 {
     let mut tx = db.worker.begin().await.expect("begin");
     let record = insert_payment_record(&mut *tx, &NewPaymentRecord::paying(order, engine))
         .await
         .expect("payment record");
-    change_order(&mut tx, order.id, "status_change", "paid", Some(record))
+    change_order(&mut tx, order.id, "status_change", "unsafe", Some(record))
         .await
-        .expect("paid");
+        .expect("unsafe");
     tx.commit().await.expect("commit");
     record
 }
@@ -798,8 +798,8 @@ pub struct AppRows {
     pub record: i64,
 }
 
-/// The sequence of the seeded order's one update, to paid, which its history row and its `paid`
-/// message carry.
+/// The sequence of the seeded order's one update, to `unsafe`, which its history row and its
+/// `unsafe` message carry.
 pub const SEEDED_SEQUENCE: i64 = 1;
 
 pub async fn seed_app(db: &TestDb, engine: Engine) -> AppRows {

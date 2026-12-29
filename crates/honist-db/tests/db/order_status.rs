@@ -15,7 +15,7 @@ use crate::support::{
 
 const STATUSES: [OrderStatus; 4] = [
     OrderStatus::Waiting,
-    OrderStatus::Paid,
+    OrderStatus::Unsafe,
     OrderStatus::Finalized,
     OrderStatus::Expired,
 ];
@@ -36,7 +36,7 @@ const GRID_CELLS: usize = 28;
 fn status_label(status: OrderStatus) -> &'static str {
     match status {
         OrderStatus::Waiting => "waiting",
-        OrderStatus::Paid => "paid",
+        OrderStatus::Unsafe => "unsafe",
         OrderStatus::Finalized => "finalized",
         OrderStatus::Expired => "expired",
     }
@@ -44,7 +44,7 @@ fn status_label(status: OrderStatus) -> &'static str {
 
 fn message_label(message: OrderMessage) -> &'static str {
     match message {
-        OrderMessage::Paid => "paid",
+        OrderMessage::Unsafe => "unsafe",
         OrderMessage::Finalized => "finalized",
         OrderMessage::Reversed => "reversed",
         OrderMessage::Expired(_) => "expired",
@@ -114,7 +114,7 @@ async fn order_in(db: &TestDb, engine: Engine, status: OrderStatus) -> (NewOrder
             tx.commit().await.unwrap();
             None
         }
-        OrderStatus::Paid | OrderStatus::Finalized => {
+        OrderStatus::Unsafe | OrderStatus::Finalized => {
             let record = pay(db, &order, engine).await;
             if status == OrderStatus::Finalized {
                 let mut tx = db.worker.begin().await.unwrap();
@@ -158,7 +158,7 @@ async fn a_status_moves_only_along_the_grid() {
             let (order, record) = order_in(&db, engine, from).await;
             let mut tx = db.worker.begin().await.unwrap();
             let to_record = match to {
-                OrderStatus::Paid | OrderStatus::Finalized => Some(match record {
+                OrderStatus::Unsafe | OrderStatus::Finalized => Some(match record {
                     Some(record) => record,
                     None => {
                         insert_record(&mut tx, &NewPaymentRecord::paying(&order, engine), false)
@@ -184,10 +184,10 @@ async fn a_status_moves_only_along_the_grid() {
     assert_eq!(allowed.len(), 5 + STATUSES.len());
 }
 
-/// Rule 16: an order is paid or finalized exactly when it points at a payment record, and its
+/// Rule 16: an order is `unsafe` or finalized exactly when it points at a payment record, and its
 /// payer is set exactly then and is that record's payer.
 #[tokio::test]
-async fn a_paid_order_points_at_a_record_and_carries_its_payer() {
+async fn an_unsafe_order_points_at_a_record_and_carries_its_payer() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let order = waiting_order(&db, engine).await;
@@ -218,17 +218,17 @@ async fn a_paid_order_points_at_a_record_and_carries_its_payer() {
             .await
             .unwrap();
     for (status, with_record, with_payer, refused_by) in [
-        ("paid", None, None, "orders_paid_has_record"),
+        ("unsafe", None, None, "orders_unsafe_has_record"),
         (
             "waiting",
             Some(record),
             Some(payer.0),
-            "orders_paid_has_record",
+            "orders_unsafe_has_record",
         ),
-        ("paid", Some(record), None, "orders_payer_with_record"),
+        ("unsafe", Some(record), None, "orders_payer_with_record"),
         ("waiting", None, Some(payer.0), "orders_payer_with_record"),
         (
-            "paid",
+            "unsafe",
             Some(record),
             Some(unique_address()),
             "orders_payment_record_fkey",
@@ -241,7 +241,7 @@ async fn a_paid_order_points_at_a_record_and_carries_its_payer() {
         );
     }
     let mut tx = db.worker.begin().await.unwrap();
-    change_order(&mut tx, order.id, "status_change", "paid", Some(record))
+    change_order(&mut tx, order.id, "status_change", "unsafe", Some(record))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -251,7 +251,7 @@ async fn a_paid_order_points_at_a_record_and_carries_its_payer() {
             .fetch_one(&db.worker)
             .await
             .unwrap();
-    assert_eq!(stored, ("paid".to_owned(), Some(record), Some(payer)));
+    assert_eq!(stored, ("unsafe".to_owned(), Some(record), Some(payer)));
 }
 
 /// Rule 17: an order points only at a payment record whose terms digest is the order's.
@@ -267,14 +267,14 @@ async fn an_order_points_only_at_a_record_with_its_terms_digest() {
     };
     let record = insert_record(&mut tx, &other_terms, false).await;
     assert_eq!(
-        constraint(update_order(&mut *tx, order.id, "paid", Some(record)).await),
+        constraint(update_order(&mut *tx, order.id, "unsafe", Some(record)).await),
         "orders_payment_record_fkey"
     );
     drop(tx);
     pay(&db, &order, engine).await;
 }
 
-/// Rule 18: when an order starts pointing at a record, by becoming paid or by moving to a
+/// Rule 18: when an order starts pointing at a record, by becoming `unsafe` or by moving to a
 /// replacement record, that record is live and has its transfer.
 #[tokio::test]
 async fn an_order_starts_pointing_only_at_a_live_record_with_its_transfer() {
@@ -285,7 +285,7 @@ async fn an_order_starts_pointing_only_at_a_live_record_with_its_transfer() {
         ..NewPaymentRecord::paying(order, engine)
     };
 
-    // Becoming paid, from waiting and from expired.
+    // Becoming `unsafe`, from waiting and from expired.
     for from in [OrderStatus::Waiting, OrderStatus::Expired] {
         let (order, _) = order_in(&db, engine, from).await;
         for (record, dropped, refused_by) in [
@@ -303,7 +303,7 @@ async fn an_order_starts_pointing_only_at_a_live_record_with_its_transfer() {
             let mut tx = db.worker.begin().await.unwrap();
             let id = insert_record(&mut tx, &record, dropped).await;
             assert_eq!(
-                constraint(update_order(&mut *tx, order.id, "paid", Some(id)).await),
+                constraint(update_order(&mut *tx, order.id, "unsafe", Some(id)).await),
                 refused_by,
                 "{from:?}"
             );
@@ -311,8 +311,8 @@ async fn an_order_starts_pointing_only_at_a_live_record_with_its_transfer() {
         pay_from(&db, &order, engine).await;
     }
 
-    // Moving to a replacement record while paid.
-    let (order, first) = order_in(&db, engine, OrderStatus::Paid).await;
+    // Moving to a replacement record while `unsafe`.
+    let (order, first) = order_in(&db, engine, OrderStatus::Unsafe).await;
     for (record, dropped, refused_by) in [
         (
             NewPaymentRecord::paying(&order, engine),
@@ -328,14 +328,14 @@ async fn an_order_starts_pointing_only_at_a_live_record_with_its_transfer() {
         let mut tx = db.worker.begin().await.unwrap();
         let id = insert_record(&mut tx, &record, dropped).await;
         assert_eq!(
-            constraint(update_order(&mut *tx, order.id, "paid", Some(id)).await),
+            constraint(update_order(&mut *tx, order.id, "unsafe", Some(id)).await),
             refused_by
         );
     }
     let mut tx = db.worker.begin().await.unwrap();
-    mark_dropped(&mut tx, first.expect("a paid order has a record"), true).await;
+    mark_dropped(&mut tx, first.expect("an unsafe order has a record"), true).await;
     // The order still points at its dropped record, which it did not start pointing at now.
-    change_order(&mut tx, order.id, "record_dropped", "paid", first)
+    change_order(&mut tx, order.id, "record_dropped", "unsafe", first)
         .await
         .unwrap();
     let replacement =
@@ -344,7 +344,7 @@ async fn an_order_starts_pointing_only_at_a_live_record_with_its_transfer() {
         &mut tx,
         order.id,
         "record_restored",
-        "paid",
+        "unsafe",
         Some(replacement),
     )
     .await
@@ -371,13 +371,13 @@ async fn an_applied_record_without_its_transfer_pays_no_order() {
         .await
         .unwrap();
     assert_eq!(
-        constraint(update_order(&mut *tx, order.id, "paid", Some(held)).await),
+        constraint(update_order(&mut *tx, order.id, "unsafe", Some(held)).await),
         "orders_record_has_transfer"
     );
 }
 
-/// An order points only at a payment record that names the order's id, when it becomes paid and
-/// when it moves to a replacement record while paid.
+/// An order points only at a payment record that names the order's id, when it becomes `unsafe` and
+/// when it moves to a replacement record while `unsafe`.
 #[tokio::test]
 async fn an_order_points_only_at_a_record_that_names_it() {
     let db = TestDb::new().await;
@@ -390,18 +390,18 @@ async fn an_order_points_only_at_a_record_that_names_it() {
     let mut tx = db.worker.begin().await.unwrap();
     let other = insert_record(&mut tx, &names_another(&order), false).await;
     assert_eq!(
-        constraint(update_order(&mut *tx, order.id, "paid", Some(other)).await),
+        constraint(update_order(&mut *tx, order.id, "unsafe", Some(other)).await),
         "orders_record_names_order"
     );
     drop(tx);
     pay_from(&db, &order, engine).await;
 
-    let (order, first) = paid_order(&db, engine).await;
+    let (order, first) = unsafe_order(&db, engine).await;
     let mut tx = db.worker.begin().await.unwrap();
     mark_dropped(&mut tx, first, true).await;
     let other = insert_record(&mut tx, &names_another(&order), false).await;
     assert_eq!(
-        constraint(update_order(&mut *tx, order.id, "paid", Some(other)).await),
+        constraint(update_order(&mut *tx, order.id, "unsafe", Some(other)).await),
         "orders_record_names_order"
     );
 }
@@ -412,7 +412,7 @@ async fn an_order_points_only_at_a_record_that_names_it() {
 async fn two_orders_never_share_a_terms_digest() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
-    let (paid, _) = paid_order(&db, engine).await;
+    let (paid, _) = unsafe_order(&db, engine).await;
     for app in [paid.app, seed_bare_app(&db).await.id] {
         let payout: Db<alloy_primitives::Address> =
             sqlx::query_scalar("SELECT payout_wallet FROM apps WHERE id = $1")
@@ -435,11 +435,11 @@ async fn two_orders_never_share_a_terms_digest() {
     }
 }
 
-/// Moves `order` to paid with a fresh record that carries its terms.
+/// Moves `order` to `unsafe` with a fresh record that carries its terms.
 async fn pay_from(db: &TestDb, order: &NewOrder, engine: Engine) {
     let mut tx = db.worker.begin().await.unwrap();
     let record = insert_record(&mut tx, &NewPaymentRecord::paying(order, engine), false).await;
-    change_order(&mut tx, order.id, "status_change", "paid", Some(record))
+    change_order(&mut tx, order.id, "status_change", "unsafe", Some(record))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -500,7 +500,7 @@ async fn every_update_has_its_history_row_at_commit() {
     update_order(&mut *tx, order.id, "expired", None)
         .await
         .unwrap();
-    insert_history(&mut *tx, &expired(1, "paid", "expired"))
+    insert_history(&mut *tx, &expired(1, "unsafe", "expired"))
         .await
         .unwrap();
     insert_called_for_message(&mut *tx, order.id, 1)
@@ -524,7 +524,7 @@ async fn every_update_has_its_history_row_at_commit() {
             "order_history_current_sequence",
         ),
         (
-            expired(1, "expired", "paid"),
+            expired(1, "expired", "unsafe"),
             "order_history_current_status",
         ),
     ] {
@@ -648,7 +648,7 @@ async fn an_order_message_has_the_kind_its_history_row_calls_for() {
     );
     drop(tx);
     for (event, status, wrong_kind) in [
-        ("status_change", "expired", "paid"),
+        ("status_change", "expired", "unsafe"),
         ("record_dropped", "waiting", "reversed"),
         ("payment_held", "waiting", "duplicate_payment"),
     ] {
@@ -809,7 +809,7 @@ async fn the_message_each_history_row_calls_for_follows_the_grid() {
     // The reorg events, which the grid does not list, call for no message.
     for event in ["record_dropped", "record_restored"] {
         let called_for: Option<String> = sqlx::query_scalar(
-            "SELECT order_message_kind($1::order_history_event, 'paid', 'paid')::text",
+            "SELECT order_message_kind($1::order_history_event, 'unsafe', 'unsafe')::text",
         )
         .bind(event)
         .fetch_one(&db.worker)
@@ -821,7 +821,7 @@ async fn the_message_each_history_row_calls_for_follows_the_grid() {
 
 /// A history row has a sequence of at least 1: an order starts at sequence 0, and its first
 /// update writes row 1. An order never updated takes no row at sequence 0, such as a status
-/// change from paid to waiting, which would call for a `reversed` message.
+/// change from `unsafe` to waiting, which would call for a `reversed` message.
 #[tokio::test]
 async fn a_history_row_has_a_sequence_of_at_least_one() {
     let db = TestDb::new().await;
@@ -833,7 +833,7 @@ async fn a_history_row_has_a_sequence_of_at_least_one() {
         order: order.id,
         sequence: 0,
         event: "status_change",
-        old_status: "paid",
+        old_status: "unsafe",
         new_status: "waiting",
         payment_record_id: None,
         block_number: Some(CREATED_BLOCK),
@@ -853,10 +853,10 @@ async fn a_history_row_has_a_sequence_of_at_least_one() {
     tx.commit().await.unwrap();
 }
 
-/// A paid order and the record it points at.
-async fn paid_order(db: &TestDb, engine: Engine) -> (NewOrder, i64) {
-    let (order, record) = order_in(db, engine, OrderStatus::Paid).await;
-    (order, record.expect("a paid order has a record"))
+/// An `unsafe` order and the record it points at.
+async fn unsafe_order(db: &TestDb, engine: Engine) -> (NewOrder, i64) {
+    let (order, record) = order_in(db, engine, OrderStatus::Unsafe).await;
+    (order, record.expect("an unsafe order has a record"))
 }
 
 /// Commits a dropped record that no order points at, so a check that looks at the wrong record
@@ -867,49 +867,49 @@ async fn commit_unrelated_dropped_record(db: &TestDb, engine: Engine) {
     tx.commit().await.unwrap();
 }
 
-/// At commit no paid order points at a dropped payment record (docs/data-model.md, "Reorg
+/// At commit no `unsafe` order points at a dropped payment record (docs/data-model.md, "Reorg
 /// recovery" and "One transaction per block"): not after a drop alone, nor after a drop with its
-/// history row and the order still paid, nor when the order starts pointing at a live record
+/// history row and the order still `unsafe`, nor when the order starts pointing at a live record
 /// that the same transaction then drops.
 #[tokio::test]
-async fn no_paid_order_points_at_a_dropped_record_at_commit() {
+async fn no_unsafe_order_points_at_a_dropped_record_at_commit() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
-    let (order, record) = paid_order(&db, engine).await;
+    let (order, record) = unsafe_order(&db, engine).await;
 
     let mut tx = db.worker.begin().await.unwrap();
     mark_dropped(&mut tx, record, true).await;
-    assert_eq!(constraint(tx.commit().await), "orders_paid_record_live");
+    assert_eq!(constraint(tx.commit().await), "orders_unsafe_record_live");
 
     let mut tx = db.worker.begin().await.unwrap();
     mark_dropped(&mut tx, record, true).await;
-    change_order(&mut tx, order.id, "record_dropped", "paid", Some(record))
+    change_order(&mut tx, order.id, "record_dropped", "unsafe", Some(record))
         .await
         .unwrap();
-    assert_eq!(constraint(tx.commit().await), "orders_paid_record_live");
+    assert_eq!(constraint(tx.commit().await), "orders_unsafe_record_live");
 
     let waiting = waiting_order(&db, engine).await;
     let mut tx = db.worker.begin().await.unwrap();
     let paying = insert_record(&mut tx, &NewPaymentRecord::paying(&waiting, engine), false).await;
-    change_order(&mut tx, waiting.id, "status_change", "paid", Some(paying))
+    change_order(&mut tx, waiting.id, "status_change", "unsafe", Some(paying))
         .await
         .unwrap();
     mark_dropped(&mut tx, paying, true).await;
-    assert_eq!(constraint(tx.commit().await), "orders_paid_record_live");
+    assert_eq!(constraint(tx.commit().await), "orders_unsafe_record_live");
 }
 
-/// A reorg that drops a paid order's record commits when it moves the order back to waiting,
+/// A reorg that drops an `unsafe` order's record commits when it moves the order back to waiting,
 /// with its history row and `reversed` message, before or after the drop, or when it points the
 /// order at a live replacement record with the same payer and terms digest.
 #[tokio::test]
-async fn a_reorg_that_moves_the_paid_order_off_its_dropped_record_commits() {
+async fn a_reorg_that_moves_the_unsafe_order_off_its_dropped_record_commits() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
-    // A paid order the reorg leaves alone.
-    paid_order(&db, engine).await;
+    // An `unsafe` order the reorg leaves alone.
+    unsafe_order(&db, engine).await;
 
     for drop_first in [true, false] {
-        let (order, record) = paid_order(&db, engine).await;
+        let (order, record) = unsafe_order(&db, engine).await;
         let mut tx = db.worker.begin().await.unwrap();
         if drop_first {
             mark_dropped(&mut tx, record, true).await;
@@ -938,7 +938,7 @@ async fn a_reorg_that_moves_the_paid_order_off_its_dropped_record_commits() {
     let first = NewPaymentRecord::paying(&order, engine);
     let mut tx = db.worker.begin().await.unwrap();
     let first_id = insert_record(&mut tx, &first, false).await;
-    change_order(&mut tx, order.id, "status_change", "paid", Some(first_id))
+    change_order(&mut tx, order.id, "status_change", "unsafe", Some(first_id))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -954,7 +954,7 @@ async fn a_reorg_that_moves_the_paid_order_off_its_dropped_record_commits() {
         &mut tx,
         order.id,
         "record_dropped",
-        "paid",
+        "unsafe",
         Some(replacement_id),
     )
     .await
@@ -962,21 +962,21 @@ async fn a_reorg_that_moves_the_paid_order_off_its_dropped_record_commits() {
     tx.commit().await.unwrap();
 }
 
-/// A record dropped and restored in one transaction, while its paid order still points at it,
+/// A record dropped and restored in one transaction, while its `unsafe` order still points at it,
 /// commits: at commit the record is live.
 #[tokio::test]
-async fn a_record_restored_while_its_paid_order_points_at_it_commits() {
+async fn a_record_restored_while_its_unsafe_order_points_at_it_commits() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     commit_unrelated_dropped_record(&db, engine).await;
-    let (order, record) = paid_order(&db, engine).await;
+    let (order, record) = unsafe_order(&db, engine).await;
     let mut tx = db.worker.begin().await.unwrap();
     mark_dropped(&mut tx, record, true).await;
-    change_order(&mut tx, order.id, "record_dropped", "paid", Some(record))
+    change_order(&mut tx, order.id, "record_dropped", "unsafe", Some(record))
         .await
         .unwrap();
     mark_dropped(&mut tx, record, false).await;
-    change_order(&mut tx, order.id, "record_restored", "paid", Some(record))
+    change_order(&mut tx, order.id, "record_restored", "unsafe", Some(record))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -1010,16 +1010,16 @@ async fn a_finalized_order_whose_record_is_dropped_commits() {
     tx.commit().await.unwrap();
 }
 
-/// At commit, a paid order that went back to waiting left a dropped record: back to waiting from
-/// a live record is refused, with or without paid again on the same record in the same
+/// At commit, an `unsafe` order that went back to waiting left a dropped record: back to waiting
+/// from a live record is refused, with or without `unsafe` again on the same record in the same
 /// transaction, and so is a drop and a restore of the record around that pair. Another record
 /// dropped does not count.
 #[tokio::test]
-async fn a_paid_order_goes_back_to_waiting_only_from_a_dropped_record() {
+async fn an_unsafe_order_goes_back_to_waiting_only_from_a_dropped_record() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     commit_unrelated_dropped_record(&db, engine).await;
-    let (order, record) = paid_order(&db, engine).await;
+    let (order, record) = unsafe_order(&db, engine).await;
 
     let mut tx = db.worker.begin().await.unwrap();
     change_order(&mut tx, order.id, "status_change", "waiting", None)
@@ -1041,7 +1041,7 @@ async fn a_paid_order_goes_back_to_waiting_only_from_a_dropped_record() {
         if drop_and_restore {
             mark_dropped(&mut tx, record, false).await;
         }
-        change_order(&mut tx, order.id, "status_change", "paid", Some(record))
+        change_order(&mut tx, order.id, "status_change", "unsafe", Some(record))
             .await
             .unwrap();
         assert_eq!(
@@ -1053,16 +1053,16 @@ async fn a_paid_order_goes_back_to_waiting_only_from_a_dropped_record() {
 }
 
 /// A record dropped and later restored pays its order again: the reorg that drops it moves the
-/// order back to waiting, and a later one that restores it moves the order to paid on the same
-/// record, so the app gets paid, reversed, and paid.
+/// order back to waiting, and a later one that restores it moves the order to `unsafe` on the same
+/// record, so the app gets `unsafe`, reversed, and `unsafe`.
 #[tokio::test]
 async fn a_restored_record_pays_its_order_again() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
-    let (order, record) = paid_order(&db, engine).await;
+    let (order, record) = unsafe_order(&db, engine).await;
     let mut tx = db.worker.begin().await.unwrap();
     mark_dropped(&mut tx, record, true).await;
-    change_order(&mut tx, order.id, "record_dropped", "paid", Some(record))
+    change_order(&mut tx, order.id, "record_dropped", "unsafe", Some(record))
         .await
         .unwrap();
     change_order(&mut tx, order.id, "status_change", "waiting", None)
@@ -1074,7 +1074,7 @@ async fn a_restored_record_pays_its_order_again() {
     change_order(&mut tx, order.id, "record_restored", "waiting", None)
         .await
         .unwrap();
-    change_order(&mut tx, order.id, "status_change", "paid", Some(record))
+    change_order(&mut tx, order.id, "status_change", "unsafe", Some(record))
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -1084,10 +1084,10 @@ async fn a_restored_record_pays_its_order_again() {
             .fetch_all(&db.worker)
             .await
             .unwrap();
-    assert_eq!(kinds, ["paid", "reversed", "paid"]);
+    assert_eq!(kinds, ["unsafe", "reversed", "unsafe"]);
     assert_eq!(
         order_state(&db, order.id).await,
-        ("paid".to_owned(), Some(record))
+        ("unsafe".to_owned(), Some(record))
     );
 }
 
@@ -1176,9 +1176,9 @@ async fn is_dropped(db: &TestDb, record: i64) -> bool {
 
 /// A drop of a record and an order starting to point at it, at the same moment. The order's check
 /// locks the record until its transaction ends, so the second of the two sees the first once it
-/// has committed. The order first: the drop waits, and at commit is refused, because a paid order
-/// points at the record. The drop first: the order's update waits, and is refused, because the
-/// record is dropped.
+/// has committed. The order first: the drop waits, and at commit is refused, because an `unsafe`
+/// order points at the record. The drop first: the order's update waits, and is refused, because
+/// the record is dropped.
 #[tokio::test]
 async fn a_drop_and_a_payment_of_one_record_at_the_same_moment_do_not_both_commit() {
     let db = TestDb::new().await;
@@ -1187,9 +1187,15 @@ async fn a_drop_and_a_payment_of_one_record_at_the_same_moment_do_not_both_commi
     let order = waiting_order(&db, engine).await;
     let record = commit_record(&db, &NewPaymentRecord::paying(&order, engine)).await;
     let mut paying = db.worker.begin().await.unwrap();
-    change_order(&mut paying, order.id, "status_change", "paid", Some(record))
-        .await
-        .unwrap();
+    change_order(
+        &mut paying,
+        order.id,
+        "status_change",
+        "unsafe",
+        Some(record),
+    )
+    .await
+    .unwrap();
     let worker = db.worker.clone();
     let dropping = tokio::spawn(async move {
         let mut tx = worker.begin().await?;
@@ -1200,11 +1206,11 @@ async fn a_drop_and_a_payment_of_one_record_at_the_same_moment_do_not_both_commi
     paying.commit().await.unwrap();
     assert_eq!(
         constraint(dropping.await.unwrap()),
-        "orders_paid_record_live"
+        "orders_unsafe_record_live"
     );
     assert_eq!(
         order_state(&db, order.id).await,
-        ("paid".to_owned(), Some(record))
+        ("unsafe".to_owned(), Some(record))
     );
     assert!(!is_dropped(&db, record).await);
 
@@ -1216,7 +1222,7 @@ async fn a_drop_and_a_payment_of_one_record_at_the_same_moment_do_not_both_commi
     let id = order.id;
     let paying = tokio::spawn(async move {
         let mut tx = worker.begin().await?;
-        update_order(&mut *tx, id, "paid", Some(record)).await
+        update_order(&mut *tx, id, "unsafe", Some(record)).await
     });
     wait_until_blocked(&db, &paying).await;
     dropping.commit().await.unwrap();
@@ -1230,8 +1236,8 @@ async fn a_drop_and_a_payment_of_one_record_at_the_same_moment_do_not_both_commi
 
 /// A transaction at REPEATABLE READ or SERIALIZABLE reads with the one snapshot it took at its
 /// first statement, so after its drop of a record waited for an order update that locked the
-/// record, it would not see the paid order that update committed. Such a transaction is refused at
-/// commit when it leaves a record dropped. It may set applied_at, and a drop it clears again
+/// record, it would not see the `unsafe` order that update committed. Such a transaction is refused
+/// at commit when it leaves a record dropped. It may set applied_at, and a drop it clears again
 /// commits. At READ COMMITTED the drop commits.
 #[tokio::test]
 async fn a_record_drop_at_one_snapshot_per_transaction_is_refused() {
@@ -1270,7 +1276,7 @@ async fn a_record_drop_at_one_snapshot_per_transaction_is_refused() {
 async fn an_order_becomes_finalized_only_while_its_record_is_live() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
-    let (order, record) = paid_order(&db, engine).await;
+    let (order, record) = unsafe_order(&db, engine).await;
     let mut tx = db.worker.begin().await.unwrap();
     mark_dropped(&mut tx, record, true).await;
     assert_eq!(
@@ -1292,20 +1298,20 @@ async fn an_order_becomes_finalized_only_while_its_record_is_live() {
     tx.commit().await.unwrap();
 }
 
-/// The ways a worker transaction could try to commit a `paid` message.
+/// The ways a worker transaction could try to commit an `unsafe` message.
 #[derive(Clone, Copy, Debug)]
-enum PaidMessage {
+enum UnsafeMessage {
     /// The message alone.
     Alone,
-    /// A history row saying the order became paid, while the order stays waiting at sequence 0.
+    /// A history row saying the order became `unsafe`, while the order stays waiting at sequence 0.
     HistoryOnly,
-    /// The order paid with no payment record.
+    /// The order moved to `unsafe` with no payment record.
     NoRecord,
-    /// The order paid by a record whose terms digest is another order's.
+    /// The order moved to `unsafe` by a record whose terms digest is another order's.
     OtherTerms,
-    /// The order paid by a record with no matching transfer.
+    /// The order moved to `unsafe` by a record with no matching transfer.
     NoTransfer,
-    /// The order paid by a dropped record.
+    /// The order moved to `unsafe` by a dropped record.
     DroppedRecord,
     /// The message on a history row that calls for another message.
     OtherEvent,
@@ -1313,11 +1319,11 @@ enum PaidMessage {
     Matching,
 }
 
-async fn commit_paid_message(
+async fn commit_unsafe_message(
     db: &TestDb,
     order: &NewOrder,
     engine: Engine,
-    way: PaidMessage,
+    way: UnsafeMessage,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.worker.begin().await?;
     let history = |event: &'static str, new_status: &'static str, record: Option<i64>| NewHistory {
@@ -1332,37 +1338,41 @@ async fn commit_paid_message(
     };
     let paying = NewPaymentRecord::paying(order, engine);
     match way {
-        PaidMessage::Alone => {}
-        PaidMessage::HistoryOnly => {
+        UnsafeMessage::Alone => {}
+        UnsafeMessage::HistoryOnly => {
             let id = insert_payment_record(&mut *tx, &paying).await?;
-            insert_history(&mut *tx, &history("status_change", "paid", Some(id))).await?;
+            insert_history(&mut *tx, &history("status_change", "unsafe", Some(id))).await?;
         }
-        PaidMessage::NoRecord => {
-            update_order(&mut *tx, order.id, "paid", None).await?;
+        UnsafeMessage::NoRecord => {
+            update_order(&mut *tx, order.id, "unsafe", None).await?;
         }
-        PaidMessage::OtherTerms | PaidMessage::NoTransfer | PaidMessage::DroppedRecord => {
+        UnsafeMessage::OtherTerms | UnsafeMessage::NoTransfer | UnsafeMessage::DroppedRecord => {
             let record = match way {
-                PaidMessage::OtherTerms => NewPaymentRecord {
+                UnsafeMessage::OtherTerms => NewPaymentRecord {
                     terms_digest: unique_hash(),
                     ..paying
                 },
-                PaidMessage::NoTransfer => NewPaymentRecord {
+                UnsafeMessage::NoTransfer => NewPaymentRecord {
                     transfer_log_index: None,
                     ..paying
                 },
-                PaidMessage::DroppedRecord
-                | PaidMessage::Alone
-                | PaidMessage::HistoryOnly
-                | PaidMessage::NoRecord
-                | PaidMessage::OtherEvent
-                | PaidMessage::Matching => paying,
+                UnsafeMessage::DroppedRecord
+                | UnsafeMessage::Alone
+                | UnsafeMessage::HistoryOnly
+                | UnsafeMessage::NoRecord
+                | UnsafeMessage::OtherEvent
+                | UnsafeMessage::Matching => paying,
             };
-            let id =
-                insert_record(&mut tx, &record, matches!(way, PaidMessage::DroppedRecord)).await;
-            update_order(&mut *tx, order.id, "paid", Some(id)).await?;
-            insert_history(&mut *tx, &history("status_change", "paid", Some(id))).await?;
+            let id = insert_record(
+                &mut tx,
+                &record,
+                matches!(way, UnsafeMessage::DroppedRecord),
+            )
+            .await;
+            update_order(&mut *tx, order.id, "unsafe", Some(id)).await?;
+            insert_history(&mut *tx, &history("status_change", "unsafe", Some(id))).await?;
         }
-        PaidMessage::OtherEvent => {
+        UnsafeMessage::OtherEvent => {
             let id = insert_payment_record(
                 &mut *tx,
                 &NewPaymentRecord {
@@ -1374,53 +1384,53 @@ async fn commit_paid_message(
             update_order(&mut *tx, order.id, "waiting", None).await?;
             insert_history(&mut *tx, &history("payment_held", "waiting", Some(id))).await?;
         }
-        PaidMessage::Matching => {
+        UnsafeMessage::Matching => {
             let id = insert_payment_record(&mut *tx, &paying).await?;
-            update_order(&mut *tx, order.id, "paid", Some(id)).await?;
-            insert_history(&mut *tx, &history("status_change", "paid", Some(id))).await?;
+            update_order(&mut *tx, order.id, "unsafe", Some(id)).await?;
+            insert_history(&mut *tx, &history("status_change", "unsafe", Some(id))).await?;
         }
     }
-    insert_message(&mut *tx, order.app, "paid", Some(order.id), Some(1)).await?;
+    insert_message(&mut *tx, order.app, "unsafe", Some(order.id), Some(1)).await?;
     tx.commit().await
 }
 
-/// Rules 16 to 21 together: through the worker role, no `paid` message commits unless a payment
+/// Rules 16 to 21 together: through the worker role, no `unsafe` message commits unless a payment
 /// record with the order's exact terms digest and a transfer log index is stored, and the order
 /// points at it.
 #[tokio::test]
-async fn no_paid_message_commits_without_a_matching_payment_record() {
+async fn no_unsafe_message_commits_without_a_matching_payment_record() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let order = waiting_order(&db, engine).await;
     for (way, refused_by) in [
-        (PaidMessage::Alone, "messages_order_history_fkey"),
-        (PaidMessage::HistoryOnly, "order_history_current_sequence"),
-        (PaidMessage::NoRecord, "orders_paid_has_record"),
-        (PaidMessage::OtherTerms, "orders_payment_record_fkey"),
-        (PaidMessage::NoTransfer, "orders_record_has_transfer"),
-        (PaidMessage::DroppedRecord, "orders_record_live"),
-        (PaidMessage::OtherEvent, "messages_order_history_fkey"),
+        (UnsafeMessage::Alone, "messages_order_history_fkey"),
+        (UnsafeMessage::HistoryOnly, "order_history_current_sequence"),
+        (UnsafeMessage::NoRecord, "orders_unsafe_has_record"),
+        (UnsafeMessage::OtherTerms, "orders_payment_record_fkey"),
+        (UnsafeMessage::NoTransfer, "orders_record_has_transfer"),
+        (UnsafeMessage::DroppedRecord, "orders_record_live"),
+        (UnsafeMessage::OtherEvent, "messages_order_history_fkey"),
     ] {
         assert_eq!(
-            constraint(commit_paid_message(&db, &order, engine, way).await),
+            constraint(commit_unsafe_message(&db, &order, engine, way).await),
             refused_by,
             "{way:?}"
         );
     }
-    let paid_messages = || async {
+    let unsafe_messages = || async {
         sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM messages WHERE order_id = $1 AND kind = 'paid'",
+            "SELECT count(*) FROM messages WHERE order_id = $1 AND kind = 'unsafe'",
         )
         .bind(Db(order.id))
         .fetch_one(&db.worker)
         .await
         .unwrap()
     };
-    assert_eq!(paid_messages().await, 0);
-    commit_paid_message(&db, &order, engine, PaidMessage::Matching)
+    assert_eq!(unsafe_messages().await, 0);
+    commit_unsafe_message(&db, &order, engine, UnsafeMessage::Matching)
         .await
         .unwrap();
-    assert_eq!(paid_messages().await, 1);
+    assert_eq!(unsafe_messages().await, 1);
     let matched: (bool, bool) = sqlx::query_as(
         "SELECT r.terms_digest = o.terms_digest, r.transfer_log_index IS NOT NULL \
          FROM orders o JOIN payment_records r ON r.id = o.payment_record_id WHERE o.id = $1",

@@ -10,7 +10,7 @@ use crate::alert::Alert;
 use crate::facts::BlockFacts;
 use crate::orders;
 use crate::payments::PaymentFact;
-use crate::store::{self, CheckoutRow, PaidOrder, RecordRow};
+use crate::store::{self, CheckoutRow, RecordRow, UnsafeOrder};
 use crate::write::Fact;
 
 /// Fact d: applies each record of `records`, a live record of an order's own checkout contract
@@ -88,22 +88,22 @@ pub(crate) async fn expire(
 }
 
 /// Fact e: applies finality to each order of `finalized`, whose payment record's block both
-/// providers return at its number at or below the lower `finalized` number. A paid order that
+/// providers return at its number at or below the lower `finalized` number. An `unsafe` order that
 /// points at another record since it was read is left for a later poll.
 pub(crate) async fn finalize(
     tx: &mut Transaction<'_, Postgres>,
     chain: ChainId,
-    finalized: &[PaidOrder],
+    finalized: &[UnsafeOrder],
     alerts: &mut Vec<Alert>,
 ) -> Result<(), sqlx::Error> {
-    for paid in finalized {
-        let Some(order) = store::order_locked(tx, paid.order).await? else {
+    for read in finalized {
+        let Some(order) = store::order_locked(tx, read.order).await? else {
             continue;
         };
-        if order.status == OrderStatus::Paid && order.payment_record_id != Some(paid.record) {
+        if order.status == OrderStatus::Unsafe && order.payment_record_id != Some(read.record) {
             continue;
         }
-        let record = store::record(tx, paid.record).await?;
+        let record = store::record(tx, read.record).await?;
         let fact = Fact::Payment(&PaymentFact::Finalized, &record);
         orders::apply(tx, chain, &order, fact, alerts).await?;
     }
