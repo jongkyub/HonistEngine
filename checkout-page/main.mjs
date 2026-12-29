@@ -246,9 +246,6 @@ async function load() {
   }
   view.appName.textContent = order.appName;
   view.amount.textContent = decimalText(order.amount, order.decimals);
-  if (order.kind === "send") {
-    showRow("receiver", checksummed(order.receiver));
-  }
   if (order.status !== "waiting") {
     show(order.status);
     return;

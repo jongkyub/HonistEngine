@@ -20,11 +20,11 @@ pub const DEFAULT_PAGE_LIFETIME: Duration = Duration::from_secs(15 * 60);
 /// The shortest a page may wait for its proof: a page's times are whole seconds.
 pub const MIN_PAGE_LIFETIME: Duration = Duration::from_secs(1);
 /// The longest a page may wait for its proof. Whoever holds the page's address can choose the
-/// app's payout wallet, or a user's linked wallet, until the page is used or expires.
+/// app's payout wallet until the page is used or expires.
 pub const MAX_PAGE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How long a payout page or a link page waits for its proof: from `MIN_PAGE_LIFETIME` to
-/// `MAX_PAGE_LIFETIME`, both included.
+/// How long a payout page waits for its proof: from `MIN_PAGE_LIFETIME` to `MAX_PAGE_LIFETIME`,
+/// both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageLifetime {
     seconds: i64,

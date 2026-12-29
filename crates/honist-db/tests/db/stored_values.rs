@@ -8,10 +8,9 @@ use honist_db::Db;
 use sqlx::AssertSqlSafe;
 
 use crate::support::{
-    CHAIN, Engine, NOT_NULL_VIOLATION, NewOrder, NewPaymentRecord, RECEIVING_USER, TestDb,
-    constraint, insert_app, insert_contract, insert_message, insert_order, insert_payment_record,
-    insert_token, insert_wallet_link, new_app_id, seed_bare_app, seed_engine, sqlstate,
-    unique_address, unique_hash,
+    CHAIN, Engine, NOT_NULL_VIOLATION, NewOrder, NewPaymentRecord, TestDb, constraint, insert_app,
+    insert_contract, insert_order, insert_payment_record, insert_token, new_app_id, seed_app,
+    seed_bare_app, seed_engine, sqlstate, unique_address, unique_hash,
 };
 
 /// 2^64, one above the largest uint64.
@@ -112,9 +111,9 @@ async fn an_order_holds_every_uint64_deadline() {
     let order = NewOrder::purchase(app, engine);
     let mut tx = db.http.begin(app.id).await.unwrap();
     let too_late = sqlx::query(
-        "INSERT INTO orders (id, app_id, kind, user_id, receiver, token_id, amount, deadline, \
+        "INSERT INTO orders (id, app_id, user_id, receiver, token_id, amount, deadline, \
              checkout_contract_id, terms_digest, signature, request_id, request_hash, created_block) \
-         VALUES ($1, $2, 'purchase', 'user-1', $3, $4, 1, $5::numeric, $6, $7, '\\x00', 'r', $7, 1)",
+         VALUES ($1, $2, 'user-1', $3, $4, 1, $5::numeric, $6, $7, '\\x00', 'r', $7, 1)",
     )
     .bind(Db(order.id))
     .bind(Db(app.id))
@@ -128,9 +127,8 @@ async fn an_order_holds_every_uint64_deadline() {
     assert_eq!(constraint(too_late), "uint64_range");
 }
 
-/// Rule 11: every address the engine writes from its own choice or a user's proof is refused as
-/// zero: a payout wallet, a wallet link, a token, a checkout contract and its signer, and an
-/// order's receiver.
+/// Rule 11: every address the engine writes from its own choice or a wallet's proof is refused as
+/// zero: a payout wallet, a token, a checkout contract and its signer, and an order's receiver.
 #[tokio::test]
 async fn zero_is_refused_where_the_engine_chooses_the_address() {
     let db = TestDb::new().await;
@@ -143,13 +141,6 @@ async fn zero_is_refused_where_the_engine_chooses_the_address() {
         "nonzero_address_check",
         "payout wallet"
     );
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    assert_eq!(
-        constraint(insert_wallet_link(&mut *tx, app.id, RECEIVING_USER, zero).await),
-        "nonzero_address_check",
-        "wallet link"
-    );
-    drop(tx);
     assert_eq!(
         constraint(insert_token(&db.worker, CHAIN, zero).await),
         "nonzero_address_check",
@@ -188,11 +179,6 @@ async fn zero_is_refused_where_the_engine_chooses_the_address() {
     insert_app(&db.worker, new_app_id(), unique_hash(), one)
         .await
         .unwrap();
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    insert_wallet_link(&mut *tx, app.id, RECEIVING_USER, one)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
     insert_token(&db.worker, CHAIN, unique_address())
         .await
         .unwrap();
@@ -211,7 +197,6 @@ async fn zero_is_refused_where_the_engine_chooses_the_address() {
 async fn counts_are_never_negative_and_decimals_fit_a_uint8() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
-    let app = seed_bare_app(&db).await;
     let negative_log = NewPaymentRecord {
         log_index: -1,
         transfer_log_index: None,
@@ -250,12 +235,10 @@ async fn counts_are_never_negative_and_decimals_fit_a_uint8() {
         insert_token_sql("0", decimals).await.unwrap();
     }
 
-    insert_message(&db.worker, app.id, "wallet_linked", None, None)
-        .await
-        .unwrap();
+    let app = seed_app(&db, engine).await.app;
     let set_attempts = |attempts: i32| {
         sqlx::query("UPDATE messages SET attempts = $2 WHERE app_id = $1")
-            .bind(Db(app.id))
+            .bind(Db(app))
             .bind(attempts)
             .execute(&db.worker)
     };

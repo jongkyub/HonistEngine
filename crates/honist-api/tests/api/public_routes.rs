@@ -17,30 +17,16 @@ const PUBLIC_PLACES: usize = 16;
 /// The `Retry-After` of the refusal, in seconds.
 const RETRY_AFTER_SECONDS: &str = "1";
 
-/// The six public routes, each as a method and a path, with a body for a post: the order and the
-/// receiver check of `order` for the checkout page, and the message and the proof of the link
-/// pages and of the payout pages. A body names no page that exists: a request that got past the
-/// limit would answer that no such page exists.
+/// The four public routes, each as a method and a path, with a body for a post: the order and the
+/// receiver check of `order` for the checkout page, and the message and the proof of the payout
+/// pages. A body names no page that exists: a request that got past the limit would answer that
+/// no such page exists.
 fn public_routes(app: &TestApp, order: &str) -> Vec<(reqwest::Method, String, Option<Value>)> {
-    let app_id = app.id.as_uuid().to_string();
     let address = "0x00000000000000000000000000000000000000aa";
     let signature = format!("0x{}", "11".repeat(65));
     vec![
         (reqwest::Method::GET, order_path(app.id, order), None),
         (reqwest::Method::GET, receiver_path(app.id, order), None),
-        (
-            reqwest::Method::POST,
-            "/v1/link-page/message".to_owned(),
-            Some(json!({"app_id": app_id, "page": "hl_none", "address": address})),
-        ),
-        (
-            reqwest::Method::POST,
-            "/v1/link-page/proof".to_owned(),
-            Some(
-                json!({"app_id": app_id, "page": "hl_none", "address": address,
-                        "signature": signature}),
-            ),
-        ),
         (
             reqwest::Method::POST,
             "/v1/payout-page/message".to_owned(),
@@ -152,8 +138,6 @@ async fn a_public_request_past_the_last_place_is_refused_at_once_until_a_place_f
                 .nth(2)
                 .expect("the checkout page's base path")
         ),
-        "/v1/link-page".to_owned(),
-        "/v1/link-page/files/link.css".to_owned(),
         "/v1/payout-page".to_owned(),
     ] {
         let reply = api.send(api.get_request(&path)).await;

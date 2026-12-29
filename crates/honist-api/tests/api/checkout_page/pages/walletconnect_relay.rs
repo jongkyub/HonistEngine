@@ -1,14 +1,13 @@
-//! WalletConnect on the checkout page and the link page with WalletConnect's real file, on anvil
-//! with the real checkout contract. The browser reaches `wss://relay.walletconnect.org` at the
-//! relay stand-in on 127.0.0.1 (`relay`), and a second page plays the phone wallet
-//! (`WALLET_DOCUMENT`), with the test wallet at its `window.ethereum`. A server of the test's own on
-//! 127.0.0.1 serves the phone's page and the same file: Chrome takes the stand-in's certificate
-//! only for a page from a real server, not for one the test answers in the browser. The phone
-//! pairs with the `wc:` address the page shows, approves, and hands each session request to the
-//! test wallet.
+//! WalletConnect on the checkout page with WalletConnect's real file, on anvil with the real
+//! checkout contract. The browser reaches `wss://relay.walletconnect.org` at the relay stand-in on
+//! 127.0.0.1 (`relay`), and a second page plays the phone wallet (`WALLET_DOCUMENT`), with the test
+//! wallet at its `window.ethereum`. A server of the test's own on 127.0.0.1 serves the phone's page
+//! and the same file: Chrome takes the stand-in's certificate only for a page from a real server,
+//! not for one the test answers in the browser. The phone pairs with the `wc:` address the page
+//! shows, approves, and hands each session request to the test wallet.
 //!
-//! The tests run only when `HONIST_TEST_WALLETCONNECT_FILE` names the file (`just walletconnect`),
-//! since the repository holds no byte of it. Each page passes `real_file_checks`: no policy
+//! The test runs only when `HONIST_TEST_WALLETCONNECT_FILE` names the file (`just walletconnect`),
+//! since the repository holds no byte of it. The page passes `real_file_checks`: no policy
 //! refused anything (Trusted Types included), no script threw, the page asked for no address
 //! outside 127.0.0.1 but the relay and the verify frame, and the relay saw the test's project ID.
 
@@ -19,20 +18,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use alloy_primitives::{Address, hex};
 use serde_json::{Value, json};
 use url::Url;
 
 use super::super::browser::WAIT_TIMEOUT;
 use super::super::relay::{Connection, WALLET_DOCUMENT, WALLETCONNECT_FILE_VAR, relay};
-use super::walletconnect::{
-    LINK_BASE_ACCOUNT_BUTTON, LINK_SIGNER, LINK_STATUS, LINK_WALLETCONNECT_BUTTON, PAIRING,
-    WALLETCONNECT_CLICK, WALLETCONNECT_FILE, confirm_phone_address, origin_of,
-};
+use super::walletconnect::{PAIRING, WALLETCONNECT_CLICK, WALLETCONNECT_FILE, origin_of};
 use super::*;
-use crate::anvil::Anvil;
-use crate::chain::SLOTS_IN_AN_EPOCH;
-use crate::link_pages::{USER, open as open_link_page, wallet_link};
 
 /// Where the phone's server serves the phone's page and the file.
 const PHONE_PATH: &str = "/phone";
@@ -82,17 +74,6 @@ fn connections_from(origin: &str) -> Vec<Connection> {
         .connections()
         .into_iter()
         .filter(|connection| connection.origin.as_deref() == Some(origin))
-        .collect()
-}
-
-/// The text of every frame the relay read or sent over `connections`.
-fn frames_over(connections: &[Connection]) -> Vec<String> {
-    let ids: Vec<u64> = connections.iter().map(|connection| connection.id).collect();
-    relay()
-        .frames()
-        .into_iter()
-        .filter(|frame| ids.contains(&frame.connection))
-        .map(|frame| frame.text)
         .collect()
 }
 
@@ -410,109 +391,5 @@ async fn a_phone_wallet_pays_by_one_batch_with_the_real_file() {
     real_file_checks(&checkout.page, &origin, &phone);
     phone.close().await;
     let Checkout { page, .. } = checkout;
-    page.close().await;
-}
-
-/// The link page links the wallet a phone signs with through WalletConnect's real file and the
-/// relay. No address the page or its frame asked for, no relay connection's query, and no frame
-/// over the relay carries the page token; the session ends once the proof is done.
-#[tokio::test]
-#[ignore = "needs the real file: HONIST_TEST_WALLETCONNECT_FILE (run `just walletconnect`)"]
-async fn the_link_page_links_the_wallet_a_phone_signs_with_the_real_file() {
-    let api = TestApi::with_page(PageSettings {
-        walletconnect: Some(walletconnect(real_file())),
-        ..PageSettings::default()
-    })
-    .await;
-    let app = api.create_app().await;
-    let link = open_link_page(&api, &app, USER).await;
-    let anvil = Anvil::start(CHAIN.get(), SLOTS_IN_AN_EPOCH).await;
-    let signer: Address = anvil.accounts().await[LINK_SIGNER];
-    let wallet = Arc::new(TestWallet::new(&anvil, signer, Behavior::default()));
-    let page = Page::open(Arc::clone(&wallet), &[], false).await;
-    page.refuse_outside().await;
-    page.report_violations().await;
-    page.goto_page(&link.url, "link").await;
-    let (address, token) = link.url.split_once('#').expect("a fragment");
-    let buttons = page
-        .value_within(
-            "document.querySelector('#wallets button') === null ? null \
-             : [...document.querySelectorAll('#wallets button')].map((button) => button.textContent)",
-            WAIT_TIMEOUT,
-        )
-        .await;
-    assert_eq!(
-        buttons,
-        json!([LINK_BASE_ACCOUNT_BUTTON, LINK_WALLETCONNECT_BUTTON])
-    );
-    assert_eq!(
-        page.eval("location.href").await,
-        json!(address),
-        "the token left the address"
-    );
-    assert_eq!(page.requests_to(WALLETCONNECT_FILE), 0);
-
-    page.click(WALLETCONNECT_CLICK).await;
-    let uri = page
-        .value_within(
-            "document.querySelector('#pairing a')?.getAttribute('href') ?? null",
-            WAIT_TIMEOUT,
-        )
-        .await;
-    let uri = uri.as_str().expect("the wc: address");
-    assert!(uri.starts_with("wc:"), "{uri}");
-    let origin = origin_of(&api);
-    let phone = Phone::open(Arc::clone(&wallet)).await;
-    phone.pair(uri).await;
-    confirm_phone_address(&page, signer).await;
-    let status = page.value_within(LINK_STATUS, WAIT_TIMEOUT).await;
-    assert_eq!(
-        status,
-        json!(format!(
-            "Done: {} is linked to your account. You can close this page.",
-            signer.to_checksum(None)
-        ))
-    );
-    assert_eq!(
-        wallet_link(&api, app.id, USER)
-            .await
-            .map(|(linked, _)| linked),
-        Some(signer)
-    );
-    let message = page.text("#message").await;
-    let message = message.as_str().expect("the message shown");
-    let request = |method: &str, params: Value| Request {
-        wallet: WALLETCONNECT_WALLET.to_owned(),
-        method: method.to_owned(),
-        params,
-    };
-    assert_eq!(
-        wallet.requests(),
-        vec![
-            request("eth_requestAccounts", json!([])),
-            request(
-                "personal_sign",
-                json!([hex::encode_prefixed(message), format!("{signer:#x}")])
-            ),
-        ]
-    );
-    assert_eq!(phone.requested().await, ["personal_sign"]);
-    phone.session_ended().await;
-    let mut connections = connections_from(&origin);
-    connections.extend(phone.connections());
-    let mut carried: Vec<String> = page.requests();
-    carried.extend(page.outside());
-    carried.extend(page.sockets());
-    carried.extend(
-        connections
-            .iter()
-            .map(|connection| connection.query.clone()),
-    );
-    carried.extend(frames_over(&connections));
-    for text in carried {
-        assert!(!text.contains(token), "the page token went out: {text}");
-    }
-    real_file_checks(&page, &origin, &phone);
-    phone.close().await;
     page.close().await;
 }

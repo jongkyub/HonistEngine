@@ -104,9 +104,8 @@ const fn reason_label(reason: ExpiryReason) -> &'static str {
 
 /// The order snapshot: what the order is after the change the message reports.
 fn snapshot(order: &OrderRow, status: OrderStatus, sequence: i64) -> Value {
-    let mut snapshot = json!({
+    json!({
         "id": order.id.as_uuid().to_string(),
-        "kind": order.kind,
         "user_id": order.user_id,
         "token": {
             "chain_id": order.token_chain.get(),
@@ -118,9 +117,5 @@ fn snapshot(order: &OrderRow, status: OrderStatus, sequence: i64) -> Value {
         "status": status_to_db(status),
         "request_id": order.request_id,
         "sequence": sequence,
-    });
-    if let (Some(receiving), Some(fields)) = (&order.receiving_user_id, snapshot.as_object_mut()) {
-        fields.insert("receiving_user_id".to_owned(), json!(receiving));
-    }
-    snapshot
+    })
 }

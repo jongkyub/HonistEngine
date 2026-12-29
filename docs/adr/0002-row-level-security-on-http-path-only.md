@@ -2,7 +2,7 @@
 
 Korean version: [0002-row-level-security-on-http-path-only.ko.md](0002-row-level-security-on-http-path-only.ko.md)
 
-Every app-owned row (wallet links, link pages, orders, order history, and messages) carries its app, app-owned rows reference each other through composite `(app_id, id)` foreign keys, and every repository call takes the caller's app. On top of that, all HTTP traffic uses a database role under forced row-level security, with the app set per transaction, so a missing filter in a request handler cannot leak another app's rows. The chain indexer and the message dispatcher use a separate role that bypasses row-level security, because matching payments to orders and delivering messages work across all apps.
+Every app-owned row (orders, order history, and messages) carries its app, app-owned rows reference each other through composite `(app_id, id)` foreign keys, and every repository call takes the caller's app. On top of that, all HTTP traffic uses a database role under forced row-level security, with the app set per transaction, so a missing filter in a request handler cannot leak another app's rows. The chain indexer and the message dispatcher use a separate role that bypasses row-level security, because matching payments to orders and delivering messages work across all apps.
 
 Tokens, checkout contracts, payment records, and block fingerprints belong to no app. The HTTP role may read tokens and checkout contracts, because the checkout page needs the token and the contract address. Of the block fingerprints it may read only each block's chain, number, and time, because order creation counts the deadline from the time of the newest stored block. It may not read payment records. Payment records hold every app's payers, which is why the payer is copied onto the order.
 
@@ -18,7 +18,7 @@ Neither the HTTP role nor the worker role can create anything in the database: n
 ## Consequences
 
 - Three database roles: the owner (migrations), the HTTP role, and the worker role.
-- Public pages (checkout, wallet linking) carry the app id in their URL so they also run under row-level security.
+- The checkout page carries the app id in its URL, so its routes also run under row-level security.
 - An app reads its payer from the order, never from the payment records.
 - An API key carries its app id, because the HTTP role cannot find an app by key hash across apps.
 - The owner role owns the database itself and not only its tables, because the migration revokes a right that belongs to the database.

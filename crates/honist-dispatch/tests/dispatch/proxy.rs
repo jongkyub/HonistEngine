@@ -11,7 +11,7 @@ use crate::support::{
     Behavior, Receiver, TestDb, TestKey, add_app, add_message, dispatcher_on, refusing_url, verify,
 };
 
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 
 /// The test the child process runs, by its full name in this binary.
 const CHILD_TEST: &str = "proxy::one_poll_in_this_process";

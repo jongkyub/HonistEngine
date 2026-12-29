@@ -19,13 +19,13 @@ The app's backend that creates orders, receives messages, and delivers what the 
 _Avoid_: client, backend, game server
 
 **User** (유저):
-A person who pays from their own wallet, or receives a send, inside an app. Never the developer or the operator.
+A person who pays from their own wallet inside an app. Never the developer or the operator.
 _Avoid_: player, customer, buyer
 
 ## Apps, users, and tokens
 
 **App** (앱):
-One tenant of a deployment, such as a game or a photo app. Wallet links, link pages, orders, order history, and messages each belong to exactly one app. Tokens, checkout contracts, payment records, and block fingerprints belong to no app.
+One tenant of a deployment, such as a game or a photo app. Orders, order history, and messages each belong to exactly one app. Tokens, checkout contracts, payment records, and block fingerprints belong to no app.
 _Avoid_: tenant, game, project
 
 **User id** (유저 ID):
@@ -37,29 +37,17 @@ An accepted ERC-20, identified by its chain and contract address.
 _Avoid_: currency, coin
 
 **Payout wallet** (payout 지갑):
-The developer's wallet that receives purchase payments.
+The developer's wallet that receives the app's payments.
 _Avoid_: 정산 지갑, merchant wallet, treasury
 
 ## Orders
 
 **Order** (order):
-A signed request for exactly one payment through the checkout contract; either a purchase or a send.
+A signed request for exactly one payment through the checkout contract, for an exact amount stated by the app server, to the app's payout wallet.
 _Avoid_: 주문, invoice, charge, payment intent, transfer intent
 
-**Purchase** (구매):
-An order for an exact amount stated by the app server, paid to the payout wallet.
-_Avoid_: buy, sale
-
-**Send** (송금):
-An order in which one user pays another user's linked wallet.
-_Avoid_: transfer, tip, P2P payment
-
-**Receiving user** (받는 유저):
-The user whose linked wallet is the receiver of a send.
-_Avoid_: recipient, payee
-
 **Receiver** (receiver 주소):
-The address an order pays.
+The address an order pays: the app's payout wallet when the order was created.
 _Avoid_: 수령 주소, recipient, destination
 
 **Payer** (payer):
@@ -96,20 +84,8 @@ _Avoid_: order events, audit log
 
 ## Wallets
 
-**Wallet link** (지갑 연결):
-A user's proven ownership of one wallet within an app. A user has at most one.
-_Avoid_: wallet binding, connected account
-
-**Link page** (연결 페이지):
-The engine-hosted page where a user signs a link challenge. It works for one app and one user id, works once, and expires, 15 minutes after it is issued by default.
-_Avoid_: link URL, connect page
-
-**Link challenge** (link challenge):
-The one-time text a user signs to create a wallet link.
-_Avoid_: message, sign-in message
-
 **Base Account** (Base Account):
-Coinbase's passkey wallet, which a user confirms in its own window at `https://keys.coinbase.com`. The checkout page and the link page offer it next to the wallets in the browser, and load its pinned file only when the user picks it.
+Coinbase's passkey wallet, which a user confirms in its own window at `https://keys.coinbase.com`. The checkout page offers it next to the wallets in the browser, and loads its pinned file only when the user picks it.
 _Avoid_: Base Pay, passkey wallet
 
 **Pinned file** (pinned 파일):
@@ -161,7 +137,7 @@ _Avoid_: block header
 ## Messages
 
 **Message** (메시지):
-A signed notification from the engine to an app server. The six order messages are `unsafe`, `finalized`, `reversed`, `expired`, `duplicate_payment`, and `payment_held`. The one wallet message is `wallet_linked`.
+A signed notification from the engine to an app server. The six messages are `unsafe`, `finalized`, `reversed`, `expired`, `duplicate_payment`, and `payment_held`.
 _Avoid_: webhook event, notification, 발신 메시지
 
 **Event id** (이벤트 ID):

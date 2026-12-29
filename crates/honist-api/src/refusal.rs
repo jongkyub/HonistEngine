@@ -53,7 +53,7 @@ pub enum Refusal {
     SigningKeyRotated,
     SignerFailed,
     /// No payout page has this token, or its page was used, expired, or took its
-    /// `MAX_PROOF_ATTEMPTS` proofs (`page_gone`). Every case gets the same reply.
+    /// `MAX_PROOF_ATTEMPTS` proofs. Every case gets the same reply.
     PageUnavailable,
     /// The signature does not prove that the wallet signed the page's message.
     WalletNotProven,
@@ -62,19 +62,6 @@ pub enum Refusal {
     ProvidersUnavailable,
     /// The proven wallet is a checkout contract or a token contract.
     PayoutWalletRefused,
-    /// A send's receiving user has no wallet link in the app.
-    NoWalletLink,
-    /// The receiving user's wallet link changed after the send's terms were read, so the
-    /// database refused terms that pay the old wallet. The same request sent again pays the new
-    /// one.
-    WalletLinkChanged,
-    /// A send's receiving user is its paying user.
-    SendToSelf,
-    /// No link page of the named app has this token, or its page was used, expired, or took its
-    /// `MAX_PROOF_ATTEMPTS` proofs (`page_gone`). Every case gets the same reply.
-    LinkPageUnavailable,
-    /// The wallet proven on a link page is a checkout contract or a token contract.
-    LinkedWalletRefused,
     /// Every place of the public routes is taken (`public::MAX_PUBLIC_REQUESTS`). The reply
     /// carries `Retry-After`.
     PublicRoutesBusy,
@@ -208,7 +195,11 @@ impl Refusal {
             Self::PageUnavailable => (
                 StatusCode::NOT_FOUND,
                 "page_unavailable",
-                page_gone("the operator").into(),
+                format!(
+                    "this page does not exist, was used, expired, or took its \
+                     {MAX_PROOF_ATTEMPTS} proofs; ask the operator for a new one"
+                )
+                .into(),
             ),
             Self::WalletNotProven => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -226,33 +217,6 @@ impl Refusal {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "payout_wallet_refused",
                 "a checkout contract or a token contract cannot be a payout wallet".into(),
-            ),
-            Self::NoWalletLink => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "no_wallet_link",
-                "the receiving user has linked no wallet in this app".into(),
-            ),
-            Self::WalletLinkChanged => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "wallet_link_changed",
-                "the receiving user's linked wallet changed while the order was created; send the \
-                 request again with the same request id"
-                    .into(),
-            ),
-            Self::SendToSelf => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "send_to_self",
-                "a user cannot send to themselves".into(),
-            ),
-            Self::LinkPageUnavailable => (
-                StatusCode::NOT_FOUND,
-                "page_unavailable",
-                page_gone("the app").into(),
-            ),
-            Self::LinkedWalletRefused => (
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "wallet_refused",
-                "a checkout contract or a token contract cannot be linked to a user".into(),
             ),
             Self::PublicRoutesBusy => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -292,14 +256,4 @@ impl From<sqlx::Error> for Refusal {
     fn from(error: sqlx::Error) -> Self {
         internal("database error", &error)
     }
-}
-
-/// The message of the one refusal a payout page and a link page give for every page a proof
-/// cannot use: none with the token, one used, one expired, or one that took its proofs. `ask`
-/// names who opens a new page.
-fn page_gone(ask: &str) -> String {
-    format!(
-        "this page does not exist, was used, expired, or took its {MAX_PROOF_ATTEMPTS} proofs; \
-         ask {ask} for a new one"
-    )
 }

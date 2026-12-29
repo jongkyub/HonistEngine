@@ -96,7 +96,7 @@ impl Amount {
 #[error("the zero address is not allowed here")]
 pub struct ZeroAddress;
 
-/// A wallet that receives an order's money: a payout wallet or a receiving user's linked wallet.
+/// A wallet that receives an order's money: the app's payout wallet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WalletAddress(Address);
 

@@ -1,65 +1,28 @@
 //! The whole HTTP API in the binary: every route answers, and every setting of the API's state
 //! reaches the route that uses it: the public origin, the checkout page's base address derived
-//! from it, the checkout page's node, the pay cutoff, the link page lifetime, and the wallet
-//! proof's two providers.
+//! from it, the checkout page's node, the pay cutoff, and the wallet proof's two providers.
 
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
+use crate::app::{PAYOUT_PAGE, payout_change, post, text};
 use crate::support::hook::Hook;
 use crate::support::proxy::Behavior;
 use crate::support::{CHECKOUT_PAGE_BASE, Deployment, PUBLIC_ORIGIN, post_order};
 
 const SIGNED: u16 = 201;
-/// A link page lifetime and a pay cutoff other than their defaults.
-const LINK_PAGE_TTL_SECONDS: i64 = 120;
+/// A pay cutoff other than its default.
 const PAY_CUTOFF_SECONDS: &str = "30";
 /// The code of a JSON-RPC error answer of a provider that failed, which is no revert.
 const PROVIDER_FAULT_CODE: i64 = -32000;
 /// The length of a signature that no key makes, so the proof asks the wallet's contract.
 const NOT_A_KEY_SIGNATURE_BYTES: usize = 66;
 
-fn text<'a>(object: &'a Value, name: &str) -> &'a str {
-    object[name]
-        .as_str()
-        .unwrap_or_else(|| panic!("no {name} in {object}"))
-}
-
-/// The page token, the part of a page address after `#`.
-fn token(page_address: &str) -> &str {
-    page_address.split_once('#').expect("a #").1
-}
-
-async fn post(address: &str, path: &str, body: &Value) -> (u16, Value) {
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}{path}"))
-        .json(body)
-        .send()
-        .await
-        .expect("request");
-    let status = response.status().as_u16();
-    (status, response.json().await.unwrap_or(Value::Null))
-}
-
-/// Opens a link page for `user` with `api_key` and returns its address.
-async fn open_link_page(address: &str, api_key: &str, user: &str) -> String {
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/users/{user}/link-page"))
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(response.status().as_u16(), 201);
-    let opened: Value = response.json().await.expect("reply");
-    text(&opened, "url").to_owned()
-}
-
 #[tokio::test]
 async fn every_setting_of_the_api_reaches_its_route() {
     let mut deployment = Deployment::new().await;
-    deployment.set("LINK_PAGE_TTL", &LINK_PAGE_TTL_SECONDS.to_string());
     deployment.set("PAY_CUTOFF_SECONDS", PAY_CUTOFF_SECONDS);
     deployment.add_row_in_use(&deployment.contract).await;
     let hook = Hook::start().await;
@@ -117,32 +80,14 @@ async fn every_setting_of_the_api_reaches_its_route() {
     .expect("receiver");
     assert_eq!(receiver["receiver_current"], true, "{receiver}");
 
-    // A link page lives `LINK_PAGE_TTL` and is served under the public origin.
-    let link = open_link_page(&address, &app.api_key, "user-1").await;
-    deployment.markers.add(token(&link));
-    assert!(
-        link.starts_with(&format!("{PUBLIC_ORIGIN}/v1/link-page?app_id={app_id}#")),
-        "the link page address is under the public origin"
-    );
-    let lifetime: i64 = sqlx::query_scalar(
-        "SELECT extract(epoch FROM expires_at - created_at)::bigint FROM link_pages",
-    )
-    .fetch_one(&deployment.db.superuser)
-    .await
-    .expect("link page");
-    assert_eq!(lifetime, LINK_PAGE_TTL_SECONDS);
-
-    for page in ["/v1/link-page", "/v1/payout-page"] {
-        let status = reqwest::get(format!("http://{address}{page}"))
-            .await
-            .expect("request")
-            .status();
-        assert_eq!(status, StatusCode::OK, "{page}");
-    }
+    let payout_page = reqwest::get(format!("http://{address}/v1/payout-page"))
+        .await
+        .expect("request");
+    assert_eq!(payout_page.status(), StatusCode::OK);
     deployment.stop(engine).await;
 }
 
-/// The link page's proof with a signature no key makes asks the wallet's contract through both
+/// The payout page's proof with a signature no key makes asks the wallet's contract through both
 /// providers: with both answering, the wallet is not proven; with either one failing the call, the
 /// proof cannot be checked.
 #[tokio::test]
@@ -152,16 +97,10 @@ async fn the_wallet_proof_reads_the_chain_through_both_providers() {
     let hook = Hook::start().await;
     let app = deployment.add_app(&hook.url).await;
     let (engine, address) = deployment.start().await;
-    let link = open_link_page(&address, &app.api_key, "user-1").await;
-    let page = token(&link).to_owned();
-    deployment.markers.add(&page);
+    let page = payout_change(&mut deployment, &app.id.as_uuid().to_string()).await;
     let wallet = PrivateKeySigner::random();
-    let body = json!({
-        "app_id": app.id.as_uuid().to_string(),
-        "page": page,
-        "address": wallet.address().to_checksum(None),
-    });
-    let (status, reply) = post(&address, "/v1/link-page/message", &body).await;
+    let body = json!({"page": page, "address": wallet.address().to_checksum(None)});
+    let (status, reply) = post(&address, PAYOUT_PAGE.0, &body).await;
     assert_eq!(status, 200, "{reply}");
     // A key's signature of another text, one byte longer than a key's signature.
     let mut signature = wallet
@@ -173,7 +112,7 @@ async fn the_wallet_proof_reads_the_chain_through_both_providers() {
     let mut proof = body.clone();
     proof["signature"] = json!(format!("0x{}", alloy_primitives::hex::encode(&signature)));
 
-    let (status, reply) = post(&address, "/v1/link-page/proof", &proof).await;
+    let (status, reply) = post(&address, PAYOUT_PAGE.1, &proof).await;
     assert_eq!(status, 422, "{reply}");
     for (name, proxy) in deployment.proxies() {
         eprintln!("the {name} provider fails eth_call");
@@ -189,7 +128,7 @@ async fn the_wallet_proof_reads_the_chain_through_both_providers() {
                 }
             },
         )));
-        let (status, reply) = post(&address, "/v1/link-page/proof", &proof).await;
+        let (status, reply) = post(&address, PAYOUT_PAGE.1, &proof).await;
         assert_eq!(status, 503, "{name}: {reply}");
         assert_eq!(reply["code"], "providers_unavailable", "{name}: {reply}");
         proxy.set(Behavior::Pass);

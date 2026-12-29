@@ -8,10 +8,10 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::support::{
-    CHAIN, CREATED_BLOCK, ContractTime, NewHistory, NewOrder, NewPaymentRecord, RECEIVING_USER,
-    TestDb, create_order, insert_called_for_message, insert_contract, insert_history,
-    insert_payment_record, insert_wallet_link, mark_dropped, seed_bare_app, seed_engine,
-    set_contract_time, unique_address, unique_hash,
+    CHAIN, CREATED_BLOCK, ContractTime, NewHistory, NewOrder, NewPaymentRecord, TestDb,
+    create_order, insert_called_for_message, insert_contract, insert_history,
+    insert_payment_record, mark_dropped, seed_app, seed_bare_app, seed_engine, set_contract_time,
+    unique_address, unique_hash,
 };
 
 /// One update of `order` with its history row and the message the row calls for, as the one
@@ -57,7 +57,7 @@ async fn record_event(
         .unwrap();
 }
 
-/// A send, from creation through every cell of the status grid that records something, each step
+/// An order, from creation through every cell of the status grid that records something, each step
 /// a transaction of the worker as the chain reader writes it: illegal facts while waiting, a held
 /// payment that a reorg then drops, expiry, an order id used with other terms and a held payment
 /// while expired, the matching payment, a second payment, an illegal fact, and a used order id
@@ -68,13 +68,7 @@ async fn one_order_walks_every_grid_cell_that_records_something() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let app = seed_bare_app(&db).await;
-    let link = unique_address();
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    insert_wallet_link(&mut *tx, app.id, RECEIVING_USER, link)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let order = NewOrder::send(app, engine, link);
+    let order = NewOrder::purchase(app, engine);
     create_order(&db, &order).await;
     let id = order.id;
     let held = || NewPaymentRecord {
@@ -258,25 +252,25 @@ async fn one_order_walks_every_grid_cell_that_records_something() {
     );
 }
 
-/// Message delivery, as the worker's dispatcher runs it: it claims a due message with
-/// FOR UPDATE SKIP LOCKED, which skips a message another dispatcher holds, counts a failed
-/// attempt and sets the next one, and marks a delivered message.
+/// Message delivery, as the worker's dispatcher runs it: a new message is due at its transaction's
+/// time with no attempt behind it. The dispatcher claims a due message with FOR UPDATE SKIP LOCKED,
+/// which skips a message another dispatcher holds, counts a failed attempt and sets the next one,
+/// and marks a delivered message.
 #[tokio::test]
 async fn the_dispatcher_claims_retries_and_delivers_a_message() {
     let db = TestDb::new().await;
-    let app = seed_bare_app(&db).await;
-    let mut tx = db.http.begin(app.id).await.unwrap();
+    let engine = seed_engine(&db).await;
     for _ in ["first", "second"] {
-        sqlx::query(
-            "INSERT INTO messages (event_id, app_id, kind, body) VALUES ($1, $2, 'wallet_linked', '{}')",
-        )
-        .bind(Uuid::now_v7())
-        .bind(Db(app.id))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
+        seed_app(&db, engine).await;
     }
-    tx.commit().await.unwrap();
+    let new: Vec<(i32, bool, bool)> = sqlx::query_as(
+        "SELECT m.attempts, m.next_attempt_at = h.created_at, m.delivered_at IS NULL \
+         FROM messages m JOIN order_history h USING (order_id, sequence)",
+    )
+    .fetch_all(&db.worker)
+    .await
+    .unwrap();
+    assert_eq!(new, [(0, true, true); 2]);
     let claim = "SELECT event_id FROM messages WHERE delivered_at IS NULL AND next_attempt_at <= now() \
                  ORDER BY next_attempt_at, event_id LIMIT 1 FOR UPDATE SKIP LOCKED";
     let mut first = db.worker.begin().await.unwrap();

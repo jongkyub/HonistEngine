@@ -20,7 +20,7 @@ const SECRET_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 /// AES-GCM appends a 16-byte tag.
 const TAG_LEN: usize = 16;
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 /// A webhook URL's path that no alert field holds by chance, so an alert can be searched for it.
 const URL_PATH: &str = "path-of-the-webhook-url";
 

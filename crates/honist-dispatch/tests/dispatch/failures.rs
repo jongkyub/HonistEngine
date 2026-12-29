@@ -7,7 +7,7 @@ use crate::support::{
     refusing_url, seconds,
 };
 
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 
 /// One attempt's bound, from `docs/requirements.md` (appendix line "Webhooks").
 const TIME_BOUND: Duration = Duration::from_secs(15);

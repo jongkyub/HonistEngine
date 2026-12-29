@@ -15,7 +15,7 @@ use url::Url;
 use uuid::Uuid;
 
 use super::chain::abi;
-use super::{insert_send, link_wallet, order_path, page_url, receiver_path};
+use super::{order_path, page_url, receiver_path};
 use crate::support::{
     CHAIN, CONTRACT, ControlledKey, DEPLOYMENT, ONE_USDC, ORDER_LIFETIME_SECONDS, OTHER_CHAIN,
     OTHER_SIGNER, OTHER_SIGNER_KEY, PageSettings, Reply, SIGNER, SIGNER_KEY, TestApi, address_of,
@@ -61,28 +61,12 @@ const WALLETCONNECT_PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; 
                            frame-src https://verify.walletconnect.org; base-uri 'none'; \
                            form-action 'none'; frame-ancestors 'none'; \
                            require-trusted-types-for 'script'; trusted-types 'none'";
-/// The link page's policy with WalletConnect on.
-const WALLETCONNECT_LINK_POLICY: &str = "default-src 'none'; script-src 'self'; \
-                           style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
-                           'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
-                           font-src data:; img-src data:; \
-                           connect-src 'self' wss://relay.walletconnect.org; \
-                           frame-src https://verify.walletconnect.org; base-uri 'none'; \
-                           form-action 'none'; frame-ancestors 'none'; \
-                           require-trusted-types-for 'script'; trusted-types 'none'";
-/// The link page's policy with WalletConnect off.
-const LINK_POLICY_OFF: &str = "default-src 'none'; script-src 'self'; \
-                           style-src 'self' 'sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=' \
-                           'sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk='; \
-                           font-src data:; img-src data:; connect-src 'self'; base-uri 'none'; \
-                           form-action 'none'; frame-ancestors 'none'; \
-                           require-trusted-types-for 'script'; trusted-types 'none'";
 /// A project ID and a file the tests give the engine as WalletConnect's.
 const PROJECT_ID: &str = "00112233445566778899aabbccddeeff";
 const WALLETCONNECT_BYTES: &[u8] = b"globalThis.walletconnectStandIn = 1;\n";
 const WALLETCONNECT_FILE: &str = "vendor/walletconnect.js";
 
-/// The pinned file of Base Account's SDK in a page's file folder, its size in bytes, and its
+/// The pinned file of Base Account's SDK in the page's file folder, its size in bytes, and its
 /// SHA-256 (`checkout-page/vendor/NOTES.md`).
 pub const BASE_ACCOUNT_FILE: &str = "vendor/base-account.min.js";
 const BASE_ACCOUNT_BYTES: usize = 823_297;
@@ -243,7 +227,6 @@ async fn the_order_for_the_page_holds_the_signed_terms_and_what_the_page_shows()
             "chain_id": CHAIN.get().to_string(),
             "token_decimals": 6,
             "app_name": "Sword shop",
-            "kind": "purchase",
             "status": "waiting",
             "pay_cutoff_seconds": PAY_CUTOFF_SECONDS.to_string(),
             "node": PAGE_NODE,
@@ -309,23 +292,10 @@ async fn the_answers_never_hold_a_user_id_or_a_provider_address() {
     let user = "user-id-that-must-stay-on-the-server";
     let order = purchase(&api, &app.key, user).await;
     let id = order["id"].as_str().expect("id");
-    let receiving = "receiving-user-id-that-must-stay-on-the-server";
-    link_wallet(&api, app.id, receiving, unique_address()).await;
-    let send = insert_send(
-        &api,
-        &app,
-        (user, receiving),
-        (api.token_id, api.token),
-        1,
-        api.first_block_time + ORDER_LIFETIME_SECONDS,
-    )
-    .await;
 
     let mut answers = vec![
         get(&api, &order_path(app.id, id)).await,
         get(&api, &receiver_path(app.id, id)).await,
-        get(&api, &order_path(app.id, &send)).await,
-        get(&api, &receiver_path(app.id, &send)).await,
         fetch(&page_url(&api, &order)).await,
     ];
     for (file, _) in FILES {
@@ -334,13 +304,7 @@ async fn the_answers_never_hold_a_user_id_or_a_provider_address() {
     for answer in answers {
         assert_eq!(answer.reply.status, 200, "{:?}", answer.reply);
         let text = format!("{:?} {}", answer.headers, answer.reply.text());
-        for secret in [
-            user,
-            receiving,
-            PROVIDER_KEY,
-            "primary.example",
-            "secondary.example",
-        ] {
+        for secret in [user, PROVIDER_KEY, "primary.example", "secondary.example"] {
             assert!(!text.contains(secret), "{secret} reached the page: {text}");
         }
     }
@@ -360,46 +324,11 @@ async fn the_receiver_check_follows_a_payout_wallet_change_after_the_order_was_s
     verified_check(&check().await, id, app.payout);
     api.set_payout(app.id, unique_address()).await;
     assert_eq!(check().await, json!({"receiver_current": false}));
+    // The order for the page still names the receiver it was signed for.
+    let page = get(&api, &order_path(app.id, id)).await.reply.json();
+    assert_eq!(page["terms"]["receiver"], order["receiver"]);
     api.set_payout(app.id, app.payout).await;
     verified_check(&check().await, id, app.payout);
-}
-
-#[tokio::test]
-async fn the_receiver_check_follows_a_link_change_after_the_order_was_signed() {
-    let api = TestApi::with_page(settings()).await;
-    let app = api.create_app().await;
-    let first = unique_address();
-    link_wallet(&api, app.id, "receiver", first).await;
-    let send = insert_send(
-        &api,
-        &app,
-        ("sender", "receiver"),
-        (api.token_id, api.token),
-        1,
-        api.first_block_time + ORDER_LIFETIME_SECONDS,
-    )
-    .await;
-    let order = get(&api, &order_path(app.id, &send)).await.reply.json();
-    assert_eq!(
-        (&order["kind"], &order["terms"]["receiver"]),
-        (&json!("send"), &json!(first.to_checksum(None)))
-    );
-    let check = async || get(&api, &receiver_path(app.id, &send)).await.reply.json();
-    verified_check(&check().await, &send, first);
-    // The app's payout wallet plays no part in a send.
-    api.set_payout(app.id, unique_address()).await;
-    verified_check(&check().await, &send, first);
-    link_wallet(&api, app.id, "receiver", unique_address()).await;
-    assert_eq!(check().await, json!({"receiver_current": false}));
-    link_wallet(&api, app.id, "receiver", first).await;
-    verified_check(&check().await, &send, first);
-    // A receiving user with no linked wallet has no current receiver.
-    sqlx::query("DELETE FROM wallet_links WHERE app_id = $1 AND user_id = 'receiver'")
-        .bind(app.id.as_uuid())
-        .execute(&api.db.superuser)
-        .await
-        .expect("unlink");
-    assert_eq!(check().await, json!({"receiver_current": false}));
 }
 
 #[tokio::test]
@@ -410,38 +339,25 @@ async fn a_receiver_check_is_dated_ten_seconds_before_the_newest_stored_block_of
     let order = purchase(&api, &app.key, "user-1").await;
     let id = order["id"].as_str().expect("id");
     let receiver = address_of(&order["receiver"]);
-    let first = unique_address();
-    link_wallet(&api, app.id, "receiver", first).await;
-    let send = insert_send(
-        &api,
-        &app,
-        ("sender", "receiver"),
-        (api.token_id, api.token),
-        1,
-        api.first_block_time + ORDER_LIFETIME_SECONDS,
-    )
-    .await;
-    let checked_at = async |order_id: &str, receiver: Address| {
-        let answer = get(&api, &receiver_path(app.id, order_id)).await;
+    let checked_at = async || {
+        let answer = get(&api, &receiver_path(app.id, id)).await;
         assert_eq!(answer.reply.status, 200, "{:?}", answer.reply);
         assert_eq!(answer.header("cache-control"), "no-store");
-        verified_check(&answer.reply.json(), order_id, receiver).0
+        verified_check(&answer.reply.json(), id, receiver).0
     };
 
     // Blocks at times far from the database's and the host's clocks: 1_800_000_050 is in
     // January 2027.
     api.add_block(CHAIN, 1_800_000_050).await;
-    assert_eq!(checked_at(id, receiver).await, 1_800_000_040);
-    assert_eq!(checked_at(&send, first).await, 1_800_000_040);
+    assert_eq!(checked_at().await, 1_800_000_040);
     // A newer block of another chain changes nothing.
     api.add_block(OTHER_CHAIN, 1_800_000_900).await;
-    assert_eq!(checked_at(id, receiver).await, 1_800_000_040);
+    assert_eq!(checked_at().await, 1_800_000_040);
     // The newest block counts by its number, not by its time.
     api.add_block(CHAIN, 1_800_000_011).await;
-    assert_eq!(checked_at(id, receiver).await, 1_800_000_001);
+    assert_eq!(checked_at().await, 1_800_000_001);
     api.add_block(CHAIN, 1_800_000_060).await;
-    assert_eq!(checked_at(id, receiver).await, 1_800_000_050);
-    assert_eq!(checked_at(&send, first).await, 1_800_000_050);
+    assert_eq!(checked_at().await, 1_800_000_050);
 }
 
 #[tokio::test]
@@ -451,25 +367,12 @@ async fn a_replaced_receiver_gets_no_check_and_never_reaches_the_signer() {
     let app = api.create_app().await;
     let order = purchase(&api, &app.key, "user-1").await;
     let id = order["id"].as_str().expect("id");
-    link_wallet(&api, app.id, "receiver", unique_address()).await;
-    let send = insert_send(
-        &api,
-        &app,
-        ("sender", "receiver"),
-        (api.token_id, api.token),
-        1,
-        api.first_block_time + ORDER_LIFETIME_SECONDS,
-    )
-    .await;
     // A signer that is called gives no signature, and the route then refuses with 503.
     key.set_failing(true);
     api.set_payout(app.id, unique_address()).await;
-    link_wallet(&api, app.id, "receiver", unique_address()).await;
-    for order_id in [id, send.as_str()] {
-        let answer = get(&api, &receiver_path(app.id, order_id)).await;
-        assert_eq!(answer.reply.status, 200, "{:?}", answer.reply);
-        assert_eq!(answer.reply.json(), json!({"receiver_current": false}));
-    }
+    let answer = get(&api, &receiver_path(app.id, id)).await;
+    assert_eq!(answer.reply.status, 200, "{:?}", answer.reply);
+    assert_eq!(answer.reply.json(), json!({"receiver_current": false}));
 }
 
 #[tokio::test]
@@ -790,31 +693,24 @@ async fn the_page_and_its_files_carry_the_security_headers() {
         "/checkout/files/vendor/LICENSE",
         "/checkout/files/vendor/NOTES.md",
         "/checkout/files/vendor/base-account.min.js.map",
-        "/checkout/files/link.mjs",
         "/checkout/files/test/checkout.test.mjs",
     ] {
         assert_eq!(get(&api, missing).await.reply.status, 404, "{missing}");
     }
 }
 
-/// Both pages get the pinned file of Base Account's SDK, byte for byte the file of
+/// The page gets the pinned file of Base Account's SDK, byte for byte the file of
 /// `@base-org/account` 2.6.0, from the engine's own origin.
 #[tokio::test]
-async fn both_pages_get_the_pinned_base_account_file() {
+async fn the_page_gets_the_pinned_base_account_file() {
     let api = TestApi::with_page(settings()).await;
-    for path in [
-        format!("/checkout/files/{BASE_ACCOUNT_FILE}"),
-        format!("/v1/link-page/files/{BASE_ACCOUNT_FILE}"),
-    ] {
-        let served = get(&api, &path).await;
-        assert_eq!(served.reply.status, 200, "{path}");
-        assert_eq!(served.reply.body.len(), BASE_ACCOUNT_BYTES, "{path}");
-        assert_eq!(
-            hex::encode(Sha256::digest(&served.reply.body)),
-            BASE_ACCOUNT_SHA256,
-            "{path}"
-        );
-    }
+    let served = get(&api, &format!("/checkout/files/{BASE_ACCOUNT_FILE}")).await;
+    assert_eq!(served.reply.status, 200);
+    assert_eq!(served.reply.body.len(), BASE_ACCOUNT_BYTES);
+    assert_eq!(
+        hex::encode(Sha256::digest(&served.reply.body)),
+        BASE_ACCOUNT_SHA256
+    );
 }
 
 /// The engine serves the pinned file only when its bytes have the pinned SHA-256: the check passes
@@ -839,11 +735,10 @@ async fn only_the_pinned_bytes_of_the_base_account_file_are_served() {
     assert_eq!(pinned_file(&file, other), None);
 }
 
-/// With WalletConnect on, the checkout page and the link page name the project ID, serve the
-/// operator's file as the engine read it, under the pages' headers, and their policy adds the relay
-/// to `connect-src` and the verify page as `frame-src`, and nothing else. With it off, no page
-/// names a project ID, the file's address answers 404 on both pages, and the policy is
-/// `PAGE_POLICY`.
+/// With WalletConnect on, the page names the project ID, the engine serves the operator's file as
+/// it read it, under the page's headers, and the page's policy adds the relay to `connect-src` and
+/// the verify page as `frame-src`, and nothing else. With it off, the page names no project ID, the
+/// file's address answers 404, and the policy is `PAGE_POLICY`.
 #[tokio::test]
 async fn walletconnect_on_names_the_project_serves_the_file_and_opens_the_policy_to_the_relay() {
     let on = TestApi::with_page(PageSettings {
@@ -855,14 +750,9 @@ async fn walletconnect_on_names_the_project_serves_the_file_and_opens_the_policy
     })
     .await;
     let off = TestApi::with_page(settings()).await;
-    for (api, policy, link_policy, project) in [
-        (
-            &on,
-            WALLETCONNECT_PAGE_POLICY,
-            WALLETCONNECT_LINK_POLICY,
-            PROJECT_ID,
-        ),
-        (&off, PAGE_POLICY, LINK_POLICY_OFF, ""),
+    for (api, policy, project) in [
+        (&on, WALLETCONNECT_PAGE_POLICY, PROJECT_ID),
+        (&off, PAGE_POLICY, ""),
     ] {
         let app = api.create_app().await;
         let order = purchase(api, &app.key, "user-1").await;
@@ -873,37 +763,24 @@ async fn walletconnect_on_names_the_project_serves_the_file_and_opens_the_policy
             html.contains(&format!("data-walletconnect=\"{project}\"")),
             "{html}"
         );
-        let link = fetch(&format!("{}/v1/link-page", api.origin)).await;
-        assert_eq!(link.header("content-security-policy"), link_policy);
-        let html = String::from_utf8(link.reply.body.clone()).expect("the page is UTF-8");
-        assert!(
-            html.contains(&format!("data-walletconnect=\"{project}\"")),
-            "{html}"
-        );
-        for path in [
-            format!("/checkout/files/{WALLETCONNECT_FILE}"),
-            format!("/v1/link-page/files/{WALLETCONNECT_FILE}"),
-        ] {
-            let served = get(api, &path).await;
-            if project.is_empty() {
-                assert_eq!(served.reply.status, 404, "{path}");
-            } else {
-                assert_eq!(served.reply.status, 200, "{path}");
-                assert_eq!(served.reply.body, WALLETCONNECT_BYTES, "{path}");
-                assert_eq!(
-                    served.header("content-type"),
-                    "text/javascript; charset=utf-8",
-                    "{path}"
-                );
-                assert_eq!(served.header("cache-control"), "no-store", "{path}");
-                assert_eq!(served.header("x-content-type-options"), "nosniff", "{path}");
-            }
+        let served = get(api, &format!("/checkout/files/{WALLETCONNECT_FILE}")).await;
+        if project.is_empty() {
+            assert_eq!(served.reply.status, 404);
+        } else {
+            assert_eq!(served.reply.status, 200);
+            assert_eq!(served.reply.body, WALLETCONNECT_BYTES);
+            assert_eq!(
+                served.header("content-type"),
+                "text/javascript; charset=utf-8"
+            );
+            assert_eq!(served.header("cache-control"), "no-store");
+            assert_eq!(served.header("x-content-type-options"), "nosniff");
         }
     }
 }
 
-/// The binary holds the pinned file once, though both pages serve it: the start of the file the
-/// engine serves occurs exactly once in this test binary, which links the engine's library.
+/// The binary holds the pinned file once: the start of the file the engine serves occurs exactly
+/// once in this test binary, which links the engine's library.
 #[tokio::test]
 async fn the_binary_holds_one_copy_of_the_base_account_file() {
     let api = TestApi::with_page(settings()).await;

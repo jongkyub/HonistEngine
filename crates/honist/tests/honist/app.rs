@@ -1,8 +1,8 @@
 //! `honist app register` and `honist app payout-change`: each prints one JSON object on standard
 //! output, once, and no secret and no page token reaches standard error or a log line, of the
 //! command or of the engine that serves the page. The printed page works on the engine, the
-//! printed API key opens a link page, and the printed webhook secret checks the message the
-//! engine sends the app. Each command runs the start checks its page depends on, and only those.
+//! printed API key creates an order, and the printed webhook secret checks the message the engine
+//! sends the app. Each command runs the start checks its page depends on, and only those.
 
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,7 +11,7 @@ use alloy_primitives::Address;
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
 use honist_api::payout_page::DEFAULT_PAGE_LIFETIME;
-use honist_db::Db;
+use honist_db::{AppId, Db};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ use crate::support::engine::{
     run_to_end_with_stdout_shut,
 };
 use crate::support::hook::Hook;
-use crate::support::{Deployment, PUBLIC_ORIGIN, SOON};
+use crate::support::{App, Deployment, PUBLIC_ORIGIN, SOON, post_order};
 
 const REGISTERED: &str = "the payout wallet is proven";
 /// A page lifetime the commands take, other than the default.
@@ -64,7 +64,7 @@ fn assert_not_on_stderr(command: &Engine, secrets: &[&str]) {
     }
 }
 
-async fn post(address: &str, path: &str, body: &Value) -> (u16, Value) {
+pub(crate) async fn post(address: &str, path: &str, body: &Value) -> (u16, Value) {
     let response = reqwest::Client::new()
         .post(format!("http://{address}{path}"))
         .json(body)
@@ -75,17 +75,11 @@ async fn post(address: &str, path: &str, body: &Value) -> (u16, Value) {
     (status, response.json().await.unwrap_or(Value::Null))
 }
 
-/// Proves `wallet` on the page of `message_path` and `proof_path`: fetches the message for the
-/// wallet with `fields`, signs it, and posts the proof.
-pub(crate) async fn prove(
-    address: &str,
-    paths: (&str, &str),
-    fields: &Value,
-    wallet: &PrivateKeySigner,
-) -> (u16, Value) {
-    let mut body = fields.clone();
-    body["address"] = json!(wallet.address().to_checksum(None));
-    let (status, reply) = post(address, paths.0, &body).await;
+/// Proves `wallet` on the payout page whose token is `page`: fetches the message for the wallet,
+/// signs it, and posts the proof.
+pub(crate) async fn prove(address: &str, page: &str, wallet: &PrivateKeySigner) -> (u16, Value) {
+    let mut body = json!({"page": page, "address": wallet.address().to_checksum(None)});
+    let (status, reply) = post(address, PAYOUT_PAGE.0, &body).await;
     assert_eq!(status, 200, "{reply}");
     let signature = wallet
         .sign_message_sync(text(&reply, "message").as_bytes())
@@ -94,11 +88,11 @@ pub(crate) async fn prove(
         "0x{}",
         alloy_primitives::hex::encode(signature.as_bytes())
     ));
-    post(address, paths.1, &body).await
+    post(address, PAYOUT_PAGE.1, &body).await
 }
 
+/// The payout page's message route and its proof route.
 pub(crate) const PAYOUT_PAGE: (&str, &str) = ("/v1/payout-page/message", "/v1/payout-page/proof");
-const LINK_PAGE: (&str, &str) = ("/v1/link-page/message", "/v1/link-page/proof");
 
 async fn payout_wallet(deployment: &Deployment, app: &str) -> Address {
     let wallet: Db<Address> =
@@ -162,37 +156,26 @@ async fn a_registration_prints_secrets_that_work_once_and_logs_none() {
     let (engine, address) = deployment.start().await;
     deployment.wait_stored_head().await;
     let payout = PrivateKeySigner::random();
-    let (status, proven) =
-        prove(&address, PAYOUT_PAGE, &json!({"page": page_token}), &payout).await;
+    let (status, proven) = prove(&address, &page_token, &payout).await;
     assert_eq!(status, 200, "{proven}");
     assert_eq!(text(&proven, "app_id"), app, "{REGISTERED}");
     assert_eq!(payout_wallet(&deployment, &app).await, payout.address());
 
-    // The printed API key is the app's: it opens a link page for a user.
-    let response = reqwest::Client::new()
-        .post(format!("http://{address}/v1/users/user-1/link-page"))
-        .bearer_auth(&api_key)
-        .send()
-        .await
-        .expect("request");
-    assert_eq!(response.status().as_u16(), 201);
-    let opened: Value = response.json().await.expect("reply");
-    let link_url = text(&opened, "url").to_owned();
-    let link_token = token(&link_url).to_owned();
-    deployment.markers.add(&link_token);
+    // The printed API key is the app's: it creates an order that pays the proven wallet.
+    let app = App {
+        id: AppId::from_uuid(app.parse().expect("app id")),
+        api_key,
+        webhook_secret: secret,
+        payout: payout.address(),
+    };
+    let (status, order) = post_order(&address, &app, "order-1").await;
+    assert_eq!(status, 201, "{order}");
+    assert_eq!(text(&order, "receiver"), app.payout.to_checksum(None));
 
     // The printed webhook secret checks the message the engine sends the app.
-    let user_wallet = PrivateKeySigner::random();
-    let (status, linked) = prove(
-        &address,
-        LINK_PAGE,
-        &json!({"app_id": app, "page": link_token}),
-        &user_wallet,
-    )
-    .await;
-    assert_eq!(status, 200, "{linked}");
+    deployment.expire(&order).await;
     let (headers, body) = hook.first(SOON).await;
-    standardwebhooks::Webhook::new(&secret)
+    standardwebhooks::Webhook::new(&app.webhook_secret)
         .expect("secret")
         .verify(&body, &headers)
         .expect("the printed webhook secret checks the engine's message");
@@ -232,7 +215,7 @@ async fn a_payout_change_prints_a_working_page_and_logs_none() {
 
     let (engine, address) = deployment.start().await;
     let next = PrivateKeySigner::random();
-    let (status, proven) = prove(&address, PAYOUT_PAGE, &json!({"page": page_token}), &next).await;
+    let (status, proven) = prove(&address, &page_token, &next).await;
     assert_eq!(status, 200, "{proven}");
     assert_eq!(payout_wallet(&deployment, &app_id).await, next.address());
     deployment.stop(engine).await;
@@ -283,13 +266,7 @@ async fn a_second_payout_change_closes_the_first_page() {
     assert_eq!(refusal["code"], "page_unavailable", "{refusal}");
     assert_eq!(payout_wallet(&deployment, &app_id).await, app.payout);
     let second = PrivateKeySigner::random();
-    let (status, proven) = prove(
-        &address,
-        PAYOUT_PAGE,
-        &json!({"page": second_page}),
-        &second,
-    )
-    .await;
+    let (status, proven) = prove(&address, &second_page, &second).await;
     assert_eq!(status, 200, "{proven}");
     assert_eq!(payout_wallet(&deployment, &app_id).await, second.address());
     deployment.stop(engine).await;

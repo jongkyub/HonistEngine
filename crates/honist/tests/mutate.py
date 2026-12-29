@@ -446,12 +446,6 @@ WRONG_VERSIONS = [
           ("SET retired_at = now() WHERE id = $1 AND retired_at IS NULL",
            "SET retired_at = now() WHERE $1 = $1 AND retired_at IS NULL")),
     # The settings of the API.
-    wrong("LINK_PAGE_TTL is not read", SETTINGS,
-          ("let lifetime = whole_seconds(LINK_PAGE_TTL)?.unwrap_or(DEFAULT_LINK_PAGE_LIFETIME);",
-           "let lifetime = DEFAULT_LINK_PAGE_LIFETIME;")),
-    wrong("a LINK_PAGE_TTL out of its bounds is moved into them", SETTINGS,
-          ("PageLifetime::new(lifetime).ok_or(SettingError::OutOfRange {",
-           "PageLifetime::new(lifetime.clamp(MIN_PAGE_LIFETIME, MAX_PAGE_LIFETIME)).ok_or(SettingError::OutOfRange {")),
     wrong("PAY_CUTOFF_SECONDS is not read", SETTINGS,
           ("let cutoff = whole_seconds(PAY_CUTOFF_SECONDS)?.unwrap_or(DEFAULT_PAY_CUTOFF);",
            "let cutoff = DEFAULT_PAY_CUTOFF;")),

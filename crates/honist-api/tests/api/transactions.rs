@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use alloy_primitives::hex;
 use alloy_signer_local::PrivateKeySigner;
-use honist_api::link_page;
 use honist_api::payout_page::{
     DEFAULT_PAGE_LIFETIME, MESSAGE_PATH, PROOF_PATH, start_payout_change, start_registration,
 };
@@ -20,17 +19,13 @@ use uuid::Uuid;
 
 use crate::chain::sign;
 use crate::checkout_page::{order_path, receiver_path};
-use crate::link_pages::{self, open};
-use crate::sends::send_body;
 use crate::support::{
     CHAIN, ControlledKey, ONE_USDC, TestApi, insert_token, set_contract_time, unique_address,
 };
 
 const USER: &str = "user-1";
-const RECEIVER: &str = "user-2";
 /// A token of a page that never existed.
 const NO_PAGE: &str = "hp_0000000000000000000000000000000000000000000000000000000000000000";
-const NO_LINK_PAGE: &str = "hl_0000000000000000000000000000000000000000000000000000000000000000";
 /// Older than the 30 seconds within which an order is signed.
 const STALE_BLOCK_AGE: Duration = Duration::from_secs(31);
 
@@ -86,13 +81,6 @@ async fn every_api_key_route_ends_its_transactions_before_it_replies() {
         ),
         ("a new order", app.key.as_str(), "r2", &purchase, 201),
         ("a stored order", app.key.as_str(), "r2", &purchase, 201),
-        (
-            "a send to a user without a link",
-            app.key.as_str(),
-            "r3",
-            &send_body(&api, USER, RECEIVER),
-            422,
-        ),
     ] {
         let reply =
             ends_its_transactions(&api, case, api.post_order(key, Some(request_id), body)).await;
@@ -128,24 +116,11 @@ async fn every_api_key_route_ends_its_transactions_before_it_replies() {
         assert_eq!(reply.status, status, "{case}: {}", reply.text());
     }
 
-    for (case, user, status) in [
-        ("a link page", USER, 201),
-        (
-            "a link page for a user id with a control character",
-            "a%01b",
-            400,
-        ),
-    ] {
-        let reply =
-            ends_its_transactions(&api, case, link_pages::open_reply(&api, &app.key, user)).await;
-        assert_eq!(reply.status, status, "{case}: {}", reply.text());
-    }
-
     api.add_block_aged(CHAIN, STALE_BLOCK_AGE).await;
     let reply = ends_its_transactions(
         &api,
         "a stale newest block",
-        api.post_order(&app.key, Some("r4"), &purchase),
+        api.post_order(&app.key, Some("r3"), &purchase),
     )
     .await;
     assert_eq!(reply.code(503), "chain_reader_behind");
@@ -197,8 +172,8 @@ async fn an_insert_refused_after_signing_ends_its_transaction_before_the_reply()
     );
 }
 
-/// Each path of the link page's and the payout page's routes: a page that does not exist at the
-/// first read, a link and a payout wallet proven, and a proven wallet refused in the write.
+/// Each path of the payout page's routes: a page that does not exist at the first read, a payout
+/// wallet proven, and a proven wallet refused in the write.
 #[tokio::test]
 async fn every_page_route_ends_its_transactions_before_it_replies() {
     let api = TestApi::new().await;
@@ -212,21 +187,9 @@ async fn every_page_route_ends_its_transactions_before_it_replies() {
                 .body(body.to_string()),
         )
     };
-    let app_id = app.id.as_uuid().to_string();
     let signature = hex::encode_prefixed([1u8; 65]);
 
     for (case, path, body) in [
-        (
-            "a link page message for no page",
-            link_page::MESSAGE_PATH,
-            json!({"app_id": app_id, "page": NO_LINK_PAGE, "address": address}),
-        ),
-        (
-            "a link page proof for no page",
-            link_page::PROOF_PATH,
-            json!({"app_id": app_id, "page": NO_LINK_PAGE, "address": address,
-                   "signature": signature}),
-        ),
         (
             "a payout page message for no page",
             MESSAGE_PATH,
@@ -242,41 +205,9 @@ async fn every_page_route_ends_its_transactions_before_it_replies() {
         assert_eq!(reply.status, 404, "{case}: {}", reply.text());
     }
 
-    // A link, then a link of a token's address.
-    let page = open(&api, &app, USER).await;
-    let text = link_pages::message(&api, &page, key.address()).await;
-    let reply = ends_its_transactions(
-        &api,
-        "a link proof",
-        link_pages::proof(
-            &api,
-            &page.app_id,
-            &page.token,
-            key.address(),
-            &sign(&key, &text),
-        ),
-    )
-    .await;
-    assert_eq!(reply.status, 200, "{}", reply.text());
+    // A payout wallet change, then a change to a token's address.
     let token_key = PrivateKeySigner::random();
     insert_token(&api.db, CHAIN, token_key.address()).await;
-    let page = open(&api, &app, RECEIVER).await;
-    let text = link_pages::message(&api, &page, token_key.address()).await;
-    let reply = ends_its_transactions(
-        &api,
-        "a link proof of a token's address",
-        link_pages::proof(
-            &api,
-            &page.app_id,
-            &page.token,
-            token_key.address(),
-            &sign(&token_key, &text),
-        ),
-    )
-    .await;
-    assert_eq!(reply.code(422), "wallet_refused");
-
-    // A payout wallet change, then a change to a token's address.
     for (case, key, status) in [
         ("a payout proof", &key, 200),
         ("a payout proof of a token's address", &token_key, 422),

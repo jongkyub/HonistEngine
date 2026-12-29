@@ -11,10 +11,10 @@ use honist_db::{Db, HTTP_ROLE, WORKER_ROLE};
 use sqlx::{AssertSqlSafe, PgConnection};
 
 use crate::support::{
-    CREATED_BLOCK, NewHistory, NewOrder, NewPaymentRecord, OTHER_CHAIN, RECEIVING_USER, TestApp,
-    TestDb, change_order, constraint, create_order, insert_fingerprint, insert_history,
-    insert_order, insert_payment_record, insert_wallet_link, mark_dropped, seed_app, seed_bare_app,
-    seed_engine, seed_engine_on, unique_address, unique_hash, update_order,
+    CREATED_BLOCK, NewHistory, NewOrder, NewPaymentRecord, OTHER_CHAIN, TestApp, TestDb,
+    change_order, constraint, create_order, insert_fingerprint, insert_history, insert_order,
+    insert_payment_record, mark_dropped, seed_app, seed_bare_app, seed_engine, seed_engine_on,
+    unique_address, unique_hash, update_order,
 };
 
 /// Grants `privilege` on the test's database to `role`.
@@ -270,11 +270,6 @@ async fn a_temporary_table_of_the_http_role_changes_no_check() {
     let engine = seed_engine(&db).await;
     let other_chain = seed_engine_on(&db, OTHER_CHAIN).await;
     let app = seed_bare_app(&db).await;
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    insert_wallet_link(&mut *tx, app.id, RECEIVING_USER, unique_address())
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
     let elsewhere = unique_address();
 
     // A token of the checkout contract's chain.
@@ -294,7 +289,7 @@ async fn a_temporary_table_of_the_http_role_changes_no_check() {
         "orders_one_chain"
     );
 
-    // The app's current payout wallet, and the receiving user's current wallet link.
+    // The app's current payout wallet.
     let purchase = NewOrder {
         receiver: elsewhere,
         ..NewOrder::purchase(app, engine)
@@ -305,17 +300,6 @@ async fn a_temporary_table_of_the_http_role_changes_no_check() {
             &purchase,
             "CREATE TEMP TABLE apps AS SELECT id, payout_wallet FROM public.apps",
             Some(("UPDATE pg_temp.apps SET payout_wallet = $1", elsewhere)),
-        )
-        .await,
-        "orders_current_receiver"
-    );
-    assert_eq!(
-        refused_with(
-            &db,
-            &NewOrder::send(app, engine, elsewhere),
-            "CREATE TEMP TABLE wallet_links AS SELECT app_id, user_id, address \
-             FROM public.wallet_links",
-            Some(("UPDATE pg_temp.wallet_links SET address = $1", elsewhere)),
         )
         .await,
         "orders_current_receiver"

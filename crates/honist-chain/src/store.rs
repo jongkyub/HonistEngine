@@ -716,11 +716,7 @@ pub(crate) async fn mark_applied(
 pub(crate) struct OrderRow {
     pub id: OrderId,
     pub app: AppId,
-    /// `purchase` or `send`.
-    pub kind: String,
     pub user_id: String,
-    /// Set for a send.
-    pub receiving_user_id: Option<String>,
     pub token_chain: ChainId,
     pub token: Address,
     pub amount: Amount,
@@ -737,9 +733,9 @@ pub(crate) struct OrderRow {
 }
 
 /// The read of an [`OrderRow`] by its id.
-const ORDER_SELECT: &str = "SELECT o.id, o.app_id, o.kind::text, o.user_id, o.receiving_user_id, \
-         t.chain_id, t.address, o.amount, o.receiver, o.deadline, o.status::text, o.request_id, \
-         o.sequence, o.checkout_contract_id, o.terms_digest, o.payment_record_id, o.payer \
+const ORDER_SELECT: &str = "SELECT o.id, o.app_id, o.user_id, t.chain_id, t.address, o.amount, \
+         o.receiver, o.deadline, o.status::text, o.request_id, o.sequence, \
+         o.checkout_contract_id, o.terms_digest, o.payment_record_id, o.payer \
      FROM orders o JOIN tokens t ON t.id = o.token_id \
      WHERE o.id = $1";
 
@@ -976,26 +972,24 @@ pub(crate) async fn unsafe_orders(
 }
 
 fn order_row(row: &PgRow) -> Result<OrderRow, sqlx::Error> {
-    let status: String = row.try_get(10)?;
+    let status: String = row.try_get(8)?;
     Ok(OrderRow {
         id: row.try_get::<Db<OrderId>, _>(0)?.0,
         app: row.try_get::<Db<AppId>, _>(1)?.0,
-        kind: row.try_get(2)?,
-        user_id: row.try_get(3)?,
-        receiving_user_id: row.try_get(4)?,
-        token_chain: row.try_get::<Db<ChainId>, _>(5)?.0,
-        token: row.try_get::<Db<Address>, _>(6)?.0,
-        amount: row.try_get::<Db<Amount>, _>(7)?.0,
-        receiver: row.try_get::<Db<Address>, _>(8)?.0,
-        deadline: row.try_get::<Db<Deadline>, _>(9)?.0,
+        user_id: row.try_get(2)?,
+        token_chain: row.try_get::<Db<ChainId>, _>(3)?.0,
+        token: row.try_get::<Db<Address>, _>(4)?.0,
+        amount: row.try_get::<Db<Amount>, _>(5)?.0,
+        receiver: row.try_get::<Db<Address>, _>(6)?.0,
+        deadline: row.try_get::<Db<Deadline>, _>(7)?.0,
         status: status_from_db(&status)?,
-        request_id: row.try_get(11)?,
-        sequence: row.try_get(12)?,
-        contract_id: row.try_get(13)?,
-        terms_digest: row.try_get::<Db<B256>, _>(14)?.0,
-        payment_record_id: row.try_get(15)?,
+        request_id: row.try_get(9)?,
+        sequence: row.try_get(10)?,
+        contract_id: row.try_get(11)?,
+        terms_digest: row.try_get::<Db<B256>, _>(12)?.0,
+        payment_record_id: row.try_get(13)?,
         payer: row
-            .try_get::<Option<Db<Address>>, _>(16)?
+            .try_get::<Option<Db<Address>>, _>(14)?
             .map(|payer| payer.0),
     })
 }

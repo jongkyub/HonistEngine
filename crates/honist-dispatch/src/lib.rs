@@ -1,4 +1,4 @@
-//! Message delivery (`docs/requirements.md` item 10 and the appendix line "Webhooks"). Other
+//! Message delivery (`docs/requirements.md` item 8 and the appendix line "Webhooks"). Other
 //! units write a message row in the same transaction as the change it reports. The dispatcher
 //! signs each due message with its app's webhook secret, posts it to the app's webhook URL, and
 //! retries on the schedule in `schedule.rs` until the app server replies 2xx.

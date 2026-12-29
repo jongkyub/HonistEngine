@@ -80,7 +80,6 @@ const engineAnswer = (changes = {}) => ({
   chain_id: vectors.domain.chain_id,
   token_decimals: 6,
   app_name: "Sword shop",
-  kind: "purchase",
   status: "waiting",
   pay_cutoff_seconds: "0",
   node: "https://node.example/",
@@ -1215,7 +1214,6 @@ test("the engine's answer parses, and a malformed one does not", () => {
   for (const changes of [
     { terms: { ...engineAnswer().terms, amount: "1e6" } },
     { terms: { ...engineAnswer().terms, receiver: "0x12" } },
-    { kind: "gift" },
     { status: "pending" },
     { token_decimals: 1.5 },
     { app_name: 7 },

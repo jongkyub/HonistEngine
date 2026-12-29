@@ -1,14 +1,13 @@
 //! A new order row, whoever inserts it, pays a token through a checkout contract in use on the
-//! token's chain, and pays the receiver the app's rows name: the payout wallet for a purchase, the
-//! receiving user's wallet link for a send, and never a checkout contract or a token.
+//! token's chain, and pays the app's payout wallet, and never a checkout contract or a token.
 
 use alloy_primitives::Address;
 use honist_db::{AppId, Db};
 
 use crate::support::{
-    CHAIN, ContractTime, NewOrder, OTHER_CHAIN, RECEIVING_USER, TestApp, TestDb, constraint,
-    insert_contract, insert_order, insert_token, seed_bare_app, seed_engine, seed_engine_on,
-    set_contract_time, unique_address, wait_until_blocked,
+    CHAIN, ContractTime, NewOrder, OTHER_CHAIN, TestApp, TestDb, constraint, insert_contract,
+    insert_order, insert_token, seed_bare_app, seed_engine, seed_engine_on, set_contract_time,
+    unique_address, wait_until_blocked,
 };
 
 async fn insert_as_http(db: &TestDb, order: &NewOrder) -> Result<(), sqlx::Error> {
@@ -24,21 +23,6 @@ async fn set_payout(db: &TestDb, app: AppId, payout: Address) {
         .execute(&db.worker)
         .await
         .unwrap();
-}
-
-async fn link_wallet(db: &TestDb, app: AppId, address: Address) {
-    let mut tx = db.http.begin(app).await.unwrap();
-    sqlx::query(
-        "INSERT INTO wallet_links (app_id, user_id, address, proven_at) VALUES ($1, $2, $3, now()) \
-         ON CONFLICT (app_id, user_id) DO UPDATE SET address = excluded.address, proven_at = now()",
-    )
-    .bind(Db(app))
-    .bind(RECEIVING_USER)
-    .bind(Db(address))
-    .execute(&mut *tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
 }
 
 /// Rule 6.
@@ -117,9 +101,9 @@ async fn a_retire_running_at_the_same_moment_does_not_slip_past() {
     assert_eq!(constraint(insert.await.unwrap()), "orders_contract_in_use");
 }
 
-/// Rule 8, for a purchase: the receiver is the app's payout wallet when the order is inserted.
+/// Rule 8: the receiver is the app's payout wallet when the order is inserted.
 #[tokio::test]
-async fn a_purchase_pays_the_apps_current_payout_wallet() {
+async fn a_new_order_pays_the_apps_current_payout_wallet() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let app = seed_bare_app(&db).await;
@@ -150,57 +134,8 @@ async fn a_purchase_pays_the_apps_current_payout_wallet() {
         .unwrap();
 }
 
-/// Rule 8, for a send: the receiver is the receiving user's wallet link when the order is
-/// inserted, so a send to a user without a link is refused.
-#[tokio::test]
-async fn a_send_pays_the_receiving_users_current_wallet_link() {
-    let db = TestDb::new().await;
-    let engine = seed_engine(&db).await;
-    let app = seed_bare_app(&db).await;
-    let first = unique_address();
-    assert_eq!(
-        constraint(insert_as_http(&db, &NewOrder::send(app, engine, first)).await),
-        "orders_current_receiver"
-    );
-    link_wallet(&db, app.id, first).await;
-    insert_as_http(&db, &NewOrder::send(app, engine, first))
-        .await
-        .unwrap();
-    assert_eq!(
-        constraint(insert_as_http(&db, &NewOrder::send(app, engine, app.payout)).await),
-        "orders_current_receiver"
-    );
-
-    let relinked = unique_address();
-    link_wallet(&db, app.id, relinked).await;
-    assert_eq!(
-        constraint(insert_as_http(&db, &NewOrder::send(app, engine, first)).await),
-        "orders_current_receiver"
-    );
-    insert_as_http(&db, &NewOrder::send(app, engine, relinked))
-        .await
-        .unwrap();
-
-    // Another user's link of the same app does not count.
-    let unlinked_user = NewOrder {
-        receiving_user_id: Some("user-without-link"),
-        ..NewOrder::send(app, engine, relinked)
-    };
-    assert_eq!(
-        constraint(insert_as_http(&db, &unlinked_user).await),
-        "orders_current_receiver"
-    );
-
-    // Another app's link for the same user id does not count.
-    let other = seed_bare_app(&db).await;
-    assert_eq!(
-        constraint(insert_as_http(&db, &NewOrder::send(other, engine, relinked)).await),
-        "orders_current_receiver"
-    );
-}
-
 /// Rule 9: a receiver that is the address of a checkout contract row or of a token row, of any
-/// chain, is refused, even when it is the app's payout wallet or the user's wallet link.
+/// chain, is refused, even when it is the app's payout wallet.
 #[tokio::test]
 async fn a_new_order_pays_no_checkout_contract_and_no_token() {
     let db = TestDb::new().await;
@@ -227,28 +162,10 @@ async fn a_new_order_pays_no_checkout_contract_and_no_token() {
             "orders_receiver_is_wallet",
             "{engine_address}"
         );
-        link_wallet(&db, app.id, engine_address).await;
-        assert_eq!(
-            constraint(insert_as_http(&db, &NewOrder::send(app, engine, engine_address)).await),
-            "orders_receiver_is_wallet",
-            "{engine_address}"
-        );
     }
 
     set_payout(&db, app.id, app.payout).await;
     insert_as_http(&db, &NewOrder::purchase(app, engine))
-        .await
-        .unwrap();
-    let wallet = unique_address();
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    sqlx::query("UPDATE wallet_links SET address = $2 WHERE app_id = $1")
-        .bind(Db(app.id))
-        .bind(Db(wallet))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    insert_as_http(&db, &NewOrder::send(app, engine, wallet))
         .await
         .unwrap();
 }
@@ -330,10 +247,9 @@ async fn change_payout(
     tx.commit().await
 }
 
-/// Rule 8 at the same moment, for a purchase. A new order holds its app row until it commits, so a
-/// payout wallet change waits for an uncommitted order, and the order keeps the wallet it was
-/// checked against. An order inserted while a change is uncommitted waits, and is then checked
-/// against the new wallet.
+/// Rule 8 at the same moment. A new order holds its app row until it commits, so a payout wallet
+/// change waits for an uncommitted order, and the order keeps the wallet it was checked against. An
+/// order inserted while a change is uncommitted waits, and is then checked against the new wallet.
 #[tokio::test]
 async fn a_payout_wallet_change_at_the_same_moment_does_not_slip_past() {
     let db = TestDb::new().await;
@@ -378,64 +294,6 @@ async fn a_payout_wallet_change_at_the_same_moment_does_not_slip_past() {
     assert_eq!(stored_receiver(&db, &second).await, None);
 }
 
-/// Rule 8 at the same moment, for a send. A new send holds the receiving user's wallet link until
-/// it commits, so a relink waits for an uncommitted send, and the send keeps the link it was
-/// checked against. A send inserted while a relink is uncommitted waits, and is then checked
-/// against the new link.
-#[tokio::test]
-async fn a_relink_at_the_same_moment_does_not_slip_past() {
-    let db = TestDb::new().await;
-    let engine = seed_engine(&db).await;
-    let app = seed_bare_app(&db).await;
-    let linked = unique_address();
-    link_wallet(&db, app.id, linked).await;
-    let relink = |address: Address| {
-        let http = db.http.clone();
-        async move {
-            let mut tx = http.begin(app.id).await?;
-            sqlx::query(
-                "UPDATE wallet_links SET address = $2, proven_at = now() WHERE user_id = $1",
-            )
-            .bind(RECEIVING_USER)
-            .bind(Db(address))
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await
-        }
-    };
-
-    let first = NewOrder::send(app, engine, linked);
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    insert_order(&mut *tx, &first).await.unwrap();
-    let relinked = unique_address();
-    let change = tokio::spawn(relink(relinked));
-    wait_until_blocked(&db, &change).await;
-    assert!(!change.is_finished(), "the relink did not wait");
-    tx.commit().await.unwrap();
-    change.await.unwrap().unwrap();
-    assert_eq!(stored_receiver(&db, &first).await, Some(linked));
-
-    let mut change = db.http.begin(app.id).await.unwrap();
-    sqlx::query("UPDATE wallet_links SET address = $2, proven_at = now() WHERE user_id = $1")
-        .bind(RECEIVING_USER)
-        .bind(Db(unique_address()))
-        .execute(&mut *change)
-        .await
-        .unwrap();
-    let second = NewOrder::send(app, engine, relinked);
-    let http = db.http.clone();
-    let order = second.clone();
-    let insert = tokio::spawn(async move {
-        let mut tx = http.begin(order.app).await?;
-        insert_order(&mut *tx, &order).await?;
-        tx.commit().await
-    });
-    wait_until_blocked(&db, &insert).await;
-    change.commit().await.unwrap();
-    assert_eq!(constraint(insert.await.unwrap()), "orders_current_receiver");
-    assert_eq!(stored_receiver(&db, &second).await, None);
-}
-
 /// Inserts `order` as `honist_http` and commits it, in a task of its own.
 fn insert_in_a_task(
     db: &TestDb,
@@ -467,27 +325,10 @@ async fn insert_while_another_is_open(db: &TestDb, first: &NewOrder, second: &Ne
     assert_eq!(stored_receiver(db, second).await, Some(second.receiver));
 }
 
-/// Rule 8 locks the receiving user's wallet link row in share mode, so a send inserted while
-/// another send to the same user is uncommitted does not wait for it.
+/// Rule 8 locks the app row in share mode, so an order inserted while another order of the same
+/// app is uncommitted does not wait for it.
 #[tokio::test]
-async fn sends_to_one_user_do_not_wait_for_each_other() {
-    let db = TestDb::new().await;
-    let engine = seed_engine(&db).await;
-    let app = seed_bare_app(&db).await;
-    let linked = unique_address();
-    link_wallet(&db, app.id, linked).await;
-    insert_while_another_is_open(
-        &db,
-        &NewOrder::send(app, engine, linked),
-        &NewOrder::send(app, engine, linked),
-    )
-    .await;
-}
-
-/// Rule 8 locks the app row in share mode, so a purchase inserted while another purchase of the
-/// same app is uncommitted does not wait for it.
-#[tokio::test]
-async fn purchases_of_one_app_do_not_wait_for_each_other() {
+async fn orders_of_one_app_do_not_wait_for_each_other() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let app = seed_bare_app(&db).await;

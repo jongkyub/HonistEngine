@@ -10,8 +10,8 @@ use futures_util::future::join_all;
 use honist_api::PublicOrigin;
 use honist_api::payout_page::{
     DEFAULT_PAGE_LIFETIME, MAX_MESSAGE_BODY_BYTES, MAX_PAGE_LIFETIME, MAX_PROOF_BODY_BYTES,
-    MESSAGE_PATH, PAGE_PATH, PROOF_PATH, PageAddress, Registration, StartError,
-    start_payout_change, start_registration,
+    MESSAGE_PATH, MIN_PAGE_LIFETIME, PAGE_PATH, PROOF_PATH, PageAddress, PageLifetime,
+    Registration, StartError, start_payout_change, start_registration,
 };
 use honist_api::wallet_proof::{Proof, ProofError, ProviderName, Providers, prove};
 use honist_db::{AppId, Db};
@@ -989,6 +989,36 @@ async fn no_api_key_route_changes_a_payout_wallet() {
         error.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("42501")
     );
+}
+
+/// A page lifetime lies from `MIN_PAGE_LIFETIME`, one second, to `MAX_PAGE_LIFETIME`, a day, both
+/// included: `PageLifetime` refuses a nanosecond and a second outside each bound. Between them it
+/// counts whole seconds: 1.999 seconds is a lifetime of 1 second, and a day less a millisecond is
+/// one of 86399 seconds.
+#[test]
+fn a_page_lifetime_is_whole_seconds_from_a_second_to_a_day() {
+    const NANOSECOND: Duration = Duration::from_nanos(1);
+    const SECOND: Duration = Duration::from_secs(1);
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    assert_eq!((MIN_PAGE_LIFETIME, MAX_PAGE_LIFETIME), (SECOND, DAY));
+    for outside in [
+        Duration::ZERO,
+        MIN_PAGE_LIFETIME - NANOSECOND,
+        MAX_PAGE_LIFETIME + NANOSECOND,
+        MAX_PAGE_LIFETIME + SECOND,
+        Duration::MAX,
+    ] {
+        assert_eq!(PageLifetime::new(outside), None, "{outside:?}");
+    }
+    for (inside, seconds) in [
+        (MIN_PAGE_LIFETIME, 1),
+        (Duration::from_millis(1_999), 1),
+        (Duration::from_millis(86_399_999), 86_399),
+        (MAX_PAGE_LIFETIME, 86_400),
+    ] {
+        let lifetime = PageLifetime::new(inside).expect("a lifetime within the bounds");
+        assert_eq!(lifetime.seconds(), seconds, "{inside:?}");
+    }
 }
 
 /// A page lives from one second to `MAX_PAGE_LIFETIME`. A lifetime under a second, one second over

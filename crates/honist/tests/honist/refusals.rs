@@ -18,7 +18,7 @@ use crate::support::checkout::{self, Contract, EIGHTEEN_DECIMALS_CODE};
 use crate::support::engine::{field, run_to_end};
 use crate::support::hook::Hook;
 use crate::support::proxy::{Behavior, Fault, Proxy, Read};
-use crate::support::{CHAIN, Deployment, SOON};
+use crate::support::{CHAIN, Deployment, SOON, post_order};
 
 /// Base's chain id, which a provider of the wrong network reports.
 const BASE: &str = "0x2105";
@@ -1349,10 +1349,13 @@ mod keys {
         deployment.remove("WEBHOOK_KEY_PLAIN");
         deployment.set("WEBHOOK_KEY_FILE", &path);
         deployment.set("WEBHOOK_KEY_PASSPHRASE", &passphrase);
-        let (engine, _) = deployment.start().await;
+        let (engine, address) = deployment.start().await;
+        deployment.wait_stored_head().await;
+        let (status, order) = post_order(&address, &app, "order-1").await;
+        assert_eq!(status, StatusCode::CREATED.as_u16(), "{order}");
         // The file's key opens the app's webhook secret, which the delivered message verifies
         // with.
-        deployment.add_message(&app).await;
+        deployment.expire(&order).await;
         let (headers, body) = hook.first(SOON).await;
         standardwebhooks::Webhook::new(&app.webhook_secret)
             .expect("secret")
@@ -1568,27 +1571,6 @@ mod settings {
             ]
         })
         .await;
-    }
-
-    /// `LINK_PAGE_TTL` outside the page lifetime's bounds of 1 second to 24 hours, or not a whole
-    /// number of seconds. Unset, it takes its default, which the good start shows.
-    #[tokio::test]
-    async fn a_link_page_lifetime_out_of_its_bounds() {
-        let mut deployment = Deployment::new().await;
-        deployment.add_row_in_use(&deployment.contract).await;
-        for value in ["0", "86401", "-1", "1.5", "soon"] {
-            eprintln!("LINK_PAGE_TTL={value}");
-            deployment.set("LINK_PAGE_TTL", value);
-            let engine = deployment.refused("settings").await;
-            let last = engine.events().pop().expect("event");
-            assert!(field(&last, "reason").contains("LINK_PAGE_TTL"), "{last}");
-        }
-        for value in ["1", "86400"] {
-            eprintln!("LINK_PAGE_TTL={value}");
-            deployment.set("LINK_PAGE_TTL", value);
-            let (engine, _) = deployment.start().await;
-            deployment.stop(engine).await;
-        }
     }
 
     /// `PAY_CUTOFF_SECONDS` as long as the order lifetime or longer, or not a whole number of

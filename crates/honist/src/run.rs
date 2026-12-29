@@ -11,7 +11,6 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Body as AxumBody;
 use bytes::Bytes;
-use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers as ProofProviders;
 use honist_api::{ApiState, MAX_PUBLIC_REQUESTS, PageNode, PublicOrigin, WalletConnect, router};
 use honist_chain::{ChainReader, Endpoints, ReaderError, StartError};
@@ -93,7 +92,6 @@ struct Engine {
     order_ttl: Duration,
     public_origin: PublicOrigin,
     proof_providers: ProofProviders,
-    link_page_lifetime: PageLifetime,
     pay_cutoff: Duration,
     page_node: PageNode,
     reader_lock_alert_after: Duration,
@@ -109,7 +107,6 @@ pub async fn run() -> ExitCode {
         chain = settings.chain.chain.get(),
         listen = %settings.listen,
         order_ttl_seconds = settings.order_ttl.as_secs(),
-        link_page_ttl_seconds = settings.link_page_lifetime.seconds(),
         pay_cutoff_seconds = settings.pay_cutoff.as_secs(),
         reader_lock_alert_after_seconds = settings.reader_lock_alert_after.as_secs(),
         walletconnect = settings.walletconnect.is_some(),
@@ -145,7 +142,6 @@ async fn start(settings: RunSettings, notes: &mut PoolNotes) -> Result<Engine, R
         signing_key,
         webhook_key,
         order_ttl,
-        link_page_lifetime,
         pay_cutoff,
         reader_lock_alert_after,
         walletconnect,
@@ -228,7 +224,6 @@ async fn start(settings: RunSettings, notes: &mut PoolNotes) -> Result<Engine, R
         order_ttl,
         public_origin,
         proof_providers,
-        link_page_lifetime,
         pay_cutoff,
         page_node,
         reader_lock_alert_after,
@@ -274,7 +269,6 @@ impl Engine {
             order_ttl,
             public_origin,
             proof_providers,
-            link_page_lifetime,
             pay_cutoff,
             page_node,
             reader_lock_alert_after,
@@ -308,7 +302,6 @@ impl Engine {
             worker: page_worker,
             public_origin,
             providers: proof_providers,
-            link_page_lifetime,
             pay_cutoff,
             page_node,
             walletconnect,

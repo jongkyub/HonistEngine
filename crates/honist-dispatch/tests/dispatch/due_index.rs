@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::support::{Behavior, Captured, Receiver, TestDb, TestKey, add_app, add_message};
 
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 /// The index as `pg_indexes` shows it: the undelivered messages by `next_attempt_at`.
 const DUE_INDEX: &str = "CREATE INDEX messages_due_idx ON public.messages USING btree \
                          (next_attempt_at) WHERE (delivered_at IS NULL)";

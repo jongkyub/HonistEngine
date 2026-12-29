@@ -1,16 +1,15 @@
 //! What a payment record does to its order beyond the grid: a payment past the deadline, an
 //! order id no order holds, an order of another checkout contract, a crash before the commit,
-//! two matching payments, a restart, and the body of a send's message.
+//! two matching payments, and a restart.
 
 use alloy_primitives::{Address, B256, U256};
 use honist_checkout::{Amount, Deadline, ORDER_PAID_TOPIC0, RETIRED_TOPIC0};
 use honist_db::Db;
-use serde_json::json;
 
 use crate::support::CHAIN;
 use crate::support::alerts::Alerts;
 use crate::support::checkout::{order_paid, paying_transfer, raw_log};
-use crate::support::orders::{History, RECEIVING_USER, assert_message};
+use crate::support::orders::History;
 use crate::support::shop::{InUse, Shop, names};
 
 /// A matching payment in a block whose time is past the order's deadline alerts in every status:
@@ -350,38 +349,6 @@ async fn two_live_matching_payments_never_both_pay_one_order() {
             .collect();
         assert_eq!(kinds, vec!["unsafe", "duplicate_payment"]);
     }
-    assert_eq!(alerts.take(), vec![]);
-}
-
-/// A send's snapshot names its receiving user.
-#[tokio::test]
-async fn a_send_s_message_names_the_receiving_user() {
-    let (alerts, _guard) = Alerts::catch();
-    let mut shop = Shop::open(InUse::Checkout).await;
-    let terms = shop.terms().await;
-    let order = shop
-        .db
-        .create_send(
-            shop.app,
-            shop.checkout_row,
-            &shop.checkout.deployment(),
-            &terms,
-        )
-        .await;
-    shop.pay(&order).await;
-    shop.poll().await;
-
-    let mut snapshot = order.snapshot("unsafe", 1);
-    snapshot["kind"] = json!("send");
-    snapshot["receiving_user_id"] = json!(RECEIVING_USER);
-    let messages = shop.db.messages(order.id).await;
-    assert_eq!(messages.len(), 1);
-    assert_message(
-        &messages[0],
-        1,
-        "unsafe",
-        json!({"order": snapshot, "payer": shop.checkout.payer.to_checksum(None)}),
-    );
     assert_eq!(alerts.take(), vec![]);
 }
 

@@ -9,7 +9,7 @@ use crate::support::{
     refusing_url, seconds, unix_now, verify,
 };
 
-const BODY: &str = "{\"type\":\"wallet_linked\", \"user_id\":\"user-1\"}\n";
+const BODY: &str = "{\"type\":\"expired\", \"user_id\":\"user-1\"}\n";
 const MINUTE: i64 = 60;
 const HOUR: i64 = 60 * MINUTE;
 

@@ -14,11 +14,8 @@ const PROJECT_ID: &str = "WALLETCONNECT_PROJECT_ID";
 /// The variable that names the real file for the test that needs it.
 const REAL_FILE_VAR: &str = "HONIST_TEST_WALLETCONNECT_FILE";
 const A_PROJECT_ID: &str = "0123456789abcdef0123456789abcdef";
-/// Where the engine serves the file on the checkout page and on the link page.
-const SERVED: [&str; 2] = [
-    "/checkout/files/vendor/walletconnect.js",
-    "/v1/link-page/files/vendor/walletconnect.js",
-];
+/// Where the engine serves the file for the checkout page.
+const SERVED: &str = "/checkout/files/vendor/walletconnect.js";
 
 /// A folder of the test's own, removed when dropped.
 struct Folder(PathBuf);
@@ -127,8 +124,8 @@ async fn a_walletconnect_file_that_is_missing_or_not_the_pinned_one_refuses_the_
     }
 }
 
-/// With the real file, the engine starts and serves the bytes it read at start on both pages,
-/// also after the file is gone.
+/// With the real file, the engine starts and serves the bytes it read at start, also after the
+/// file is gone.
 #[tokio::test]
 #[ignore = "needs the real file: HONIST_TEST_WALLETCONNECT_FILE (run `just walletconnect`)"]
 async fn the_real_walletconnect_file_starts_the_engine_and_is_served_as_read() {
@@ -141,16 +138,13 @@ async fn the_real_walletconnect_file_starts_the_engine_and_is_served_as_read() {
     deployment.set(PROJECT_ID, A_PROJECT_ID);
     let (engine, address) = deployment.start().await;
     std::fs::remove_file(&path).expect("remove the copy");
-    for served in SERVED {
-        let response = reqwest::get(format!("http://{address}{served}"))
-            .await
-            .expect("request");
-        assert_eq!(response.status().as_u16(), 200, "{served}");
-        assert_eq!(
-            response.bytes().await.expect("body").as_ref(),
-            bytes.as_slice(),
-            "{served}"
-        );
-    }
+    let response = reqwest::get(format!("http://{address}{SERVED}"))
+        .await
+        .expect("request");
+    assert_eq!(response.status().as_u16(), 200);
+    assert_eq!(
+        response.bytes().await.expect("body").as_ref(),
+        bytes.as_slice()
+    );
     drop(engine);
 }

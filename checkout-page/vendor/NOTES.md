@@ -40,7 +40,7 @@ Every comparison is byte for byte between the bundled `sourcesContent` and the s
 
 ## The two style hashes
 
-The pages' content policy admits the two styles the file writes into a page through two `'sha256-…'` sources in `style-src` (`BASE_ACCOUNT_STYLES` in `crates/honist-api/src/checkout_page/mod.rs`). Each source is the base64 of the SHA-256 of the style's text, as UTF-8 bytes. Each text is one JavaScript string literal in the file, read the way JavaScript reads it: the escapes `\n`, `\t`, `\\`, `\'`, and `\"` become the characters they stand for, and nothing else changes.
+The page's content policy admits the two styles the file writes into the page through two `'sha256-…'` sources in `style-src` (`BASE_ACCOUNT_STYLES` in `crates/honist-api/src/checkout_page/mod.rs`). Each source is the base64 of the SHA-256 of the style's text, as UTF-8 bytes. Each text is one JavaScript string literal in the file, read the way JavaScript reads it: the escapes `\n`, `\t`, `\\`, `\'`, and `\"` become the characters they stand for, and nothing else changes.
 
 - The dialog's style: the literal right after `ah("style",{children:`, 5,813 characters, `sha256-AnYKu8C/vACW5JPyxc9C9CqxUGObSSym1Rr2+XWG2FY=`.
 - The dialog's font: the literal right after `e.textContent=`, the one that starts with `'\n@font-face`, 52,287 characters, `sha256-V5jbPU7pNQazG6hMJKOsXb9rC5Tj0GlLGy1+yKHBeUk=`.
@@ -49,7 +49,7 @@ The minifier names `ah` and `e` belong to this version; another version can name
 
 The file writes both styles only when it shows its dialog, after the browser blocked its window. A wrong hash, for either style, makes these tests fail:
 
-- `checkout_page::pages::base_account::a_blocked_base_account_window_opens_from_the_sdks_dialog` and `checkout_page::pages::base_account::a_blocked_base_account_window_on_the_link_page_opens_from_the_sdks_dialog`, at "policy violations with the SDK's dialog on screen": the browser refuses the style (`style-src-elem`), and the test reads that refusal. These two tests check the hashes against the file.
-- `checkout_page::routes::the_page_and_its_files_carry_the_security_headers` and `link_pages::the_link_page_loads_its_script_and_style_from_the_engine`, which compare the whole policy with their own copy of it. They fail when the constant changes, whether or not the new hash fits the file.
+- `checkout_page::pages::base_account::a_blocked_base_account_window_opens_from_the_sdks_dialog`, at "policy violations with the SDK's dialog on screen": the browser refuses the style (`style-src-elem`), and the test reads that refusal. This test checks the hashes against the file.
+- `checkout_page::routes::the_page_and_its_files_carry_the_security_headers`, which compares the whole policy with its own copy of it. It fails when the constant changes, whether or not the new hash fits the file.
 
 A payment through Base Account whose window opens at the first try passes with either hash wrong.

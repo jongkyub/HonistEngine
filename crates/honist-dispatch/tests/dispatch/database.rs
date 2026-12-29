@@ -16,7 +16,7 @@ use crate::support::{
     add_message, seconds, wait_until,
 };
 
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 const OK: u16 = 200;
 const SERVER_ERROR: u16 = 500;
 /// One attempt's bound, from `docs/requirements.md` (appendix line "Webhooks").

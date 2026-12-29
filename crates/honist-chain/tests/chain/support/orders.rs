@@ -11,8 +11,6 @@ use super::TestDb;
 
 /// The user every test order belongs to.
 pub const USER: &str = "user-1";
-/// The receiving user of a send.
-pub const RECEIVING_USER: &str = "user-2";
 /// A signature's length. The database stores it and checks nothing in it.
 const SIGNATURE_LEN: usize = 65;
 /// The block number a history row that [`TestDb::status_change`] writes names.
@@ -94,7 +92,6 @@ impl Order {
     pub fn snapshot(&self, status: &str, sequence: i64) -> Value {
         json!({
             "id": self.id.as_uuid().to_string(),
-            "kind": "purchase",
             "user_id": USER,
             "token": {
                 "chain_id": self.chain.get(),
@@ -201,7 +198,7 @@ impl TestDb {
             .expect("verify");
     }
 
-    /// Creates a purchase of `terms` for `app`, signed for checkout contract row `contract`, which
+    /// Creates an order of `terms` for `app`, signed for checkout contract row `contract`, which
     /// is `deployment`, as the HTTP path creates one.
     pub async fn create_order(
         &self,
@@ -209,43 +206,6 @@ impl TestDb {
         contract: i64,
         deployment: &CheckoutDeployment,
         terms: &OrderTerms,
-    ) -> Order {
-        self.insert_order(app, contract, deployment, terms, None)
-            .await
-    }
-
-    /// Creates a send of `terms` from `USER` to `RECEIVING_USER`, whose wallet link holds the
-    /// terms' receiver, as the HTTP path creates one.
-    pub async fn create_send(
-        &self,
-        app: AppId,
-        contract: i64,
-        deployment: &CheckoutDeployment,
-        terms: &OrderTerms,
-    ) -> Order {
-        let mut tx = self.http.begin(app).await.expect("begin");
-        sqlx::query(
-            "INSERT INTO wallet_links (app_id, user_id, address, proven_at) \
-             VALUES ($1, $2, $3, now())",
-        )
-        .bind(Db(app))
-        .bind(RECEIVING_USER)
-        .bind(Db(terms.receiver.get()))
-        .execute(&mut *tx)
-        .await
-        .expect("wallet link");
-        tx.commit().await.expect("commit");
-        self.insert_order(app, contract, deployment, terms, Some(RECEIVING_USER))
-            .await
-    }
-
-    async fn insert_order(
-        &self,
-        app: AppId,
-        contract: i64,
-        deployment: &CheckoutDeployment,
-        terms: &OrderTerms,
-        receiving_user: Option<&str>,
     ) -> Order {
         let token: i64 =
             sqlx::query_scalar("SELECT id FROM tokens WHERE chain_id = $1 AND address = $2")
@@ -266,20 +226,14 @@ impl TestDb {
         let terms_digest = deployment.terms_digest(terms);
         let mut tx = self.http.begin(app).await.expect("begin");
         sqlx::query(
-            "INSERT INTO orders (id, app_id, kind, user_id, receiving_user_id, receiver, token_id, \
-                 amount, deadline, checkout_contract_id, terms_digest, signature, request_id, \
-                 request_hash, created_block) \
-             VALUES ($1, $2, $3::order_kind, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+            "INSERT INTO orders (id, app_id, user_id, receiver, token_id, amount, deadline, \
+                 checkout_contract_id, terms_digest, signature, request_id, request_hash, \
+                 created_block) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
         )
         .bind(Db(terms.order_id))
         .bind(Db(app))
-        .bind(if receiving_user.is_some() {
-            "send"
-        } else {
-            "purchase"
-        })
         .bind(USER)
-        .bind(receiving_user)
         .bind(Db(terms.receiver.get()))
         .bind(token)
         .bind(Db(terms.amount))

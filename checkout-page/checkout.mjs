@@ -82,7 +82,6 @@ const UINT64_LIMIT = 1n << 64n;
 const RECOVERY_BASE = 27n;
 const RECOVERY_IDS = [27n, 28n];
 const DIGITS = /^(?:0|[1-9][0-9]*)$/;
-const ORDER_KINDS = ["purchase", "send"];
 const ORDER_STATUSES = ["waiting", "unsafe", "finalized", "expired"];
 
 /** How long the page waits for its approval to reach the chain. Base Sepolia made one block every
@@ -204,7 +203,6 @@ export function parseOrder(json) {
     chainId: digits(json.chain_id),
     decimals: json.token_decimals,
     appName: json.app_name,
-    kind: oneOf(json.kind, ORDER_KINDS),
     status: oneOf(json.status, ORDER_STATUSES),
     payCutoff: digits(json.pay_cutoff_seconds),
     node: json.node,

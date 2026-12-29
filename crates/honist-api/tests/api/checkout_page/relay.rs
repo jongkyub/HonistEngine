@@ -81,13 +81,6 @@ const SETTLE_TAG: u64 = 1102;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
-/// One text frame, with the connection it went over.
-#[derive(Clone, Debug)]
-pub struct Frame {
-    pub connection: u64,
-    pub text: String,
-}
-
 /// One WebSocket connection, numbered from 1 in the order the upgrades arrived.
 #[derive(Clone, Debug)]
 pub struct Connection {
@@ -120,7 +113,6 @@ enum Outgoing {
 #[derive(Default)]
 struct State {
     connections: Vec<Connection>,
-    frames: Vec<Frame>,
     outboxes: HashMap<u64, mpsc::UnboundedSender<Outgoing>>,
     subscriptions: HashMap<u64, HashSet<String>>,
     kept: Vec<Kept>,
@@ -164,11 +156,6 @@ pub fn relay() -> &'static Relay {
 impl Relay {
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// Every text frame so far, each way, in the order the relay read or queued them.
-    pub fn frames(&self) -> Vec<Frame> {
-        self.state.lock().expect("relay state").frames.clone()
     }
 
     pub fn connections(&self) -> Vec<Connection> {
@@ -312,7 +299,7 @@ async fn connection<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     message = Some((first, whole));
                 } else if first == OPCODE_TEXT {
                     let text = String::from_utf8_lossy(&whole).into_owned();
-                    received(&state, id, text);
+                    received(&state, id, &text);
                 }
             }
             _ => break,
@@ -376,15 +363,11 @@ fn frame_bytes(opcode: u8, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// Records a text frame from connection `from` and answers it when it is a request. A frame with
-/// no `method` is the browser's answer to an `irn_subscription`, which needs nothing back.
-fn received(state: &Mutex<State>, from: u64, text: String) {
+/// Answers a text frame from connection `from` when it is a request. A frame with no `method` is
+/// the browser's answer to an `irn_subscription`, which needs nothing back.
+fn received(state: &Mutex<State>, from: u64, text: &str) {
     let mut state = state.lock().expect("relay state");
-    let request: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    state.frames.push(Frame {
-        connection: from,
-        text,
-    });
+    let request: Value = serde_json::from_str(text).unwrap_or(Value::Null);
     let Some(method) = request["method"].as_str() else {
         return;
     };
@@ -396,9 +379,9 @@ fn received(state: &Mutex<State>, from: u64, text: String) {
             "error": {"code": code, "message": message},
         }),
     };
-    send(&mut state, from, answer);
+    send(&state, from, &answer);
     for (connection, request) in std::mem::take(&mut state.due) {
-        send(&mut state, connection, request);
+        send(&state, connection, &request);
     }
 }
 
@@ -616,12 +599,10 @@ fn deliver(state: &mut State, connection: u64, data: Value) {
     state.due.push((connection, request));
 }
 
-fn send(state: &mut State, connection: u64, message: Value) {
-    let text = message.to_string();
+fn send(state: &State, connection: u64, message: &Value) {
     if let Some(outbox) = state.outboxes.get(&connection) {
-        let _ = outbox.send(Outgoing::Text(text.clone()));
+        let _ = outbox.send(Outgoing::Text(message.to_string()));
     }
-    state.frames.push(Frame { connection, text });
 }
 
 /// The phone wallet. A test serves it from a server on 127.0.0.1, with the file at an address the

@@ -14,7 +14,7 @@
 -- Values the chain defines. Postgres has no fixed-length bytea, so a domain checks the length.
 CREATE DOMAIN evm_address AS bytea
     CONSTRAINT evm_address_length CHECK (octet_length(VALUE) = 20);
--- An address the engine writes from its own choice or a user's proof, never the zero address.
+-- An address the engine writes from its own choice or a wallet's proof, never the zero address.
 -- The fields of a checkout contract's log stay evm_address, because the contract can emit zero.
 CREATE DOMAIN nonzero_address AS evm_address
     CONSTRAINT nonzero_address_check CHECK (VALUE <> '\x0000000000000000000000000000000000000000'::bytea);
@@ -39,7 +39,6 @@ CREATE DOMAIN uint64 AS numeric
 CREATE DOMAIN nonnegative_bigint AS bigint
     CONSTRAINT nonnegative_bigint_check CHECK (VALUE >= 0);
 
-CREATE TYPE order_kind AS ENUM ('purchase', 'send');
 CREATE TYPE order_status AS ENUM ('waiting', 'unsafe', 'finalized', 'expired');
 CREATE TYPE order_history_event AS ENUM (
     'status_change',
@@ -56,8 +55,7 @@ CREATE TYPE message_kind AS ENUM (
     'reversed',
     'expired',
     'duplicate_payment',
-    'payment_held',
-    'wallet_linked'
+    'payment_held'
 );
 
 -- The message an order history row calls for, or null when it calls for none.
@@ -173,31 +171,6 @@ CREATE TABLE apps (
     webhook_secret_nonce bytea NOT NULL
 );
 
--- At most one per user per app (docs/adr/0001-one-wallet-link-per-user.md).
-CREATE TABLE wallet_links (
-    app_id uuid NOT NULL REFERENCES apps (id),
-    user_id text NOT NULL,
-    address nonzero_address NOT NULL,
-    proven_at timestamptz NOT NULL,
-    PRIMARY KEY (app_id, user_id)
-);
-
-CREATE TABLE link_pages (
-    -- SHA-256 of the page token.
-    token_hash bytes32 PRIMARY KEY,
-    app_id uuid NOT NULL REFERENCES apps (id),
-    user_id text NOT NULL,
-    -- The message a wallet signs on the page states both times.
-    created_at timestamptz NOT NULL,
-    expires_at timestamptz NOT NULL,
-    -- Set once, when the page links a wallet, and only before expires_at.
-    used_at timestamptz,
-    -- The proofs the page has taken. Each is counted before the engine reads the chain for it,
-    -- and the engine takes no proof once the count reaches its limit.
-    proof_attempts smallint NOT NULL DEFAULT 0,
-    CONSTRAINT link_pages_used_before_expiry CHECK (expires_at > used_at)
-);
-
 -- A page that waits for a payout wallet proof (docs/requirements.md item 1, decision 12): the
 -- registration of a new app, which holds the new app's row until a wallet proves itself on the
 -- page, or a payout wallet change of an existing app. Only honist_worker reads and writes it: no
@@ -237,9 +210,7 @@ CREATE TABLE payout_pages (
 CREATE TABLE orders (
     id uuid PRIMARY KEY,
     app_id uuid NOT NULL REFERENCES apps (id),
-    kind order_kind NOT NULL,
     user_id text NOT NULL,
-    receiving_user_id text,
     receiver nonzero_address NOT NULL,
     token_id bigint NOT NULL REFERENCES tokens (id),
     amount token_amount NOT NULL,
@@ -266,8 +237,6 @@ CREATE TABLE orders (
     -- The terms digest covers the order id, so two orders never share one. A payment record
     -- matches an order by its digest, so one payment matches one order only.
     CONSTRAINT orders_one_per_terms_digest UNIQUE (terms_digest),
-    -- A send names its receiving user, and a purchase names none.
-    CONSTRAINT orders_receiving_user_id_check CHECK ((kind = 'send') = (receiving_user_id IS NOT NULL)),
     -- Unsafe and finalized are the statuses with a payment record, and the payer comes with it.
     CONSTRAINT orders_unsafe_has_record CHECK (
         (status IN ('unsafe', 'finalized')) = (payment_record_id IS NOT NULL)
@@ -322,10 +291,10 @@ CREATE TRIGGER order_history_append_only
 
 CREATE TABLE messages (
     event_id uuid PRIMARY KEY,
-    app_id uuid NOT NULL REFERENCES apps (id),
-    order_id uuid,
+    app_id uuid NOT NULL,
+    order_id uuid NOT NULL,
     -- The sequence of the order_history row the message reports.
-    sequence nonnegative_bigint,
+    sequence nonnegative_bigint NOT NULL,
     kind message_kind NOT NULL,
     -- Written once at insert and sent unchanged on every retry.
     body text NOT NULL,
@@ -333,17 +302,9 @@ CREATE TABLE messages (
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
     delivered_at timestamptz,
     UNIQUE (order_id, sequence),
-    -- An order message reports an existing history row of its own app, with the kind that row
-    -- calls for.
+    -- A message reports an existing history row of its own app, with the kind that row calls for.
     CONSTRAINT messages_order_history_fkey FOREIGN KEY (app_id, order_id, sequence, kind)
-        REFERENCES order_history (app_id, order_id, sequence, message_kind),
-    -- An order message names its order and sequence. A wallet_linked message has neither.
-    CONSTRAINT messages_order_check CHECK (
-        CASE
-            WHEN kind = 'wallet_linked' THEN order_id IS NULL AND sequence IS NULL
-            ELSE order_id IS NOT NULL AND sequence IS NOT NULL
-        END
-    )
+        REFERENCES order_history (app_id, order_id, sequence, message_kind)
 );
 
 -- The dispatcher's claim reads the undelivered messages that are due. Delivered rows stay in the
@@ -461,24 +422,6 @@ CREATE CONSTRAINT TRIGGER block_fingerprints_no_gap
     DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW EXECUTE FUNCTION block_fingerprints_check_delete();
 
--- A link page's used_at goes from null to a time once and never changes again.
-CREATE FUNCTION link_pages_check_update() RETURNS trigger
-LANGUAGE plpgsql
-SET search_path = pg_catalog, public, pg_temp
-AS $$
-BEGIN
-    IF OLD.used_at IS NOT NULL AND NEW.used_at IS DISTINCT FROM OLD.used_at THEN
-        RAISE EXCEPTION 'link page was used at %', OLD.used_at
-            USING ERRCODE = 'check_violation', CONSTRAINT = 'link_pages_used_once';
-    END IF;
-    RETURN NEW;
-END
-$$;
-
-CREATE TRIGGER link_pages_check_update
-    BEFORE UPDATE ON link_pages
-    FOR EACH ROW EXECUTE FUNCTION link_pages_check_update();
-
 -- A payout page's used_at goes from null to a time once and never changes again.
 CREATE FUNCTION payout_pages_check_update() RETURNS trigger
 LANGUAGE plpgsql
@@ -517,12 +460,11 @@ BEGIN ATOMIC
 END;
 
 -- A new order pays a token through a checkout contract on the token's chain, the contract is in
--- use, and the receiver is the app's current payout wallet for a purchase or the receiving
--- user's current wallet link for a send, and is no checkout contract or token. The contract row,
--- the app row, and the wallet link row are each locked FOR SHARE until the order's transaction
--- ends, so the order is checked against each row as it stands once any transaction that changes
--- the row has ended. An AFTER trigger runs once row-level security and the foreign keys have
--- accepted the row.
+-- use, and the receiver is the app's current payout wallet and is no checkout contract or token.
+-- The contract row and the app row are each locked FOR SHARE until the order's transaction ends,
+-- so the order is checked against each row as it stands once any transaction that changes the row
+-- has ended. An AFTER trigger runs once row-level security and the foreign keys have accepted the
+-- row.
 CREATE FUNCTION orders_check_new() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public, pg_temp
@@ -534,14 +476,7 @@ DECLARE
 BEGIN
     contract := checkout_contract_for_new_order(NEW.checkout_contract_id);
     SELECT chain_id INTO token_chain_id FROM tokens WHERE id = NEW.token_id;
-    current_receiver := CASE NEW.kind
-        WHEN 'purchase' THEN payout_wallet_for_new_order(NEW.app_id)
-        WHEN 'send' THEN (
-            SELECT address FROM wallet_links
-            WHERE app_id = NEW.app_id AND user_id = NEW.receiving_user_id
-            FOR SHARE
-        )
-    END;
+    current_receiver := payout_wallet_for_new_order(NEW.app_id);
     IF token_chain_id <> contract.chain_id THEN
         RAISE EXCEPTION 'order % pays a token of chain % through a checkout contract of chain %',
                 NEW.id, token_chain_id, contract.chain_id
@@ -556,7 +491,7 @@ BEGIN
             USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_contract_in_use';
     END IF;
     IF NEW.receiver IS DISTINCT FROM current_receiver THEN
-        RAISE EXCEPTION 'order % pays %, not the current % wallet', NEW.id, NEW.receiver, NEW.kind
+        RAISE EXCEPTION 'order % pays %, not the current payout wallet', NEW.id, NEW.receiver
             USING ERRCODE = 'check_violation', CONSTRAINT = 'orders_current_receiver';
     END IF;
     IF EXISTS (SELECT FROM checkout_contracts WHERE address = NEW.receiver) THEN
@@ -780,16 +715,6 @@ ALTER TABLE apps FORCE ROW LEVEL SECURITY;
 CREATE POLICY apps_app_isolation ON apps
     USING (id = current_setting('app.app_id', true)::uuid);
 
-ALTER TABLE wallet_links ENABLE ROW LEVEL SECURITY;
-ALTER TABLE wallet_links FORCE ROW LEVEL SECURITY;
-CREATE POLICY wallet_links_app_isolation ON wallet_links
-    USING (app_id = current_setting('app.app_id', true)::uuid);
-
-ALTER TABLE link_pages ENABLE ROW LEVEL SECURITY;
-ALTER TABLE link_pages FORCE ROW LEVEL SECURITY;
-CREATE POLICY link_pages_app_isolation ON link_pages
-    USING (app_id = current_setting('app.app_id', true)::uuid);
-
 ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE orders FORCE ROW LEVEL SECURITY;
 CREATE POLICY orders_app_isolation ON orders
@@ -822,29 +747,23 @@ GRANT EXECUTE ON FUNCTION order_message_kind(order_history_event, order_status, 
 GRANT EXECUTE ON FUNCTION checkout_contract_for_new_order(bigint), payout_wallet_for_new_order(uuid)
     TO honist_http;
 
--- The HTTP path: order creation and lookup, wallet linking through link pages, and the
--- checkout page's reads. It never reads payment records, which hold every app's payers, or
--- messages. It reads only a block fingerprint's chain, number, and time, which order creation
--- needs for the newest block. It inserts a new order's columns only, so the order starts waiting
--- at sequence 0 with no payment record and no payer, and only wallet_linked messages, because an
--- order message needs the order and sequence columns.
-GRANT SELECT ON tokens, checkout_contracts, wallet_links, link_pages, orders, order_history TO honist_http;
+-- The HTTP path: order creation and lookup, and the checkout page's reads. It never reads payment
+-- records, which hold every app's payers, and neither reads nor writes messages. It reads only a
+-- block fingerprint's chain, number, and time, which order creation needs for the newest block. It
+-- inserts a new order's columns only, so the order starts waiting at sequence 0 with no payment
+-- record and no payer.
+GRANT SELECT ON tokens, checkout_contracts, orders, order_history TO honist_http;
 GRANT SELECT (id, name, payout_wallet, payout_wallet_proven_at, webhook_url, api_key_hash) ON apps
     TO honist_http;
 GRANT SELECT (chain_id, number, block_time) ON block_fingerprints TO honist_http;
-GRANT INSERT ON wallet_links TO honist_http;
-GRANT INSERT (token_hash, app_id, user_id, created_at, expires_at) ON link_pages TO honist_http;
-GRANT INSERT (id, app_id, kind, user_id, receiving_user_id, receiver, token_id, amount, deadline,
-    checkout_contract_id, terms_digest, signature, request_id, request_hash, created_block) ON orders
+GRANT INSERT (id, app_id, user_id, receiver, token_id, amount, deadline, checkout_contract_id,
+    terms_digest, signature, request_id, request_hash, created_block) ON orders
     TO honist_http;
-GRANT INSERT (event_id, app_id, kind, body) ON messages TO honist_http;
-GRANT UPDATE (address, proven_at) ON wallet_links TO honist_http;
-GRANT UPDATE (used_at, proof_attempts) ON link_pages TO honist_http;
 
--- Chain reading, message delivery, operator commands, and payout wallet proofs. Wallet links and
--- link pages belong to the HTTP path alone, and payout pages to the worker alone. An identity
--- column takes the next value of its sequence, so the worker inserts every other column of its
--- table and never an id of its own (OVERRIDING SYSTEM VALUE). A payout page is inserted unused.
+-- Chain reading, message delivery, operator commands, and payout wallet proofs. Payout pages
+-- belong to the worker alone. An identity column takes the next value of its sequence, so the
+-- worker inserts every other column of its table and never an id of its own (OVERRIDING SYSTEM
+-- VALUE). A payout page is inserted unused.
 GRANT SELECT ON apps, tokens, checkout_contracts, payment_records, block_fingerprints, orders,
     order_history, messages, payout_pages
     TO honist_worker;

@@ -8,7 +8,7 @@ This doc fixes the one shape every other part of the engine depends on: the term
 
 A user pays an order by calling the checkout contract from their own wallet. The contract does one thing. It moves the exact amount of the token from the caller to the receiver named in the order, once, before the deadline, and only when the engine signed those terms. The engine must also have signed a receiver check, dated at most 120 seconds before the payment's block, saying that this receiver is still the order's receiver. Everything else the contract refuses.
 
-The contract knows nothing about apps or users. A purchase and a user-to-user send are the same call. For a purchase the engine signs the app's payout wallet as the receiver. For a send it signs the receiving user's linked wallet.
+The contract knows nothing about apps or users. The engine signs the app's payout wallet as the receiver.
 
 ## The signed terms
 
@@ -19,7 +19,7 @@ The engine signs five fields, and the contract checks exactly those five.
 | order id | The order's UUIDv7 from the data model. | 16 bytes, the UUID's bytes unchanged |
 | token | The ERC-20 to pay in. USDC on Base Sepolia in V1. | address |
 | amount | Exact amount in the token's smallest unit, above zero. | 256-bit whole number |
-| receiver | Payout wallet for a purchase, linked wallet for a send. | address |
+| receiver | The app's payout wallet. | address |
 | deadline | Last second at which the payment is accepted. | 64-bit unix seconds |
 
 The signature also covers the chain id and the contract address, through the EIP-712 domain. A signature made for one deployment is dead on every other chain and every other contract.
@@ -30,7 +30,7 @@ There is no payer field. Whoever holds the signed terms can pay from their own w
 
 ## The receiver check
 
-A receiver can change after the engine signed an order. For example, a user whose wallet was stolen links a new one. The signed terms still name the stolen wallet, and they stay valid until their deadline. So the contract takes a payment only together with a receiver check. The receiver check is a second signature of the engine, made just before the payment. It says that the order's receiver was still current at a given chain time.
+The operator can replace an app's payout wallet after the engine signed an order, for example because the old one was stolen. The signed terms still name the stolen wallet, and they stay valid until their deadline. So the contract takes a payment only together with a receiver check. The receiver check is a second signature of the engine, made just before the payment. It says that the order's receiver was still current at a given chain time.
 
 | Field | Meaning | Type on chain |
 |---|---|---|
@@ -61,7 +61,7 @@ The contract runs these checks in this order, on both ways to pay. Every check r
 2. Already paid. The order id has a payer recorded on this contract.
 3. Expired. The block time is past the deadline. The boundary is inclusive. With deadline 1700000000, block time 1699999999 pays, 1700000000 pays, 1700000001 is refused.
 4. Zero amount. The signed amount is zero. Paying it moves no money, yet the engine would report the order as paid. The engine already refuses a zero amount when an app server asks for an order ([requirements.md](requirements.md)). The contract checks again, so that an engine bug cannot produce such a payment.
-5. Caller is receiver. The wallet that calls the contract is the order's receiver. A payment from that wallet to itself moves no money, yet the engine would report it as a purchase or a send.
+5. Caller is receiver. The wallet that calls the contract is the order's receiver. A payment from that wallet to itself moves no money, yet the engine would report the order as paid.
 6. Receiver is the contract. The order's receiver is the checkout contract itself. Such a payment would succeed, and the tokens could never leave the contract.
 7. Bad signature. The signature does not recover to the engine's signing address over these terms, this chain, and this contract. A wrong key, a tampered field, a wrong chain, and malformed bytes all fail the same way.
 8. Receiver check outside its window. The check time is later than the block time, or more than 120 seconds before it.
@@ -170,11 +170,12 @@ I7 rests on the two balances the token returns. A token whose code returns a fal
 
 ## Decisions
 
+Number 3 was about user-to-user sends, which are out of V1. The other decisions keep their numbers, because the code cites them.
+
 | # | Decision | Choice | Why |
 |---|---|---|---|
-| 1 | Who may pay an order | Anyone holding the signed terms, from their own wallet, unless that wallet is the receiver. Purchases and sends alike. The engine passes the payer's address to the app. | The engine does not know the paying wallet when the app creates the order. Binding a payer would force wallet linking before every purchase and every send. A payer check on sends cannot stop two users working together, because the sender can link a wallet the receiver controls. Someone who pays another user's order spends their own money: the receiver is paid once, and the user's own payment then fails and costs only its gas fee. A second look on 2026-12-09 kept this choice over naming the payer in terms signed at the pay click. Anyone with the order link could use that signing step, so a fake page could request terms that name its victim, and a named payer would not stop that theft. |
+| 1 | Who may pay an order | Anyone holding the signed terms, from their own wallet, unless that wallet is the receiver. The engine passes the payer's address to the app. | The engine does not know the paying wallet when the app creates the order. Binding a payer would force every user to prove a wallet before the app server could create the order. Someone who pays another user's order spends their own money: the receiver is paid once, and the user's own payment then fails and costs only its gas fee. A second look on 2026-12-09 kept this choice over naming the payer in terms signed at the pay click. Anyone with the order link could use that signing step, so a fake page could request terms that name its victim, and a named payer would not stop that theft. |
 | 2 | Order id on chain | 16 bytes, the UUID unchanged | The type holds exactly one UUID, so there is no padding rule to get wrong. The hex reads as the UUID without dashes on an explorer. |
-| 3 | Purchases and sends | One struct, one pair of pay functions | The contract does the same thing for both. Kind stays on the engine's order. |
 | 4 | Permit handling | Run every order check first, then try the permit, then check the allowance | Survives a copied permit. Never pulls from anyone but the caller. The contract refuses an expired order with a stale permit as expired, so the checkout page shows the real reason. |
 | 5 | Event contents | All five signed fields plus payer | The engine recomputes the terms digest from the event and compares it with the stored one. A misused key cannot mark a real order paid for 1 unit. |
 | 6 | Paid record | Payer address per order id | Same storage cost as a yes/no flag. It lets the engine refuse to mark an order expired when a node provider hid its payment. It never confirms a payment, because it does not say on which terms the order id was paid. |
@@ -182,7 +183,7 @@ I7 rests on the two balances the token returns. A token whose code returns a fal
 | 8 | Shape source | Rust reads the Solidity interface file | One source for field names, order, and types. |
 | 9 | Permit name and version | At each payment the checkout page reads the token's name and version with read-only calls, and uses the permit path only when the domain built from them equals the token's own domain separator. Otherwise it uses plain approval. | Nothing for the operator to type, the values stay current after a token upgrade, and the page never asks for a permit signature built from wrong values. |
 | 10 | Retiring a contract | A one-way retire switch on the contract, flipped with the signing key. For a bug or a leaked key the operator flips it at once; for a planned key rotation, after the old contract's last deadline is finalized. The engine reads the switch at a safe block on every poll, and marks the contract row retired and alerts the operator when both node providers show it flipped. Open orders never move to the new contract. | A retired contract stops taking payments on chain, so a bug cannot keep pulling USDC from users who left an approval on it. Moving an order would give it two live signatures, so a user could pay twice. A key thief who flips the switch only blocks payments, which a stolen key can already do. |
-| 11 | Payments that move no money | The contract refuses a zero amount and a caller who is the receiver | The engine would report either payment to the app as a purchase or a send while no money changed hands. Each check is one comparison on chain. |
+| 11 | Payments that move no money | The contract refuses a zero amount and a caller who is the receiver | The engine would report either payment to the app as paid while no money changed hands. Each check is one comparison on chain. |
 | 12 | An order whose receiver is the contract itself | The contract refuses it. The engine also refuses to sign an order whose receiver is the checkout contract or the order's token contract. | The payment would succeed and the tokens would be stuck, because the checkout contract has no function that sends tokens out. Tokens at a token contract's own address are out of the user's and the developer's reach in the same way. The contract itself accepts a receiver equal to the token contract or to the zero address. The engine signs neither, because its wallet address type refuses the zero address and its signer refuses the token contract. USDC on Base Sepolia also refuses a transfer to the zero address and to its own address (checked 2026-12-09 with read-only calls). |
 | 13 | Whether the contract checks what the receiver got | The contract reads the receiver's token balance before and after the transfer, and undoes the payment unless the balance rose by exactly the order amount. | A token that keeps a fee or moves nothing can't leave an order marked paid on chain. The check adds 3,984 gas to a payment, which is 2.4% to 4.3% of the call. That was measured with the real USDC contract on a fork of Base Sepolia at block 69,353,624. |
 | 14 | A receiver that changes after the order was signed | The contract takes a payment only with a receiver check whose check time lies at most 120 seconds before the payment's block. The check names the order id, the receiver, and the check time. | Signed terms stay valid until their deadline, so a payment confirmed minutes after a stolen wallet was replaced would still reach the stolen wallet. A check of the receiver on the checkout page runs before the wallet's confirmation, and a wallet can hold that confirmation open for minutes. The receiver check in the contract bounds the gap to 120 seconds. It costs a signature of the engine at every check of the checkout page, so no payment starts while the engine cannot answer. |
