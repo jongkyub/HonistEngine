@@ -183,16 +183,6 @@ mod providers {
     }
 
     #[tokio::test]
-    async fn every_failure_of_the_receiver_check_lifetime() {
-        every_failure_of(Read::ReceiverCheckLifetime).await;
-    }
-
-    #[tokio::test]
-    async fn every_failure_of_hash_receiver_check() {
-        every_failure_of(Read::ReceiverCheckDigest).await;
-    }
-
-    #[tokio::test]
     async fn the_refusal_names_how_the_provider_failed() {
         let deployment = ready().await;
         let status = StatusCode::SERVICE_UNAVAILABLE;
@@ -395,17 +385,6 @@ mod answers {
     #[tokio::test]
     async fn hash_order_terms_answers_that_are_not_one_word() {
         answers_that_are_not_one_word(Read::Digest, None).await;
-    }
-
-    #[tokio::test]
-    async fn receiver_check_lifetime_answers_that_are_not_one_word() {
-        let above_uint64 = format!("0x{:0>64}", format!("1{}", "0".repeat(16)));
-        answers_that_are_not_one_word(Read::ReceiverCheckLifetime, Some(above_uint64)).await;
-    }
-
-    #[tokio::test]
-    async fn hash_receiver_check_answers_that_are_not_one_word() {
-        answers_that_are_not_one_word(Read::ReceiverCheckDigest, None).await;
     }
 
     #[tokio::test]
@@ -1146,48 +1125,6 @@ mod contract {
     #[tokio::test]
     async fn one_provider_reads_another_digest() {
         either_provider_answers_wrong(Read::Digest, flip_last).await;
-    }
-
-    /// `honist_checkout::RECEIVER_CHECK_LIFETIME_SECONDS`, which the contract must hold.
-    const RECEIVER_CHECK_LIFETIME_SECONDS: u64 = 120;
-
-    #[tokio::test]
-    async fn a_contract_that_takes_a_receiver_check_for_another_lifetime() {
-        let deployment = ready().await;
-        for lifetime in [
-            RECEIVER_CHECK_LIFETIME_SECONDS - 1,
-            RECEIVER_CHECK_LIFETIME_SECONDS + 1,
-        ] {
-            eprintln!("both providers read a receiver check lifetime of {lifetime} s");
-            on_both(&deployment, |proxy| {
-                proxy.rewrite_read(Read::ReceiverCheckLifetime, move |result| {
-                    *result = word(lifetime);
-                });
-            });
-            deployment.refused("contract_receiver_check_lifetime").await;
-        }
-    }
-
-    #[tokio::test]
-    async fn one_provider_reads_another_receiver_check_lifetime() {
-        either_provider_answers_wrong(Read::ReceiverCheckLifetime, |result| {
-            *result = word(RECEIVER_CHECK_LIFETIME_SECONDS + 1);
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn a_contract_that_digests_the_probe_receiver_check_otherwise() {
-        let deployment = ready().await;
-        on_both(&deployment, |proxy| {
-            proxy.rewrite_read(Read::ReceiverCheckDigest, flip_last)
-        });
-        deployment.refused("contract_receiver_check_digest").await;
-    }
-
-    #[tokio::test]
-    async fn one_provider_reads_another_receiver_check_digest() {
-        either_provider_answers_wrong(Read::ReceiverCheckDigest, flip_last).await;
     }
 
     /// A row in use whose stored code hash is one byte off this release's code hash is refused

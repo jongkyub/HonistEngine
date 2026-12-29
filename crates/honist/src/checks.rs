@@ -12,8 +12,7 @@ use honist_api::wallet_proof::Providers as ProofProviders;
 use honist_api::{PageNode, WALLETCONNECT_SHA256, WalletConnect, pinned_walletconnect_file};
 use honist_chain::{Endpoints, ProviderName};
 use honist_checkout::{
-    Amount, ChainId, CheckedAt, CheckoutDeployment, Deadline, OrderId, OrderTerms,
-    RECEIVER_CHECK_LIFETIME_SECONDS, TokenAddress, WalletAddress,
+    Amount, ChainId, CheckoutDeployment, Deadline, OrderId, OrderTerms, TokenAddress, WalletAddress,
 };
 use honist_db::{AppId, Db, HTTP_ROLE, MIGRATOR, WORKER_ROLE, WorkerPool};
 use honist_dispatch::{SealedSecret, WebhookSecretKey, open_webhook_secret};
@@ -63,9 +62,6 @@ const PROBE_ORDER_ID: u128 = 0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10;
 const PROBE_AMOUNT: u128 = 0x1112_1314_1516_1718_191a_1b1c_1d1e_1f20;
 const PROBE_RECEIVER: Address = address!("2122232425262728292a2b2c2d2e2f3031323334");
 const PROBE_DEADLINE: u64 = 0x4142_4344_4546_4748;
-/// The `checkedAt` of the probe receiver check, whose digest the checkout contract must compute as
-/// the engine does: the probe order's id and receiver, at this time.
-const PROBE_CHECKED_AT: u64 = 0x5152_5354_5556_5758;
 
 /// A check of the start, named in its refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +84,6 @@ pub enum Check {
     ContractRetired,
     ContractSigner,
     ContractTermsDigest,
-    ContractReceiverCheckLifetime,
-    ContractReceiverCheckDigest,
     ContractCodeHash,
     ContractDeployedBlock,
     SigningKey,
@@ -121,8 +115,6 @@ impl Check {
             Self::ContractRetired => "contract_retired",
             Self::ContractSigner => "contract_signer",
             Self::ContractTermsDigest => "contract_terms_digest",
-            Self::ContractReceiverCheckLifetime => "contract_receiver_check_lifetime",
-            Self::ContractReceiverCheckDigest => "contract_receiver_check_digest",
             Self::ContractCodeHash => "contract_code_hash",
             Self::ContractDeployedBlock => "contract_deployed_block",
             Self::SigningKey => "signing_key",
@@ -769,9 +761,8 @@ pub async fn newest_verified_row(
 pub enum OnChain {
     /// Both providers read `retired()` as true.
     Retired,
-    /// Not retired, and its signing address, its digest of the probe, its receiver check
-    /// lifetime, its digest of the probe receiver check, and its code hash are the expected ones
-    /// through both providers.
+    /// Not retired, and its signing address, its digest of the probe, and its code hash are the
+    /// expected ones through both providers.
     Matches,
 }
 
@@ -795,9 +786,7 @@ fn probe(token: Address) -> Result<OrderTerms, Refusal> {
 /// The checks of `docs/checkout-contract.md` ("How the engine checks a new checkout contract")
 /// through both providers, `retired()` first: a retired contract gets no other check. Otherwise
 /// `SIGNER()` must be the deployment's signer, `hashOrderTerms` of the probe must be the engine's
-/// own digest of it, `RECEIVER_CHECK_LIFETIME()` must be the engine's
-/// `RECEIVER_CHECK_LIFETIME_SECONDS`, `hashReceiverCheck` of the probe receiver check must be the
-/// engine's own digest of it, and the code's `keccak256` must be `code_hash`.
+/// own digest of it, and the code's `keccak256` must be `code_hash`.
 pub async fn contract_on_chain(
     providers: &Providers,
     deployment: &CheckoutDeployment,
@@ -836,40 +825,8 @@ pub async fn contract_on_chain(
         deployment.terms_digest(&probe),
         "hashOrderTerms(probe)",
     )?;
-    receiver_check_on_chain(providers, deployment, &probe).await?;
     code_on_chain(providers, contract, code_hash).await?;
     Ok(OnChain::Matches)
-}
-
-/// The contract takes a receiver check for `RECEIVER_CHECK_LIFETIME_SECONDS` after its time, as
-/// the engine signs it, and digests the probe receiver check of `probe`'s order id and receiver as
-/// the engine does, through both providers.
-async fn receiver_check_on_chain(
-    providers: &Providers,
-    deployment: &CheckoutDeployment,
-    probe: &OrderTerms,
-) -> Result<(), Refusal> {
-    let lifetime = providers
-        .receiver_check_lifetime(deployment.contract)
-        .await
-        .map_err(|failed| Refusal::new(Check::ContractReceiverCheckLifetime, failed))?;
-    differs(
-        Check::ContractReceiverCheckLifetime,
-        lifetime,
-        RECEIVER_CHECK_LIFETIME_SECONDS,
-        "RECEIVER_CHECK_LIFETIME()",
-    )?;
-    let checked_at = CheckedAt::from_unix_seconds(PROBE_CHECKED_AT);
-    let digest = providers
-        .hash_receiver_check(deployment, probe, checked_at)
-        .await
-        .map_err(|failed| Refusal::new(Check::ContractReceiverCheckDigest, failed))?;
-    differs(
-        Check::ContractReceiverCheckDigest,
-        digest,
-        deployment.receiver_check_digest(probe, checked_at),
-        "hashReceiverCheck(probe)",
-    )
 }
 
 /// `SIGNER()` of the deployment's contract is the deployment's signer, through both providers.
@@ -987,7 +944,6 @@ mod tests {
             &PROBE_AMOUNT.to_be_bytes(),
             PROBE_RECEIVER.as_slice(),
             &PROBE_DEADLINE.to_be_bytes(),
-            &PROBE_CHECKED_AT.to_be_bytes(),
         ]
         .concat();
         let mut seen = BTreeSet::new();

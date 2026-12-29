@@ -1,11 +1,10 @@
 //! `honist contract add`: a signer that the chain does not confirm, or code other than this
 //! release's checkout contract, leaves no row,
 //! and so does a deployed block above the newest block of either provider;
-//! a row that passes the checks of `docs/checkout-contract.md`, the receiver check's lifetime and
-//! digest included, goes into use and the row in
-//! use before it is retired, in one transaction; a row that fails a later check stays out of use,
-//! and the command names the check. An engine that runs signs for no row put into use after its
-//! start checks.
+//! a row that passes the checks of `docs/checkout-contract.md` goes into use and the row in use
+//! before it is retired, in one transaction; a row that fails a later check stays out of use, and
+//! the command names the check. An engine that runs signs for no row put into use after its start
+//! checks.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -190,7 +189,6 @@ async fn a_contract_with_other_code_that_answers_every_probe_leaves_no_row() {
     let impostor = checkout::deploy_impostor(&deployment.anvil, deployment.key.address()).await;
     for read in [
         ICheckout::SIGNERCall::SELECTOR,
-        ICheckout::RECEIVER_CHECK_LIFETIMECall::SELECTOR,
         ICheckout::retiredCall::SELECTOR,
     ] {
         assert_eq!(
@@ -276,43 +274,6 @@ async fn a_contract_that_digests_the_probe_order_otherwise_stays_out_of_use() {
         });
     }
     refused(&deployment, &next, "contract_terms_digest").await;
-}
-
-/// `honist_checkout::RECEIVER_CHECK_LIFETIME_SECONDS`, which the contract must hold.
-const RECEIVER_CHECK_LIFETIME_SECONDS: u64 = 120;
-
-/// A contract whose receiver check lifetime or digest of the probe receiver check differs from
-/// the engine's, through both providers and through each one alone, stays out of use, and the
-/// command names the check. With right answers, it goes into use.
-#[tokio::test]
-async fn a_contract_that_takes_another_receiver_check_stays_out_of_use() {
-    let (deployment, next) = rotation().await;
-    let wrong_lifetime = |result: &mut serde_json::Value| {
-        *result = json!(format!("0x{:064x}", RECEIVER_CHECK_LIFETIME_SECONDS + 1));
-    };
-    let wrong_digest = |result: &mut serde_json::Value| {
-        *result = json!(B256::repeat_byte(0x0d));
-    };
-    let proxies = [&deployment.primary, &deployment.secondary];
-    for (read, wrong) in [
-        (
-            Read::ReceiverCheckLifetime,
-            wrong_lifetime as fn(&mut serde_json::Value),
-        ),
-        (Read::ReceiverCheckDigest, wrong_digest),
-    ] {
-        for wrong_ones in [&proxies[..], &proxies[..1], &proxies[1..]] {
-            eprintln!("{} provider(s) answer {read:?} wrong", wrong_ones.len());
-            for proxy in wrong_ones {
-                proxy.rewrite_read(read, wrong);
-            }
-            refused(&deployment, &next, read.check()).await;
-            for proxy in proxies {
-                proxy.set(Behavior::Pass);
-            }
-        }
-    }
-    rotated(&deployment, &next).await;
 }
 
 #[tokio::test]
@@ -714,20 +675,13 @@ async fn a_start_that_races_contract_add_signs_for_no_row() {
     for (_, proxy) in deployment.proxies() {
         let read = Arc::clone(&read);
         proxy.set(Behavior::Faulty(Arc::new(move |method, params| {
-            [
-                Read::Retired,
-                Read::Signer,
-                Read::Digest,
-                Read::ReceiverCheckLifetime,
-                Read::ReceiverCheckDigest,
-                Read::Code,
-            ]
-            .iter()
-            .any(|check| check.is(method, params))
-            .then(|| {
-                read.store(true, Ordering::SeqCst);
-                Fault::Delay(SLOW_READ)
-            })
+            [Read::Retired, Read::Signer, Read::Digest, Read::Code]
+                .iter()
+                .any(|check| check.is(method, params))
+                .then(|| {
+                    read.store(true, Ordering::SeqCst);
+                    Fault::Delay(SLOW_READ)
+                })
         })));
     }
     // `contract add` reads the chain through proxies of its own, which hold nothing.

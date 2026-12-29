@@ -49,7 +49,6 @@ pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
 pub use origin::{OriginError, PublicOrigin};
 pub use public::{MAX_PUBLIC_REQUESTS, PUBLIC_RETRY_AFTER};
 
-use checkout_page::ReceiverChecks;
 use key::authenticate;
 use public::PublicRequests;
 use refusal::{Refusal, internal};
@@ -65,8 +64,7 @@ pub const ORDERS_PAGE_SIZE: u16 = 50;
 pub struct ApiState {
     pub pool: HttpPool,
     /// The key of the checkout contract in use. An order is created only when this signer's
-    /// deployment is that contract's row: chain, address, and signer all equal. The checkout
-    /// page's receiver route signs with this key for each order's own contract.
+    /// deployment is that contract's row: chain, address, and signer all equal.
     pub signer: OrderSigner,
     /// A new order's deadline is the newest stored block's time plus this, in whole seconds.
     pub order_lifetime: Duration,
@@ -102,8 +100,6 @@ struct Api {
     walletconnect: Option<WalletConnect>,
     /// The places of the public routes' requests.
     public: PublicRequests,
-    /// The receiver checks the checkout page's receiver route signed last.
-    receiver_checks: ReceiverChecks,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -119,7 +115,6 @@ pub fn router(state: ApiState) -> Router {
         page_node: state.page_node,
         walletconnect: state.walletconnect,
         public: PublicRequests::new(),
-        receiver_checks: ReceiverChecks::new(),
     };
     Router::new()
         .route("/v1/orders", post(create_order))

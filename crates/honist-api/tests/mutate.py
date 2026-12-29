@@ -15,8 +15,7 @@ works after a newer payout change of its app, a used mark outside the proof's tr
 transaction held open while the signer signs, a payout wallet change while an order is signed
 answered with another code or with the signature, a body read past its limit, a secret in a log
 line, a public route that takes no place among its 16, a page proof past its tenth attempt or with
-its count rolled back, a kept receiver check answered for another block, and so on. MUTANTS below
-lists them, each with what it gets wrong.
+its count rolled back, and so on. MUTANTS below lists them, each with what it gets wrong.
 `just check-api-mutants` runs this script, after tests/pages/mutate.js, which holds the wrong
 versions of the payout page's script.
 
@@ -289,7 +288,7 @@ CHANGES_AT_ONE_MOMENT = "payout_pages::two_payout_changes_at_one_moment_leave_on
 FAILED_CHANGE = "payout_pages::a_payout_change_that_fails_leaves_the_older_page_open"
 # The end of the read's transaction in the checkout page's order route and receiver route.
 CHECKOUT_ORDER_END = "    let row = roll_back(tx, row).await?;\n"
-CHECKOUT_RECEIVER_END = "    let read = roll_back(tx, read).await?;\n"
+CHECKOUT_RECEIVER_END = "    let current = roll_back(tx, current).await?;\n"
 # The read of a payout page and its end, in the message route, and the lines after it.
 PAYOUT_READ = "    let page = open_page(&mut tx, &body.page).await;\n    let page = roll_back(tx, page).await?;\n"
 PAYOUT_READ_DROPPED = "    let page = open_page(&mut tx, &body.page).await?;\n    tx.rollback().await?;\n"
@@ -312,10 +311,8 @@ PAYOUT_ATTEMPTS = "payout_pages::a_page_takes_ten_proofs_and_answers_the_elevent
 PAYOUT_LAST_ATTEMPT = "payout_pages::two_proofs_at_one_moment_never_both_take_the_last_attempt"
 PAYOUT_GIVEN_BACK = "payout_pages::a_fault_of_the_engine_gives_the_proof_attempt_back"
 NO_LIVE_PAGE = "payout_pages::a_proof_without_a_live_page_reaches_no_provider_and_keeps_no_connection"
-# The tests of the public routes' limit and of the kept receiver checks.
+# The test of the public routes' limit.
 PUBLIC_LIMIT = "public_routes::a_public_request_past_the_last_place_is_refused_at_once_until_a_place_frees"
-ONE_CHECK_PER_BLOCK = "checkout_page::routes::a_receiver_check_is_signed_once_per_order_and_block"
-KEPT_CHECKS_BOUND = "checkout_page::tests::the_kept_receiver_checks_are_bounded_and_the_oldest_goes_first"
 
 # The bounds written out in tests/api/bounds.rs.
 BODY_BOUNDS = "bounds::a_payout_page_route_reads_exactly_1024_or_65536_bytes"
@@ -438,19 +435,14 @@ def host_clock_age() -> tuple[str, str]:
 # the four requests that `request` can be.
 PAGE_NODE_CHECK = "    const blocked = obstacle(order, reads);\n"
 PAGE_NODE_STOP = "    if (blocked !== null) throw new Stopped(blocked, checkoutError(reads.revert));\n"
-PAGE_ENGINE_CHECK = ("    if (receiver === null) throw new Stopped(\"engine_unreachable\");\n"
-                     "    if (receiver.keyRotated) throw new Stopped(SIGNING_KEY_ROTATED);\n"
-                     "    if (check === null) throw new Stopped(\"receiver_changed\");\n")
+PAGE_ENGINE_CHECK = ("    if (receiver.status === \"rejected\") throw new Stopped(\"engine_unreachable\");\n"
+                     "    if (!receiver.value) throw new Stopped(\"receiver_changed\");\n")
 PAGE_CHAIN_CHECK = ("    if (chain.status === \"rejected\") throw chain.reason;\n"
                     "    if (chain.value !== order.chainId) throw new Stopped(\"wrong_chain\");\n")
-# The page's own window on the receiver check.
-PAGE_WINDOW_CHECK = "    if (!inWindow(reads.blockTime, check.checkedAt)) throw new Stopped(RECEIVER_CHECK_WINDOW);\n"
-# The check's two reads after the engine answered, which go out at once (`spendCheck`).
-PAGE_CHECK_READS = ("    const [node, chain] = await Promise.allSettled([\n"
-                    "      readNode(checkCalls(order, payer, request)).then((answers) => {\n"
-                    "        readAt = now();\n"
-                    "        return parseChecks(answers);\n"
-                    "      }),\n"
+# The check's three reads, which go out at once (`spendCheck`).
+PAGE_CHECK_READS = ("    const [receiver, node, chain] = await Promise.allSettled([\n"
+                    "      receiverCurrent(),\n"
+                    "      readNode(checkCalls(order, payer, request)).then(parseChecks),\n"
                     "      walletChain(wallet, timeLimit),\n"
                     "    ]);\n")
 # The batch's refusals that go on to the permit (`BATCH_DECLINED` of checkout.mjs), by name.
@@ -472,7 +464,7 @@ PAGE_STOP_WATCH = ("  return watch(\"refused\", { shown: { reason, text: MESSAGE
 PAGE_CAPABILITIES_CATCH = ("timeLimit);\n    } catch (error) {\n"
                            "      if (userRejected(error) || unauthorized(error)) throw error;\n")
 PAGE_PERMIT_CATCH = ("JSON.stringify(typedData)] });\n    } catch (error) {\n"
-                     "      if (userRejected(error) || unauthorized(error) || error instanceof Stopped) throw error;\n")
+                     "      if (userRejected(error) || unauthorized(error)) throw error;\n")
 # The batch's error that is no refusal, and the batch way up to the batch (`payOrder`).
 PAGE_BATCH_ERROR = "        if (!batchDeclined(error)) throw sendFailed(error, \"permit\");\n"
 PAGE_BATCH_WAY = ("  if (start.way === \"batch\") {\n"
@@ -497,18 +489,6 @@ def left_out_before(before: str, check: str) -> str:
     return f"    if (!({before})) {{\n" + check + "    }\n"
 
 
-def receiver_left_out_before(before: str) -> tuple[str, str]:
-    """The engine not asked right before the request `before` names: that request is built with
-    the engine's earlier answer, from the check before it."""
-    old = "    const receiver = await receiverAnswer().catch(() => null);\n"
-    new = ("    const earlier = spendCheck.answer;\n"
-           "    const skipped = build !== null && Boolean(earlier?.check) && "
-           f"((request) => {before})(build(earlier.check));\n"
-           "    const receiver = skipped ? earlier : await receiverAnswer().catch(() => null);\n"
-           "    spendCheck.answer = receiver;\n")
-    return old, new
-
-
 def checks_left_out() -> list[tuple[str, str, str, str]]:
     """One wrong version per check and request: the check left out right before the request."""
     mutants = []
@@ -516,84 +496,19 @@ def checks_left_out() -> list[tuple[str, str, str, str]]:
         mutants += [
             (f"the node's reads not checked right before {request}", PAGE_CHECKOUT, PAGE_NODE_CHECK,
              f"    const blocked = {before} ? null : obstacle(order, reads);\n"),
-            (f"the receiver not checked right before {request}", PAGE_CHECKOUT,
-             *receiver_left_out_before(before), (PAGE_SCRIPTS,)),
+            (f"the receiver not checked right before {request}", PAGE_CHECKOUT, PAGE_ENGINE_CHECK,
+             left_out_before(before, PAGE_ENGINE_CHECK)),
             (f"the wallet's chain not checked right before {request}", PAGE_CHECKOUT, PAGE_CHAIN_CHECK,
              left_out_before(before, PAGE_CHAIN_CHECK)),
         ]
     return mutants
 
 
-# The receiver route from the end of its read to its answer (`receiver_current` of
-# src/checkout_page/mod.rs).
-RECEIVER_NOT_CURRENT = ("    if !current {\n"
-                        "        return Ok(Json(ReceiverAnswer {\n"
-                        "            receiver_current: false,\n"
-                        "            receiver_check: None,\n"
-                        "        }));\n"
-                        "    }\n")
-RECEIVER_SIGNED = "            Refusal::SignerFailed\n        })?;\n"
-RECEIVER_ANSWER_CURRENT = "        receiver_current: true,\n        receiver_check: Some(ReceiverCheck {\n"
 RECEIVER_ROUTE_TEST = "checkout_page::routes::"
-RECEIVER_DATED = (RECEIVER_ROUTE_TEST
-                  + "a_receiver_check_is_dated_ten_seconds_before_the_newest_stored_block_of_the_orders_chain")
-RECEIVER_REPLACED = RECEIVER_ROUTE_TEST + "a_replaced_receiver_gets_no_check_and_never_reaches_the_signer"
-RECEIVER_NO_BLOCK = RECEIVER_ROUTE_TEST + "a_receiver_check_with_no_stored_block_of_the_orders_chain_is_refused"
-RECEIVER_SIGNED_OUTSIDE = RECEIVER_ROUTE_TEST + "a_receiver_check_is_signed_after_its_read_ends_and_holds_for_that_read"
-RECEIVER_NEWEST_BLOCK = ("(SELECT b.block_time FROM block_fingerprints b WHERE b.chain_id = t.chain_id \\\n"
-                         "                 ORDER BY b.number DESC LIMIT 1)")
-
-
-def receiver_route_region() -> str:
-    text = (REPO / CRATE / CHECKOUT_ROUTES).read_text()
-    start = text.index(CHECKOUT_RECEIVER_END)
-    end = text.index(RECEIVER_ANSWER_CURRENT, start) + len(RECEIVER_ANSWER_CURRENT)
-    return text[start:end]
-
-
-def check_signed_while_not_current() -> tuple[str, str]:
-    """The route signs a check whatever the receiver comparison says, and answers the comparison
-    beside it."""
-    old = receiver_route_region()
-    new = (old.replace(RECEIVER_NOT_CURRENT, "", 1)
-           .replace(RECEIVER_ANSWER_CURRENT, RECEIVER_ANSWER_CURRENT.replace("true", "current"), 1))
-    return old, new
-
-
-def signer_inside_the_read() -> tuple[str, str]:
-    """The read's transaction ends after the signer signed."""
-    old = receiver_route_region()
-    new = (old.replace(CHECKOUT_RECEIVER_END, "    let read = read?;\n", 1)
-           .replace(RECEIVER_SIGNED, RECEIVER_SIGNED + "    tx.rollback().await?;\n", 1))
-    return old, new
-
-
-# The page's guard (`checkedWallet` of checkout.mjs), its read of the most recent check, and
-# the check a request to the checkout contract carries, read from its call data: `checkedAt` is
-# the word after the terms and the order signature's offset, and the check's signature follows
-# the length word at the offset of the word after `checkedAt`.
-PAGE_GUARD_CALL = "        allowed = allowedRequest(method, params, order, { payer: payerOf(), batchId, check: checkOf() });\n"
-PAGE_CARRIED_CHECK = (
-    "        const carried = (data) => {\n"
-    "          const word = (index) => data.slice(10 + index * 64, 10 + (index + 1) * 64);\n"
-    "          const at = Number(BigInt(`0x${word(7)}`)) / 32;\n"
-    "          return { checkedAt: BigInt(`0x${word(6)}`), signature: `0x${data.slice(10 + (at + 1) * 64, 10 + (at + 1) * 64 + 130)}` };\n"
-    "        };\n")
-# The engine's receiver answer in main.mjs, which becomes the guard's most recent check.
-PAGE_LATEST_CHECK = ("  latestCheck = null;\n"
-                     "  const answer = parseReceiver(await engine(receiverPath, HTTP_CONFLICT));\n"
-                     "  latestCheck = answer.check;\n")
 # The tests of the page's own wrong versions (tests/api/checkout_page/pages.rs and the page's
 # Node tests).
 PAGE_SCRIPTS = "checkout_page::scripts::the_page_scripts_pass_their_node_tests"
 PAGES = "checkout_page::pages::"
-CHECK_41_SECONDS = PAGES + "a_receiver_check_41_seconds_old_stops_the_pay_click_and_the_retry_pays"
-CHECK_40_SECONDS = PAGES + "a_receiver_check_40_seconds_old_asks_the_wallet_and_pays"
-CHECK_AT_THE_BLOCK = PAGES + "a_receiver_check_dated_at_the_newest_block_asks_the_wallet_and_pays"
-CHECK_AFTER_THE_BLOCK = PAGES + "a_receiver_check_dated_one_second_after_the_newest_block_stops_the_pay_click"
-LATE_BATCH = PAGES + "a_batch_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays"
-LATE_PERMIT = PAGES + "a_pay_with_permit_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays"
-LATE_PAY = PAGES + "a_pay_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays"
 TWO_WALLETS = PAGES + "the_user_picks_one_of_two_wallets"
 # Base Account through the pinned file and a test window at its address
 # (tests/api/checkout_page/pages/base_account.rs).
@@ -618,27 +533,13 @@ WALLETCONNECT_FINALIZED = WALLETCONNECT + "the_walletconnect_session_ends_when_t
 WALLETCONNECT_ROUTES = (RECEIVER_ROUTE_TEST
                         + "walletconnect_on_names_the_project_serves_the_file_and_opens_the_policy_to_the_relay")
 CHECKOUT_ERROR_RUN = PAGES + "a_pay_with_permit_the_node_shows_reverting_with_a_checkout_error_asks_for_no_approval"
-WINDOW_ERROR_RUN = PAGES + "a_pay_with_permit_whose_check_the_node_shows_outside_the_window_asks_for_no_approval"
 SMART_ACCOUNT = PAGES + "a_permit_signed_by_a_smart_accounts_owner_key_falls_back_to_exact_approval"
 FAILED_APPROVAL_AFTER_PERMIT = (PAGES + "a_failed_approval_at_the_retry_after_an_error_at_pay_with_permit_is_watched_"
                                 "until_paid")
 RELOAD_AFTER_BATCH = PAGES + "a_reload_after_an_error_at_the_batch_starts_without_the_stops_watch"
-# An order of a replaced checkout contract (tests/api/checkout_page/pages.rs and routes.rs).
-SAME_KEY_BATCH = PAGES + "an_order_of_a_contract_replaced_with_the_same_key_is_paid_on_its_own_contract_by_the_batch"
-SAME_KEY_PERMIT = (PAGES + "an_order_of_a_contract_replaced_with_the_same_key_is_paid_on_its_own_contract_with_"
-                   "pay_with_permit")
-OTHER_KEY_PAGE = (PAGES + "an_order_of_a_contract_replaced_with_another_key_shows_the_final_text_and_asks_the_"
-                  "wallet_nothing")
-SAME_KEY_ROUTE = (RECEIVER_ROUTE_TEST + "an_order_of_a_contract_replaced_with_the_same_key_gets_a_check_for_its_"
-                  "own_contract")
-OTHER_KEY_ROUTE = (RECEIVER_ROUTE_TEST + "an_order_of_a_contract_replaced_with_another_key_is_refused_and_never_"
-                   "reaches_the_signer")
-# A batch whose time left runs out between its check's node read and its ask.
-NO_TIME_AT_THE_BATCH = PAGES + "a_batch_with_no_time_left_at_its_ask_after_a_slow_chain_read_is_never_asked"
-# The time left of an order whose deadline comes before the receiver check's end.
-DEADLINE_TIME_LEFT = PAGES + "the_time_left_of_an_order_whose_deadline_comes_first_ends_before_the_deadline"
-# The fee shown before the batch.
-FEE_SHOWN = PAGES + "an_order_is_paid_by_one_atomic_batch"
+# An order of a replaced checkout contract (tests/api/checkout_page/pages.rs).
+REPLACED_BATCH = PAGES + "an_order_of_a_replaced_contract_is_paid_on_its_own_contract_by_the_batch"
+REPLACED_PERMIT = PAGES + "an_order_of_a_replaced_contract_is_paid_on_its_own_contract_with_pay_with_permit"
 ENGINE_REFUSES = PAGES + "an_engine_that_refuses_the_receiver_check_leaves_the_receiver_unconfirmed"
 ENGINE_SILENT = PAGES + "an_engine_that_never_answers_the_receiver_check_ends_the_wait_at_the_time_limit"
 # The text that says nothing was paid, after `nothingPaid` read the chain (main.mjs).
@@ -682,9 +583,9 @@ TWO_STOPS = "checkout_page::pages::two_stops_in_a_row_after_an_error_at_the_batc
 EARLIER_WATCH = "checkout_page::pages::the_watch_of_an_earlier_stop_does_not_change_a_later_state"
 PLAIN_STOPS = ("checkout_page::pages::a_wallet_error_a_node_down_and_a_rejection_with_no_error_after_a_send_"
                "before_them_read_nothing_more")
-# The reads while the wallet's answer to a request that carries a receiver check is open (`pay` of
-# main.mjs), and their tests (tests/api/checkout_page/pages.rs).
-PAGE_READ_WHILE_WAITING = "      waiting();\n"
+# The reads while the wallet's answer to a request that calls the checkout contract is open (`pay`
+# of main.mjs), and their tests (tests/api/checkout_page/pages.rs).
+PAGE_READ_WHILE_WAITING = "    if (callsCheckout(order, request)) waiting();\n"
 PAGE_LATE_ANSWER = "  if (overtaken()) return;\n  const failed = failureWatch("
 NEVER_ANSWERED = PAGES + "a_batch_the_wallet_sent_and_never_answered_shows_the_payment_then_paid"
 ANSWERED_AFTER_PAID = PAGES + "a_batch_the_wallet_answers_after_the_page_shows_paid_changes_nothing"
@@ -1405,11 +1306,11 @@ MUTANTS = [Mutant(*m) for m in [
      CHECKOUT_ORDER_END, "    let row = row?;\n    tx.rollback().await?;\n", (CHECKOUT_PAGE_ROUTES,)),
     ("the checkout page's receiver route returns an answer before its transaction ends", CHECKOUT_ROUTES,
      CHECKOUT_RECEIVER_END,
-     "    let read = match read {\n        Ok(Some(read)) => Some(read),\n"
-     "        read => roll_back(tx, read).await?,\n    };\n",
+     "    let current = match current {\n        Ok(Some(current)) => Some(current),\n"
+     "        current => roll_back(tx, current).await?,\n    };\n",
      (CHECKOUT_PAGE_ROUTES,)),
     ("the checkout page's receiver route returns a refused read before its transaction ends", CHECKOUT_ROUTES,
-     CHECKOUT_RECEIVER_END, "    let read = read?;\n    tx.rollback().await?;\n", (CHECKOUT_PAGE_ROUTES,)),
+     CHECKOUT_RECEIVER_END, "    let current = current?;\n    tx.rollback().await?;\n", (CHECKOUT_PAGE_ROUTES,)),
     # The payout page's bounds, written out in the tests.
     ("the message route's bound is 2048 bytes", PAGE,
      "pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;", "pub const MAX_MESSAGE_BODY_BYTES: usize = 2048;",
@@ -1537,56 +1438,15 @@ MUTANTS = [Mutant(*m) for m in [
      "    let mut tx = api.pool.begin(app).await?;\n    let row: Result<Option<PageOrderRow>",
      "    let mut tx = api.worker.begin().await?;\n    let row: Result<Option<PageOrderRow>"),
     ("the receiver check reads through the worker pool", CHECKOUT_ROUTES,
-     "    let mut tx = api.pool.begin(app).await?;\n    let read: Result<Option<ReceiverRow>",
-     "    let mut tx = api.worker.begin().await?;\n    let read: Result<Option<ReceiverRow>"),
+     "    let mut tx = api.pool.begin(app).await?;\n    let current: Result<Option<bool>",
+     "    let mut tx = api.worker.begin().await?;\n    let current: Result<Option<bool>"),
     ("the receiver check always answers current", CHECKOUT_ROUTES,
-     "    if !current {\n", "    if false {\n"),
-    # The receiver check: signed only for a current receiver, over the stored order, dated from
-    # the newest stored block of the order's chain, and signed after the read's transaction ends.
-    ("a receiver check signed while the receiver is not current", CHECKOUT_ROUTES,
-     *check_signed_while_not_current(), (RECEIVER_REPLACED,)),
-    ("a receiver check dated by the database's clock", CHECKOUT_ROUTES,
-     RECEIVER_NEWEST_BLOCK, "floor(extract(epoch FROM now()))::numeric", (RECEIVER_DATED,)),
-    ("a receiver check dated by the host's clock", CHECKOUT_ROUTES,
-     "    let block_time = block_time.ok_or(Refusal::NoBlock)?.0;\n",
-     "    let block_time = block_time.ok_or(Refusal::NoBlock)?.0;\n"
-     "    let block_time = U256::from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)"
-     ".map_or(block_time.saturating_to::<u64>(), |now| now.as_secs()));\n",
-     (RECEIVER_DATED,)),
-    ("a receiver check dated at the newest block's time, not before it", CHECKOUT_ROUTES,
-     "const RECEIVER_CHECK_BACKDATE: Duration = Duration::from_secs(10);",
-     "const RECEIVER_CHECK_BACKDATE: Duration = Duration::from_secs(0);", (RECEIVER_DATED,)),
-    ("a receiver check dated 20 seconds before the newest block", CHECKOUT_ROUTES,
-     "const RECEIVER_CHECK_BACKDATE: Duration = Duration::from_secs(10);",
-     "const RECEIVER_CHECK_BACKDATE: Duration = Duration::from_secs(20);", (RECEIVER_DATED,)),
-    ("a receiver check dated from another chain's newest block", CHECKOUT_ROUTES,
-     "WHERE b.chain_id = t.chain_id", "WHERE b.chain_id <> t.chain_id", (RECEIVER_DATED, RECEIVER_NO_BLOCK)),
-    ("the receiver check signed inside the read's transaction", CHECKOUT_ROUTES,
-     *signer_inside_the_read(), (RECEIVER_SIGNED_OUTSIDE,)),
-    # The receiver check is signed for the order's own checkout contract with the engine's key,
-    # and refused when that contract names another signer.
-    ("a receiver check signed for the engine's own contract, whatever the order's", CHECKOUT_ROUTES,
-     "        .for_deployment(order_contract)\n",
-     "        .for_deployment(CheckoutDeployment {\n"
-     "            contract: api.signer.deployment().contract,\n"
-     "            ..order_contract\n"
-     "        })\n",
-     (SAME_KEY_ROUTE, SAME_KEY_BATCH, SAME_KEY_PERMIT)),
-    ("a receiver check signed although the order's contract names another signer", CHECKOUT_ROUTES,
-     "        .for_deployment(order_contract)\n",
-     "        .for_deployment(CheckoutDeployment {\n"
-     "            signer: api.signer.deployment().signer,\n"
-     "            ..order_contract\n"
-     "        })\n",
-     (OTHER_KEY_ROUTE, OTHER_KEY_PAGE)),
-    ("a signer for another deployment made whatever that deployment's signer", "../honist-checkout/src/signer.rs",
-     "        Self::new(deployment, Arc::clone(&self.key))\n",
-     "        Ok(Self {\n            deployment,\n            key: Arc::clone(&self.key),\n        })\n",
-     (OTHER_KEY_ROUTE, OTHER_KEY_PAGE)),
-    ("a receiver check with no stored block dated at time zero, not refused", CHECKOUT_ROUTES,
-     "    let block_time = block_time.ok_or(Refusal::NoBlock)?.0;\n",
-     "    let block_time = block_time.map_or(U256::from(RECEIVER_CHECK_BACKDATE.as_secs()), |time| time.0);\n",
-     (RECEIVER_NO_BLOCK,)),
+     "let receiver_current = current.ok_or(Refusal::OrderNotFound)?;",
+     "let receiver_current = current.is_some() || current.ok_or(Refusal::OrderNotFound)?;"),
+    ("the page's order names the checkout contract in use, not the order's own", CHECKOUT_ROUTES,
+     "JOIN checkout_contracts c ON c.id = o.checkout_contract_id \\",
+     "JOIN checkout_contracts c ON c.chain_id = t.chain_id AND c.retired_at IS NULL \\",
+     (REPLACED_BATCH, REPLACED_PERMIT)),
     ("the page's order can be cached", CHECKOUT_ROUTES,
      "    ([(CACHE_CONTROL, NO_STORE)], read_order(&api, ids).await)", "    read_order(&api, ids).await"),
     ("the receiver check can be cached", CHECKOUT_ROUTES,
@@ -1684,7 +1544,7 @@ MUTANTS = [Mutant(*m) for m in [
     # The checks right before each request that spends, and the node's run of the payment.
     *checks_left_out(),
     ("the permit signed over the pay click's reads, not the newest", PAGE_CHECKOUT,
-     "    ({ reads, window } = passed);\n", "    reads ??= passed.reads;\n    window = passed.window;\n"),
+     "      reads = await check(batch);", "      await check(batch);"),
     ("a payer that is the order's receiver not stopped", PAGE_CHECKOUT,
      "    if (payer === order.receiver) throw new Stopped(\"payer_is_receiver\");\n", ""),
     ("payWithPermit not run on the node before the wallet sends it", PAGE_CHECKOUT,
@@ -1694,14 +1554,14 @@ MUTANTS = [Mutant(*m) for m in [
      "  if (transaction?.to === order.checkout) {",
      f"  if (transaction?.to === order.checkout && !({page_pays('transaction')})) {{", (PAGE_SCRIPTS,)),
     ("a payWithPermit that reverts on the node ends the payment", PAGE_CHECKOUT,
-     "    if (error instanceof Stopped && error.reason === PAYMENT_REVERTS && [null, PERMIT_FAILED].includes(error.contractError)) return null;\n",
+     "    if (error instanceof Stopped && error.reason === PAYMENT_REVERTS && [null, PERMIT_FAILED].includes(error.contractError)) return false;\n",
      "", (PAGE_SCRIPTS,)),
     ("the node's revert of the payment's run taken as a result", PAGE_RPC,
      "      results[id] = new Reverted(", "      results[id] = (answer.error.data) ?? new Reverted("),
     # The node's run of a payment that reverts with the checkout contract's own error stops the
     # payment: an approval cannot change that answer, but for PermitFailed.
     ("the checkout contract's errors in payWithPermit's run go on to the exact approval", PAGE_CHECKOUT,
-     " && [null, PERMIT_FAILED].includes(error.contractError)) return null;", ") return null;",
+     " && [null, PERMIT_FAILED].includes(error.contractError)) return false;", ") return false;",
      (CHECKOUT_ERROR_RUN, PAGE_SCRIPTS)),
     ("PermitFailed in payWithPermit's run stops the payment", PAGE_CHECKOUT,
      "[null, PERMIT_FAILED].includes(error.contractError)", "[null].includes(error.contractError)",
@@ -1713,100 +1573,8 @@ MUTANTS = [Mutant(*m) for m in [
     ("ZeroSigner left out of the page's list of the checkout contract's errors", PAGE_ABI,
      "  \"ZeroSigner()\",\n", "", (PAGE_SCRIPTS,)),
     ("an error ICheckout.sol does not declare in the page's list of the checkout contract's errors", PAGE_ABI,
-     "  \"InvalidReceiverCheckSignature(bytes16)\",\n];",
-     "  \"InvalidReceiverCheckSignature(bytes16)\",\n  \"OrderUnknown(bytes16)\",\n];", (PAGE_SCRIPTS,)),
-    ("ReceiverCheckOutsideWindow in the node's run shown as a payment that reverts", PAGE_CHECKOUT,
-     "checkoutError(reads.revert) === OUTSIDE_WINDOW ? RECEIVER_CHECK_WINDOW : PAYMENT_REVERTS",
-     "PAYMENT_REVERTS", (WINDOW_ERROR_RUN, PAGE_SCRIPTS)),
-    # Each payment carries the check of the engine's answer fetched right before it, while the
-    # newest block is 0 to 40 seconds after its checkedAt, and the guard lets through only that
-    # check.
-    ("a request built with the check of the engine's first answer", PAGE_CHECKOUT,
-     "    const check = receiver?.check ?? null;\n",
-     "    const check = (receiver?.check ?? null) === null ? null : (spendCheck.first ??= receiver.check);\n",
-     (LATE_BATCH, LATE_PERMIT, LATE_PAY, PAGE_SCRIPTS)),
-    ("the page's window on the receiver check left out", PAGE_CHECKOUT, PAGE_WINDOW_CHECK, "",
-     (CHECK_41_SECONDS, CHECK_AFTER_THE_BLOCK, PAGE_SCRIPTS)),
-    ("the page's window on the receiver check 41 seconds", PAGE_CHECKOUT,
-     "export const RECEIVER_CHECK_MAX_AGE_SECONDS = 40n;", "export const RECEIVER_CHECK_MAX_AGE_SECONDS = 41n;",
-     (CHECK_41_SECONDS, PAGE_SCRIPTS)),
-    # 30 seconds is the engine's own bound on its newest block for a new order, without the
-    # check's 10 seconds of backdate: a check of an order the engine just created can be 40 old.
-    ("the page's window on the receiver check 30 seconds", PAGE_CHECKOUT,
-     "export const RECEIVER_CHECK_MAX_AGE_SECONDS = 40n;", "export const RECEIVER_CHECK_MAX_AGE_SECONDS = 30n;",
-     (CHECK_40_SECONDS, PAGE_SCRIPTS)),
-    ("the page's window refuses a check exactly 40 seconds old", PAGE_CHECKOUT,
-     "age <= RECEIVER_CHECK_MAX_AGE_SECONDS", "age < RECEIVER_CHECK_MAX_AGE_SECONDS",
-     (CHECK_40_SECONDS, PAGE_SCRIPTS)),
-    ("the page's window lets a check dated after the newest block through", PAGE_CHECKOUT,
-     "  return age >= 0n && age <= RECEIVER_CHECK_MAX_AGE_SECONDS;",
-     "  return age <= RECEIVER_CHECK_MAX_AGE_SECONDS;", (CHECK_AFTER_THE_BLOCK, PAGE_SCRIPTS)),
-    ("the page's window skipped at the pay click", PAGE_CHECKOUT,
-     "    if (!inWindow(reads.blockTime, check.checkedAt))",
-     "    if (build !== null && !inWindow(reads.blockTime, check.checkedAt))",
-     (CHECK_41_SECONDS, CHECK_AFTER_THE_BLOCK, PAGE_SCRIPTS)),
-    ("a receiver check outside the page's window offers no retry", PAGE_MAIN,
-     "  RECEIVER_CHECK_WINDOW,\n];", "];", (CHECK_41_SECONDS, CHECK_AFTER_THE_BLOCK)),
-    # An order whose checkout contract names another signing key than the engine's: a final text,
-    # no retry, and no wallet request.
-    ("a retry offered for an order of a contract replaced with another key", PAGE_MAIN,
-     "  RECEIVER_CHECK_WINDOW,\n];", "  RECEIVER_CHECK_WINDOW,\n  SIGNING_KEY_ROTATED,\n];", (OTHER_KEY_PAGE,)),
-    ("the engine's refusal for a contract replaced with another key read as an engine with no answer",
-     PAGE_MAIN, "engine(receiverPath, HTTP_CONFLICT)", "engine(receiverPath)", (OTHER_KEY_PAGE,)),
-    ("the page asks the wallet after the refusal for a contract replaced with another key, at the pay click",
-     PAGE_CHECKOUT,
-     "    if (receiver.keyRotated) throw new Stopped(SIGNING_KEY_ROTATED);\n",
-     "    if (receiver.keyRotated && build === null) return { reads, request: null, window: null };\n"
-     "    if (receiver.keyRotated) throw new Stopped(SIGNING_KEY_ROTATED);\n",
-     (OTHER_KEY_PAGE, PAGE_SCRIPTS)),
-    ("the wallet's guard lets a payment carry any check", PAGE_CHECKOUT,
-     PAGE_GUARD_CALL,
-     PAGE_CARRIED_CHECK
-     + "        const tx = method === \"eth_sendTransaction\" && params?.[0]?.to === order.checkout ? params[0] : "
-       "method === \"wallet_sendCalls\" ? params?.[0]?.calls?.[1] : null;\n"
-     + PAGE_GUARD_CALL.replace("check: checkOf()", "check: tx ? carried(tx.data) : checkOf()"),
-     (PAGE_SCRIPTS,)),
-    ("the wallet's guard lets a payment carry the check of the engine's earlier answer too", PAGE_CHECKOUT,
-     PAGE_GUARD_CALL,
-     "        const latest = checkOf();\n"
-     "        if (latest !== null && latest !== checkedWallet.current) {\n"
-     "          checkedWallet.earlier = checkedWallet.current ?? null;\n"
-     "          checkedWallet.current = latest;\n"
-     "        }\n"
-     + PAGE_GUARD_CALL.replace(" });\n", " }) ||\n"
-       "          allowedRequest(method, params, order, { payer: payerOf(), batchId, check: checkedWallet.earlier ?? null });\n"),
-     (PAGE_SCRIPTS,)),
-    ("the time left counted from the node's answer, not from the check's end", PAGE_CHECKOUT,
-     "Math.floor(Number(end - blockTime) - sinceRead", "Math.floor(Number(RECEIVER_CHECK_LIFETIME_SECONDS) - sinceRead",
-     (LATE_BATCH, LATE_PERMIT, LATE_PAY, PAGE_SCRIPTS)),
-    ("no text to reject the request once no time is left", PAGE_CHECKOUT,
-     "  if (seconds > 0) {", "  if (seconds >= 0) {", (PAGE_SCRIPTS,)),
-    # The time to confirm ends 6 seconds before the earlier of the check's end and the order's
-    # deadline less its pay cutoff, counted by the larger of the two clocks' times since the read.
-    ("the order's deadline left out of the time to confirm", PAGE_CHECKOUT,
-     "  return checkEnd < deadlineEnd ? checkEnd : deadlineEnd;", "  return checkEnd;",
-     (DEADLINE_TIME_LEFT, PAGE_SCRIPTS)),
-    ("the later of the check's end and the order's deadline taken as the end of the time to confirm",
-     PAGE_CHECKOUT,
-     "  return checkEnd < deadlineEnd ? checkEnd : deadlineEnd;",
-     "  return checkEnd > deadlineEnd ? checkEnd : deadlineEnd;", (DEADLINE_TIME_LEFT, PAGE_SCRIPTS)),
-    ("the pay cutoff left out of the time to confirm", PAGE_CHECKOUT,
-     "  const deadlineEnd = order.deadline - order.payCutoff;", "  const deadlineEnd = order.deadline;",
-     (PAGE_SCRIPTS,)),
-    ("the margin before the end left out of the time left", PAGE_CHECKOUT,
-     " - sinceRead - CONFIRM_MARGIN_SECONDS));", " - sinceRead));",
-     (DEADLINE_TIME_LEFT, LATE_BATCH, LATE_PERMIT, LATE_PAY, PAGE_SCRIPTS)),
-    ("the time left counted by the monotonic clock alone", PAGE_CHECKOUT,
-     "Math.max(now.monotonic - readAt.monotonic, now.wall - readAt.wall)", "(now.monotonic - readAt.monotonic)",
-     (PAGE_SCRIPTS,)),
-    ("the time left counted by the wall clock alone", PAGE_CHECKOUT,
-     "Math.max(now.monotonic - readAt.monotonic, now.wall - readAt.wall)", "(now.wall - readAt.wall)",
-     (PAGE_SCRIPTS,)),
-    ("one second left shown as 1 seconds", PAGE_CHECKOUT,
-     "${seconds === 1 ? \"second\" : \"seconds\"}", "seconds", (PAGE_SCRIPTS,)),
-    # The fee estimate counts the gas the receiver check adds to a permit pay.
-    ("the fee estimate without the receiver check's gas", PAGE_MAIN,
-     "const FEE_GAS_UNITS = 170_278n + 7_894n;", "const FEE_GAS_UNITS = 170_278n;", (FEE_SHOWN,)),
+     "  \"InvalidRetireSignature()\",\n];",
+     "  \"InvalidRetireSignature()\",\n  \"OrderUnknown(bytes16)\",\n];", (PAGE_SCRIPTS,)),
     # Every wait ends, and the page watches what it sent.
     ("the node's requests have no time limit", PAGE_RPC,
      "      signal: answerTimeLimit(),\n", ""),
@@ -1833,14 +1601,13 @@ MUTANTS = [Mutant(*m) for m in [
      "      return batchId !== null && sameJson(params, [batchId]);", "      return payer !== null;"),
     # No text sends a user to a new order while this one may be paid.
     ("the receiver check's answer ignored", PAGE_CHECKOUT,
-     "  if (!json.receiver_current) {\n    return { current: false, check: null };\n  }\n", ""),
-    ("an engine with no answer taken as a current receiver with the earlier check", PAGE_MAIN,
-     PAGE_LATEST_CHECK,
-     "  const answer = await engine(receiverPath, HTTP_CONFLICT).then(parseReceiver, () => ({ current: true, check: latestCheck }));\n"
-     "  latestCheck = answer.check;\n", (ENGINE_REFUSES, ENGINE_SILENT)),
+     "    if (!receiver.value) throw new Stopped(\"receiver_changed\");", "    if (false) throw new Stopped(\"receiver_changed\");"),
+    ("an engine with no answer taken as a current receiver", PAGE_CHECKOUT,
+     "    if (receiver.status === \"rejected\") throw new Stopped(\"engine_unreachable\");",
+     "    if (receiver.status === \"rejected\") receiver.value = true;", (ENGINE_REFUSES, ENGINE_SILENT)),
     ("an engine with no answer shown as a changed receiver", PAGE_CHECKOUT,
-     "    if (receiver === null) throw new Stopped(\"engine_unreachable\");",
-     "    if (receiver === null) throw new Stopped(\"receiver_changed\");"),
+     "    if (receiver.status === \"rejected\") throw new Stopped(\"engine_unreachable\");",
+     "    if (receiver.status === \"rejected\") throw new Stopped(\"receiver_changed\");"),
     ("the receiver check outranks a payment on the chain", PAGE_CHECKOUT,
      PAGE_NODE_CHECK + PAGE_NODE_STOP + PAGE_ENGINE_CHECK,
      PAGE_ENGINE_CHECK + PAGE_NODE_CHECK + PAGE_NODE_STOP),
@@ -1853,14 +1620,15 @@ MUTANTS = [Mutant(*m) for m in [
     ("an order not found at load shown as not loaded", PAGE_MAIN,
      "    if (error instanceof EngineError && error.status === HTTP_NOT_FOUND) {", "    if (false) {"),
     ("an unconfirmed receiver offers no retry", PAGE_MAIN,
-     "  \"engine_unreachable\",\n", ""),
+     "const RETRY_REASONS = [\"node_unreachable\", \"engine_unreachable\", ",
+     "const RETRY_REASONS = [\"node_unreachable\", "),
     ("a failed read at the pay click offers no retry", PAGE_MAIN,
-     "  \"node_unreachable\",\n", ""),
+     "const RETRY_REASONS = [\"node_unreachable\", ", "const RETRY_REASONS = ["),
     # A wallet that cannot sign the permit still pays by exact approval; only the user's rejection
     # ends the payment there.
     ("any permit signature error ends the payment", PAGE_CHECKOUT,
      PAGE_PERMIT_CATCH,
-     PAGE_PERMIT_CATCH.replace("if (userRejected(error) || unauthorized(error) || error instanceof Stopped) ", "")),
+     PAGE_PERMIT_CATCH.replace("if (userRejected(error) || unauthorized(error)) ", "")),
     ("a rejection at the permit signature goes on to exact approval", PAGE_CHECKOUT,
      PAGE_PERMIT_CATCH, PAGE_PERMIT_CATCH.replace("userRejected(error) || ", "")),
     # An error 4100 at a request that does not send ends the try, and is never a way the wallet
@@ -1873,7 +1641,7 @@ MUTANTS = [Mutant(*m) for m in [
      (PAGE_SCRIPTS, BASE_ACCOUNT_4100_PERMIT)),
     # A wallet on another network can be tried again, and its chain id is read as a number.
     ("a wallet on another chain at the pay click offers no retry", PAGE_MAIN,
-     "  \"wrong_chain\",\n", ""),
+     "CHAIN_UNANSWERED, \"wrong_chain\"];", "CHAIN_UNANSWERED];"),
     ("a wallet on another chain at connect offers no retry", PAGE_MAIN,
      "refuse(\"wrong_chain\", () => connect(chosen));", "refuse(\"wrong_chain\");"),
     ("a wallet's chain id with leading zeros refused", PAGE_ABI,
@@ -1977,9 +1745,9 @@ MUTANTS = [Mutant(*m) for m in [
      PAGE_WATCH_LOOP, PAGE_WATCH_LOOP.replace("    if (ended()) return undefined;\n", "")
      .replace("    const step = await next();\n", "    if (ended()) continue;\n    const step = await next();\n"),
      (EARLIER_WATCH, TWO_STOPS)),
-    # While the wallet's answer to a request that carries a receiver check is open, the page reads
-    # the engine and the order's payer, and once they show a payment or an expiry, the pay drops
-    # the wallet's late answer.
+    # While the wallet's answer to a request that calls the checkout contract is open, the page
+    # reads the engine and the order's payer, and once they show a payment or an expiry, the pay
+    # drops the wallet's late answer.
     ("no reads while the wallet's answer to a payment is open", PAGE_MAIN,
      PAGE_READ_WHILE_WAITING, "",
      (NEVER_ANSWERED, ANSWERED_AFTER_PAID, EXPIRED_WHILE_OPEN, LATE_REJECTION)),
@@ -2014,19 +1782,19 @@ MUTANTS = [Mutant(*m) for m in [
      PAGE_BATCH_WAY, PAGE_BATCH_WAY.replace("  if (start.way === \"batch\") {\n", "  {\n")
      .replace("    if (atomicReady(", "    if (start.way === \"batch\" && atomicReady(")),
     ("the retry after a maybe-sent payWithPermit asks for the permit again", PAGE_CHECKOUT,
-     "return { method: \"permit\", answer: await send(payment.request, \"approval\") };",
-     "return { method: \"permit\", answer: await send(payment.request, \"permit\") };"),
+     "return { method: \"permit\", answer: await send(payment, \"approval\") };",
+     "return { method: \"permit\", answer: await send(payment, \"permit\") };"),
     ("a maybe-sent batch also skips the permit", PAGE_CHECKOUT,
      PAGE_BATCH_ERROR, PAGE_BATCH_ERROR.replace("\"permit\"", "\"approval\"")),
     ("a maybe-sent payWithPermit also skips the exact approval", PAGE_CHECKOUT,
      "  if (reads.allowance < order.amount) {", "  if (start.way !== \"approval\" && reads.allowance < order.amount) {"),
     ("a declined batch remembered like a maybe-sent one", PAGE_CHECKOUT,
      PAGE_BATCH_ERROR, PAGE_BATCH_ERROR + "        start.way = \"permit\";\n"),
-    # The reads of a check after the engine's answer go out at once, and a wallet request the user
-    # does not confirm ends at the time limit.
-    ("the wallet's chain asked after the node answers", PAGE_CHECKOUT, PAGE_CHECK_READS,
-     PAGE_CHECK_READS.replace("      walletChain(wallet, timeLimit),\n", "").replace("[node, chain]", "[node]")
-     + "    const [chain] = await Promise.allSettled([walletChain(wallet, timeLimit)]);\n", (PAGE_SCRIPTS,)),
+    # The reads of a check go out at once, and a wallet request the user does not confirm ends at
+    # the time limit.
+    ("the wallet's chain asked after the engine and the node answer", PAGE_CHECKOUT, PAGE_CHECK_READS,
+     PAGE_CHECK_READS.replace("      walletChain(wallet, timeLimit),\n", "").replace("[receiver, node, chain]", "[receiver, node]")
+     + "    const [chain] = await Promise.allSettled([walletChain(wallet, timeLimit)]);\n"),
     ("eth_chainId has no time limit", PAGE_CHECKOUT,
      "  const answer = await within(wallet.request(\"eth_chainId\", []), timeLimit);",
      "  const answer = await wallet.request(\"eth_chainId\", []);"),
@@ -2082,50 +1850,6 @@ MUTANTS = [Mutant(*m) for m in [
      "  return ATOMIC_STATUSES.includes(atomic?.status) || atomic?.supported === true;", (PAGE_SCRIPTS,)),
     ("Base Account's atomic.supported taken as any true-like value", PAGE_CHECKOUT,
      "atomic?.supported === true;", "Boolean(atomic?.supported);", (PAGE_SCRIPTS,)),
-    # No wallet request that signs or sends when no time to confirm is left at the moment the page
-    # asks (`ask` of `payOrder`), and no pay click goes on with none left once its reads have ended
-    # (`spendCheck`); both read the time left with `timeUp`.
-    ("the pay click with no time left after its reads asks the wallet on", PAGE_CHECKOUT,
-     "    if (late !== null) throw new Stopped(late);\n", "", (PAGE_SCRIPTS,)),
-    ("one second left to confirm taken as none", PAGE_CHECKOUT,
-     "  if (secondsLeft(window, now) > 0) return null;",
-     "  if (secondsLeft(window, now) > 1) return null;", (PAGE_SCRIPTS,)),
-    ("the time left at a request that signs or sends read at the node's read", PAGE_CHECKOUT,
-     "      const late = timeUp(order, window, now());\n", "      const late = timeUp(order, window, window.readAt);\n",
-     (PAGE_SCRIPTS, NO_TIME_AT_THE_BATCH)),
-    ("the pay click's time left read at the node's read", PAGE_CHECKOUT,
-     "build === null ? timeUp(order, window, now()) : null;", "build === null ? timeUp(order, window, window.readAt) : null;",
-     (PAGE_SCRIPTS,)),
-    ("the permit signature asked with no test of the time left", PAGE_CHECKOUT,
-     "      signature = await ask({ method: \"eth_signTypedData_v4\", params: [payer, JSON.stringify(typedData)] });\n",
-     "      signature = await wallet.request(\"eth_signTypedData_v4\", [payer, JSON.stringify(typedData)]);\n",
-     (PAGE_SCRIPTS,)),
-    ("the approval asked with no test of the time left", PAGE_CHECKOUT,
-     "    await waitForApproval(await send(approval, \"approval\"));",
-     "    await waitForApproval(\n"
-     "      await wallet.request(approval.method, approval.params).catch((error) => {\n"
-     "        throw sendFailed(error, \"approval\");\n"
-     "      }),\n"
-     "    );",
-     (PAGE_SCRIPTS,)),
-    ("pay after the approval asked with no test of the time left", PAGE_CHECKOUT,
-     "  return { method: \"approval\", answer: await send(payment.request, \"approval\") };",
-     "  return {\n"
-     "    method: \"approval\",\n"
-     "    answer: await wallet.request(payment.request.method, payment.request.params).catch((error) => {\n"
-     "      throw sendFailed(error, \"approval\");\n"
-     "    }),\n"
-     "  };",
-     (PAGE_SCRIPTS,)),
-    ("no time left before the deadline stopped with the receiver check's retry", PAGE_CHECKOUT,
-     "  return window.end === order.deadline - order.payCutoff ? \"deadline\" : RECEIVER_CHECK_WINDOW;",
-     "  return RECEIVER_CHECK_WINDOW;", (PAGE_SCRIPTS,)),
-    ("no time left before the receiver check's end stopped with the deadline's final text", PAGE_CHECKOUT,
-     "  return window.end === order.deadline - order.payCutoff ? \"deadline\" : RECEIVER_CHECK_WINDOW;",
-     "  return \"deadline\";", (PAGE_SCRIPTS,)),
-    ("the deadline's end of the time to confirm taken without the pay cutoff", PAGE_CHECKOUT,
-     "  return window.end === order.deadline - order.payCutoff ? \"deadline\" : RECEIVER_CHECK_WINDOW;",
-     "  return window.end === order.deadline ? \"deadline\" : RECEIVER_CHECK_WINDOW;", (PAGE_SCRIPTS,)),
     # The wallet-app links carry the checkout page's origin and path alone (`walletAppLinks`).
     ("a wallet-app link carries the page's query and fragment", PAGE_CHECKOUT,
      "link(location.origin, location.pathname)",
@@ -2172,8 +1896,8 @@ MUTANTS = [Mutant(*m) for m in [
      "    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let row:",
      (PUBLIC_LIMIT,)),
     ("the checkout page's receiver route takes no place", CHECKOUT_ROUTES,
-     "    let _place = api.public.admit()?;\n    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let read:",
-     "    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let read:",
+     "    let _place = api.public.admit()?;\n    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let current:",
+     "    let (app, id) = named_order(ids)?;\n    let mut tx = api.pool.begin(app).await?;\n    let current:",
      (PUBLIC_LIMIT,)),
     ("the payout page's message route takes no place", PAGE,
      "    let _place = api.public.admit()?;\n    let mut tx = api.worker.begin().await?;\n    let page = open_page(",
@@ -2189,24 +1913,6 @@ MUTANTS = [Mutant(*m) for m in [
      (PUBLIC_LIMIT,)),
     ("the busy refusal names no time to send again", REFUSAL,
      "        if busy {\n", "        if busy && false {\n", (PUBLIC_LIMIT,)),
-    # One receiver check per order and block: the route answers a kept check only for the same
-    # time, and keeps what it signs.
-    ("a kept receiver check answers for a later block", CHECKOUT_ROUTES,
-     "            .and_then(|(signed_for, signature)| (*signed_for == checked_for).then_some(*signature))",
-     "            .and_then(|(signed_for, signature)| {\n"
-     "                (signed_for.receiver == checked_for.receiver\n"
-     "                    && signed_for.contract == checked_for.contract)\n"
-     "                    .then_some(*signature)\n"
-     "            })",
-     (ONE_CHECK_PER_BLOCK,)),
-    ("the receiver route keeps no check", CHECKOUT_ROUTES,
-     "            api.receiver_checks.keep(id, checked_for, signature);\n", "", (ONE_CHECK_PER_BLOCK,)),
-    ("a kept receiver check answers for a replaced receiver", CHECKOUT_ROUTES,
-     "    if !current {\n        return Ok(Json(ReceiverAnswer {",
-     "    if !current\n"
-     "        && api.receiver_checks.0.lock().map_or(true, |kept| !kept.checks.contains_key(&id))\n"
-     "    {\n        return Ok(Json(ReceiverAnswer {",
-     (ONE_CHECK_PER_BLOCK,)),
     # Ten proofs per page, counted in the page's row before the chain read, and given back only
     # after a fault of the engine.
     ("eleven proofs per page", PAGE,

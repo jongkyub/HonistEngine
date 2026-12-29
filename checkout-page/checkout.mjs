@@ -1,8 +1,8 @@
-// What the page decides, apart from the screen: the order and the receiver check as the engine
-// sends them, the checks that run before every wallet request that spends and what stands in a
-// payment's way, the one way to pay, the waits after a request, the time left to confirm a
-// payment, and the rule every wallet request passes first. The wallet, the engine, the node, and
-// the clock come in as arguments, so the page's tests run this file with stand-ins.
+// What the page decides, apart from the screen: the order as the engine sends it, the checks that
+// run before every wallet request that spends and what stands in a payment's way, the one way to
+// pay, the waits after a request, and the rule every wallet request passes first. The wallet, the
+// engine, the node, and the clock come in as arguments, so the page's tests run this file with
+// stand-ins.
 
 import {
   address,
@@ -67,17 +67,9 @@ const CALLS_FAILED_FROM = 400;
 const ALL_CHAINS = "0x0";
 const ATOMIC_STATUSES = ["supported", "ready"];
 const RECEIPT_SUCCESS = "0x1";
-const MILLISECONDS_PER_SECOND = 1_000;
-/** `timeLeftText` once no time is left. The time left counts by the faster of the browser's two
- * clocks (`secondsLeft`), and a clock set forward reaches zero early, so the text says only that a
- * confirmation may fail. */
-export const TIME_UP_TEXT =
-  "Do not confirm this payment now. A confirmation may fail on chain and cost the network fee. Reject the request in your wallet, then reload this page to pay.";
 const ZERO_ADDRESS = `0x${"0".repeat(40)}`;
 const SIGNATURE_BYTES = 65;
-const SIGNATURE_TEXT = /^0x[0-9a-fA-F]{130}$/;
 const SIGNATURE_HALF = 32;
-const UINT64_LIMIT = 1n << 64n;
 // An Ethereum signature's recovery id is 27 or 28; some wallets give 0 or 1.
 const RECOVERY_BASE = 27n;
 const RECOVERY_IDS = [27n, 28n];
@@ -97,32 +89,6 @@ export const APPROVAL_POLL_MILLISECONDS = 1_000;
 export const ON_CHAIN = "on_chain";
 /** The check's reason for a payment that the node's run of it shows reverting. */
 export const PAYMENT_REVERTS = "payment_reverts";
-/** The check's reason for a receiver check whose `checkedAt` lies outside the page's own window on
- * the newest block's time (`RECEIVER_CHECK_MAX_AGE_SECONDS`), or which the node's run of the
- * payment shows outside the contract's. A new check can pass, so the page offers a retry. */
-export const RECEIVER_CHECK_WINDOW = "receiver_check_window";
-
-/** How many seconds after its `checkedAt` the checkout contract takes a receiver check: the
- * contract's `RECEIVER_CHECK_LIFETIME`. */
-export const RECEIVER_CHECK_LIFETIME_SECONDS = 120n;
-/** The page asks the wallet only while the newest block's time minus the receiver check's
- * `checkedAt` is from 0 to this. The engine creates an order only while its newest stored block is
- * at most 30 seconds old (`MAX_NEWEST_BLOCK_AGE`), and dates a check 10 seconds before that block
- * (`RECEIVER_CHECK_BACKDATE`): 30 + 10 = 40, so the page pays an order the engine just created, and
- * the user has at least the other 80 of the contract's 120 seconds to confirm. Outside it, the
- * engine's reader is behind, or the page's node is behind the engine. */
-export const RECEIVER_CHECK_MAX_AGE_SECONDS = 40n;
-/** How long before the end of the time to confirm (`confirmEnd`) the page's time-left text says
- * that time is up: a transaction the user confirms now lands in a later block. 6 seconds are about
- * 30 Base blocks, which come five a second: a first value, measured anew at the Base Sepolia
- * deploy. */
-export const CONFIRM_MARGIN_SECONDS = 6;
-/** The reason for an order whose checkout contract names another signing key than the engine's:
- * the engine's receiver route refuses it with 409 and this code, and no receiver check can pass
- * that contract. */
-export const SIGNING_KEY_ROTATED = "signing_key_rotated";
-/** The checkout contract's error that a new receiver check can pass. */
-const OUTSIDE_WINDOW = "ReceiverCheckOutsideWindow";
 /** The checkout contract's error after which a payment by exact approval can still go through:
  * the permit failed, and the allowance is below the amount. */
 const PERMIT_FAILED = "PermitFailed";
@@ -209,31 +175,6 @@ export function parseOrder(json) {
   };
 }
 
-/** The engine's receiver answer: `{ current, check }`, where `check` holds the receiver check's
- * `checkedAt` (a BigInt) and its 65-byte `signature` while the receiver is current, and is null
- * when it is not; or, for the refusal with the code SIGNING_KEY_ROTATED, `{ check: null,
- * keyRotated: true }`. A current receiver with no well-formed check does not parse. */
-export function parseReceiver(json) {
-  if (json?.code === SIGNING_KEY_ROTATED) {
-    return { check: null, keyRotated: true };
-  }
-  if (typeof json?.receiver_current !== "boolean") {
-    throw new OrderError("a receiver answer without receiver_current");
-  }
-  if (!json.receiver_current) {
-    return { current: false, check: null };
-  }
-  const check = json.receiver_check;
-  if (typeof check?.signature !== "string" || !SIGNATURE_TEXT.test(check.signature)) {
-    throw new OrderError("a receiver check whose signature is not 65 bytes");
-  }
-  const checkedAt = digits(check.checked_at);
-  if (checkedAt >= UINT64_LIMIT) {
-    throw new OrderError("a receiver check's checked_at above uint64");
-  }
-  return { current: true, check: { checkedAt, signature: check.signature.toLowerCase() } };
-}
-
 function termsOf(order) {
   return {
     orderId: order.orderId,
@@ -257,8 +198,7 @@ export function parseToken([gasPrice, symbol]) {
   return { gasPrice: parseQuantity(gasPrice), symbol: decodeString(symbol) };
 }
 
-/** Whether `request` calls the checkout contract: the batch, `payWithPermit`, or `pay`. Each
- * carries a receiver check. */
+/** Whether `request` calls the checkout contract: the batch, `payWithPermit`, or `pay`. */
 export function callsCheckout(order, request) {
   return request?.method === "wallet_sendCalls" || (request?.method === "eth_sendTransaction" && request.params[0].to === order.checkout);
 }
@@ -317,10 +257,8 @@ export function parseChecks(answers) {
 
 /** What stands in the way of paying `order` now, by the reads of a check, or null when nothing
  * does. A payment on the chain comes first and outranks every other reason. Then the contract's
- * own refusals in its order, then the token's, then the node's run of the payment: a receiver
- * check outside the contract's window when the run reverted with `ReceiverCheckOutsideWindow`,
- * since a new check can pass, and a payment that reverts for any other revert. The newest block's
- * time plus the pay cutoff must be before the deadline, since the payment lands in a later
+ * own refusals in its order, then the token's, then the node's run of the payment. The newest
+ * block's time plus the pay cutoff must be before the deadline, since the payment lands in a later
  * block. */
 export function obstacle(order, reads) {
   if (reads.paidBy !== ZERO_ADDRESS) return ON_CHAIN;
@@ -331,57 +269,8 @@ export function obstacle(order, reads) {
   if (reads.receiverBlacklisted) return "receiver_blacklisted";
   if (reads.checkoutBlacklisted) return "checkout_blacklisted";
   if (reads.balance < order.amount) return "balance";
-  if (reads.revert !== null) return checkoutError(reads.revert) === OUTSIDE_WINDOW ? RECEIVER_CHECK_WINDOW : PAYMENT_REVERTS;
+  if (reads.revert !== null) return PAYMENT_REVERTS;
   return null;
-}
-
-/** The page's own window on a receiver check: the newest block's time `blockTime` minus the
- * check's `checkedAt` from 0 to RECEIVER_CHECK_MAX_AGE_SECONDS. */
-export function inWindow(blockTime, checkedAt) {
-  const age = blockTime - checkedAt;
-  return age >= 0n && age <= RECEIVER_CHECK_MAX_AGE_SECONDS;
-}
-
-/** The first chain time at which a payment of `order` with the receiver check dated `checkedAt`
- * can no longer go through, the earlier of two: the end of the check's lifetime, `checkedAt` plus
- * RECEIVER_CHECK_LIFETIME_SECONDS, and the order's deadline less its pay cutoff, from which the
- * page's own deadline rule (`obstacle`) stops the order. */
-export function confirmEnd(order, checkedAt) {
-  const checkEnd = checkedAt + RECEIVER_CHECK_LIFETIME_SECONDS;
-  const deadlineEnd = order.deadline - order.payCutoff;
-  return checkEnd < deadlineEnd ? checkEnd : deadlineEnd;
-}
-
-/** The reason the page stops with when no time to confirm a request is left in `window` at the
- * browser's clocks `now` (`secondsLeft`), or null while time is left: the order's deadline, a
- * final stop, when the order's deadline less its pay cutoff is the end of the time to confirm
- * (`confirmEnd`), and otherwise the receiver check's window, after which a new check moves the
- * end. */
-export function timeUp(order, window, now) {
-  if (secondsLeft(window, now) > 0) return null;
-  return window.end === order.deadline - order.payCutoff ? "deadline" : RECEIVER_CHECK_WINDOW;
-}
-
-/** The whole seconds left to confirm a wallet request that carries the receiver check of `window`,
- * at `now`, the browser's two clocks (`{ monotonic, wall }`, in milliseconds): the chain time from
- * now to CONFIRM_MARGIN_SECONDS before the window's `end` (`confirmEnd`). Chain time now is the
- * newest block's time `blockTime` the node gave at the clocks `readAt`, plus the time since that
- * read, which is the larger of what the two clocks counted: the monotonic clock can stop while the
- * computer sleeps, and the wall clock can be set back. Never below zero. */
-export function secondsLeft({ end, blockTime, readAt }, now) {
-  const sinceRead = Math.max(now.monotonic - readAt.monotonic, now.wall - readAt.wall) / MILLISECONDS_PER_SECOND;
-  return Math.max(0, Math.floor(Number(end - blockTime) - sinceRead - CONFIRM_MARGIN_SECONDS));
-}
-
-/** The page's text while a wallet request that carries a receiver check waits for the user, with
- * `seconds` left: the time to confirm, and once none is left, that a confirmation may fail on chain
- * and cost the network fee, so the user rejects the request and starts again. The page cannot take
- * back a request it gave the wallet. */
-export function timeLeftText(seconds) {
-  if (seconds > 0) {
-    return `Confirm the payment in your wallet within ${seconds} ${seconds === 1 ? "second" : "seconds"}.`;
-  }
-  return TIME_UP_TEXT;
 }
 
 /** What `within` gives in place of an answer that did not come in time. */
@@ -403,59 +292,40 @@ export async function walletChain(wallet, timeLimit) {
 /**
  * The checks of a payment, as one function that runs at the pay click and again right before each
  * wallet request that sends a transaction or a batch, so the three ways to pay check alike.
- * `build` gives the request about to be sent from the receiver check it is to carry
- * (`(check) => {method, params}`), and is null at the pay click.
+ * `request` ({method, params}) is the request about to be sent, and none at the pay click.
  *
  * First the payer is not the order's receiver (the contract refuses `CallerIsReceiver`), known
- * without a read. Then the engine's receiver answer (`receiverAnswer`, which `parseReceiver`
- * gives), and only once it has come, the request built with its check, so a check from an earlier
- * answer never goes into a request. Then two reads go out at once: the node batch of `checkCalls`,
- * in which the node runs that same request, and the wallet's chain. The engine's and the node's
- * requests end at their time limit, and the wallet's at `timeLimit`. Their reasons count in order:
+ * without a read. Then three reads go out at once: whether the order's receiver is still current
+ * (`receiverCurrent`, the engine's answer), the node batch of `checkCalls`, and the wallet's chain.
+ * The engine's and the node's requests end at their time limit, and the wallet's at `timeLimit`,
+ * so no answer is older than that limit when the request is sent. Their reasons count in order:
  * the node's answer first, so an order the chain holds as paid never gets the text of a changed
- * receiver, then the engine's (no answer, then a signing key the engine no longer holds, then a
- * changed receiver), then the page's own window on the receiver check (`inWindow`), then, at the
- * pay click alone, the time left to confirm read from `now()` once both reads have ended
- * (`timeUp`), last the wallet's chain. Before a request that signs or sends, `payOrder` reads the
- * time left at the moment it asks. A request the engine or the node does not answer stands in the
- * way. Returns the reads, the newest the page has, the request built (null at the pay click), and
- * the window for the time left to confirm (`secondsLeft`): its end (`confirmEnd`), the newest
- * block's time, and `now()`, the browser's two clocks, read when the node answered; throws
- * Stopped with the reason, or the wallet's own error at `eth_chainId`.
+ * receiver, then the engine's, last the wallet's chain. A request the engine or the node does not
+ * answer stands in the way. Returns the reads, the newest the page has; throws Stopped with the
+ * reason, or the wallet's own error at `eth_chainId`.
  *
  * What the checks leave open is the wallet's own confirmation of the request that follows, which
  * the page cannot shorten: while the user holds its window open, the chain, the engine, and the
- * wallet can change. The contract still refuses then what it checks itself, and a receiver
- * replaced in that window is paid only within the receiver check's lifetime from its `checkedAt`.
+ * wallet can change. The contract still refuses then what it checks itself, but a receiver
+ * replaced in that window is paid until the order's deadline.
  */
-export function spendCheck({ order, payer, wallet, receiverAnswer, readNode, timeLimit, now }) {
-  return async (build = null) => {
+export function spendCheck({ order, payer, wallet, receiverCurrent, readNode, timeLimit }) {
+  return async (request = null) => {
     if (payer === order.receiver) throw new Stopped("payer_is_receiver");
-    const receiver = await receiverAnswer().catch(() => null);
-    const check = receiver?.check ?? null;
-    const request = build !== null && check !== null ? build(check) : null;
-    let readAt = null;
-    const [node, chain] = await Promise.allSettled([
-      readNode(checkCalls(order, payer, request)).then((answers) => {
-        readAt = now();
-        return parseChecks(answers);
-      }),
+    const [receiver, node, chain] = await Promise.allSettled([
+      receiverCurrent(),
+      readNode(checkCalls(order, payer, request)).then(parseChecks),
       walletChain(wallet, timeLimit),
     ]);
     if (node.status === "rejected") throw new Stopped("node_unreachable");
     const reads = node.value;
     const blocked = obstacle(order, reads);
     if (blocked !== null) throw new Stopped(blocked, checkoutError(reads.revert));
-    if (receiver === null) throw new Stopped("engine_unreachable");
-    if (receiver.keyRotated) throw new Stopped(SIGNING_KEY_ROTATED);
-    if (check === null) throw new Stopped("receiver_changed");
-    if (!inWindow(reads.blockTime, check.checkedAt)) throw new Stopped(RECEIVER_CHECK_WINDOW);
-    const window = { end: confirmEnd(order, check.checkedAt), blockTime: reads.blockTime, readAt };
-    const late = build === null ? timeUp(order, window, now()) : null;
-    if (late !== null) throw new Stopped(late);
+    if (receiver.status === "rejected") throw new Stopped("engine_unreachable");
+    if (!receiver.value) throw new Stopped("receiver_changed");
     if (chain.status === "rejected") throw chain.reason;
     if (chain.value !== order.chainId) throw new Stopped("wrong_chain");
-    return { reads, request, window };
+    return reads;
   };
 }
 
@@ -485,9 +355,8 @@ export function atomicReady(capabilities, chainHex) {
   return atomic?.supported === true;
 }
 
-/** The `wallet_sendCalls` request: the exact approval and the payment with the receiver check
- * `check`, atomically. */
-export function batchRequest(order, payer, check) {
+/** The `wallet_sendCalls` request: the exact approval and the payment, atomically. */
+export function batchRequest(order, payer) {
   return {
     version: SEND_CALLS_VERSION,
     chainId: quantity(order.chainId),
@@ -495,7 +364,7 @@ export function batchRequest(order, payer, check) {
     atomicRequired: true,
     calls: [
       { to: order.token, data: approveData(order.checkout, order.amount) },
-      { to: order.checkout, data: payData(termsOf(order), order.signature, check) },
+      { to: order.checkout, data: payData(termsOf(order), order.signature) },
     ],
   };
 }
@@ -533,23 +402,20 @@ const unauthorized = (error) => codeOf(error) === UNAUTHORIZED;
 const methodUnknown = (error) => [UNSUPPORTED_METHOD, METHOD_NOT_FOUND].includes(codeOf(error));
 const batchDeclined = (error) => BATCH_DECLINED.includes(codeOf(error)) || methodUnknown(error);
 
-/** The wallet requests that sign or send, which go out only while time to confirm is left. */
-const SIGNS_OR_SENDS = ["wallet_sendCalls", "eth_signTypedData_v4", "eth_sendTransaction"];
+/** The error to throw after `error` answered a request that sends: the user's rejection and the
+ * page's own refusal of the request as they are, since nothing was sent then; any other error as
+ * MaybeSent. */
+const afterSend = (error) => (userRejected(error) || error instanceof RequestRefused ? error : new MaybeSent(error));
 
-/** The error to throw after `error` answered a request that sends: the user's rejection, the
- * page's own refusal of the request, and the page's stop before it asked (Stopped), as they are,
- * since nothing was sent then; any other error as MaybeSent. */
-const afterSend = (error) =>
-  userRejected(error) || error instanceof RequestRefused || error instanceof Stopped ? error : new MaybeSent(error);
-
-/** What `check` gives for the request `build` makes, or null when only the node's run of the
- * payment reverted, for a reason other than the checkout contract's own refusal: a revert of
- * another contract, or `PermitFailed`, after which the exact approval can still pay. */
-async function runsOnTheNode(check, build) {
+/** Whether `check` lets `request` go; false when only the node's run of the payment reverted, for
+ * a reason other than the checkout contract's own refusal: a revert of another contract, or
+ * `PermitFailed`, after which the exact approval can still pay. */
+async function runsOnTheNode(check, request) {
   try {
-    return await check(build);
+    await check(request);
+    return true;
   } catch (error) {
-    if (error instanceof Stopped && error.reason === PAYMENT_REVERTS && [null, PERMIT_FAILED].includes(error.contractError)) return null;
+    if (error instanceof Stopped && error.reason === PAYMENT_REVERTS && [null, PERMIT_FAILED].includes(error.contractError)) return false;
     throw error;
   }
 }
@@ -557,15 +423,8 @@ async function runsOnTheNode(check, build) {
 /**
  * Pays `order` from `payer` by the first method that works: an atomic batch, a permit, or an
  * exact approval. `check` is `spendCheck`'s function: it runs at the pay click and right before
- * each request that sends a transaction or a batch, builds that request, the batch, `payWithPermit`,
- * or `pay` with the receiver check it just fetched, and its reads and its window are the newest the
- * page has. `wallet.request` asks the wallet, `waitForApproval` resolves once the approval is on
- * chain, and `now()` gives the browser's two clocks.
- *
- * Every wallet request of the payment goes through `ask`, the one place that reads the time left
- * for a request that signs or sends (SIGNS_OR_SENDS): it asks the wallet only while time to
- * confirm is left in the newest check's window at that moment (`timeUp`), and otherwise throws
- * Stopped with the reason, having asked nothing.
+ * each request that sends a transaction or a batch, and its reads are the newest the page has.
+ * `wallet.request` asks the wallet, and `waitForApproval` resolves once the approval is on chain.
  *
  * A rejection in the wallet (4001) ends the payment: the error goes to the caller and no other
  * method is tried. So does an error 4100 at a request that does not send (the capabilities request
@@ -587,22 +446,8 @@ async function runsOnTheNode(check, build) {
  * to the next way, so a later try with the same `start` asks the wallet for that way no more. The
  * exact approval is the last way, and a MaybeSent at its approval or at `pay` keeps it there.
  */
-export async function payOrder({ order, payer, wallet, check, waitForApproval, timeLimit, now, start = { way: "batch" } }) {
-  let reads;
-  let window;
-  // `check`, which keeps the reads and the window of each check that passes as the newest.
-  const checked = async (build) => {
-    const passed = await check(build);
-    ({ reads, window } = passed);
-    return passed;
-  };
-  const ask = (request) => {
-    if (SIGNS_OR_SENDS.includes(request.method)) {
-      const late = timeUp(order, window, now());
-      if (late !== null) return Promise.reject(new Stopped(late));
-    }
-    return wallet.request(request.method, request.params);
-  };
+export async function payOrder({ order, payer, wallet, check, waitForApproval, timeLimit, start = { way: "batch" } }) {
+  const ask = (request) => wallet.request(request.method, request.params);
   // The error to throw after `error` answered a request that sends (`afterSend`). A MaybeSent
   // first moves `start.way` to `next`, the way a later try starts at.
   const sendFailed = (error, next) => {
@@ -614,7 +459,7 @@ export async function payOrder({ order, payer, wallet, check, waitForApproval, t
     ask(request).catch((error) => {
       throw sendFailed(error, next);
     });
-  await checked();
+  let reads = await check();
   if (start.way === "batch") {
     const chainHex = quantity(order.chainId);
     let capabilities = null;
@@ -624,9 +469,10 @@ export async function payOrder({ order, payer, wallet, check, waitForApproval, t
       if (userRejected(error) || unauthorized(error)) throw error;
     }
     if (atomicReady(capabilities, chainHex)) {
-      const batch = await checked((receiverCheck) => ({ method: "wallet_sendCalls", params: [batchRequest(order, payer, receiverCheck)] }));
+      const batch = { method: "wallet_sendCalls", params: [batchRequest(order, payer)] };
+      reads = await check(batch);
       try {
-        return { method: "batch", answer: await ask(batch.request) };
+        return { method: "batch", answer: await ask(batch) };
       } catch (error) {
         if (!batchDeclined(error)) throw sendFailed(error, "permit");
       }
@@ -651,26 +497,25 @@ export async function payOrder({ order, payer, wallet, check, waitForApproval, t
     try {
       signature = await ask({ method: "eth_signTypedData_v4", params: [payer, JSON.stringify(typedData)] });
     } catch (error) {
-      if (userRejected(error) || unauthorized(error) || error instanceof Stopped) throw error;
+      if (userRejected(error) || unauthorized(error)) throw error;
     }
     const permit = splitSignature(signature);
     if (permit !== null) {
-      const payment = await runsOnTheNode(checked, (receiverCheck) =>
-        sendTransaction(payer, order.checkout, payWithPermitData(terms, order.signature, receiverCheck, permit)),
-      );
-      if (payment !== null) {
-        return { method: "permit", answer: await send(payment.request, "approval") };
+      const payment = sendTransaction(payer, order.checkout, payWithPermitData(terms, order.signature, permit));
+      if (await runsOnTheNode(check, payment)) {
+        return { method: "permit", answer: await send(payment, "approval") };
       }
     }
   }
 
   if (reads.allowance < order.amount) {
     const approval = sendTransaction(payer, order.token, approveData(order.checkout, order.amount));
-    await checked(() => approval);
+    await check(approval);
     await waitForApproval(await send(approval, "approval"));
   }
-  const payment = await checked((receiverCheck) => sendTransaction(payer, order.checkout, payData(terms, order.signature, receiverCheck)));
-  return { method: "approval", answer: await send(payment.request, "approval") };
+  const payment = sendTransaction(payer, order.checkout, payData(terms, order.signature));
+  await check(payment);
+  return { method: "approval", answer: await send(payment, "approval") };
 }
 
 /** The block of `receipt`, an `eth_getTransactionReceipt` answer, when it shows a failure, and
@@ -809,7 +654,7 @@ function permitAllowed(params, order, payer) {
   );
 }
 
-function transactionAllowed(params, order, payer, check) {
+function transactionAllowed(params, order, payer) {
   if (params.length !== 1) {
     return false;
   }
@@ -821,11 +666,11 @@ function transactionAllowed(params, order, payer, check) {
   if (tx.to === order.token) {
     return tx.data === approveData(order.checkout, order.amount);
   }
-  if (tx.to === order.checkout && check !== null) {
+  if (tx.to === order.checkout) {
     const permit = permitOfPayWithPermit(tx.data);
     return (
-      tx.data === payData(terms, order.signature, check) ||
-      (permit !== null && tx.data === payWithPermitData(terms, order.signature, check, permit))
+      tx.data === payData(terms, order.signature) ||
+      (permit !== null && tx.data === payWithPermitData(terms, order.signature, permit))
     );
   }
   return false;
@@ -835,10 +680,9 @@ function transactionAllowed(params, order, payer, check) {
  * before the wallet named an account) is known. A transaction or a call goes only to the order's
  * token or checkout contract and carries no ETH; an approval or a permit names only the checkout
  * contract as spender and only the order's amount; a payment carries the order's own terms and
- * signature, and the receiver check `check` of the engine's most recent receiver answer (none
- * when that answer held none, and then no payment goes); a batch's status is asked only by the id
- * the wallet gave this order's batch (`batchId`, null before). */
-export function allowedRequest(method, params, order, { payer, batchId = null, check = null }) {
+ * signature; a batch's status is asked only by the id the wallet gave this order's batch
+ * (`batchId`, null before). */
+export function allowedRequest(method, params, order, { payer, batchId = null }) {
   const chainHex = quantity(order.chainId);
   switch (method) {
     case "eth_requestAccounts":
@@ -849,29 +693,28 @@ export function allowedRequest(method, params, order, { payer, batchId = null, c
     case "wallet_getCapabilities":
       return payer !== null && sameJson(params, [payer, [chainHex]]);
     case "wallet_sendCalls":
-      return payer !== null && check !== null && sameJson(params, [batchRequest(order, payer, check)]);
+      return payer !== null && sameJson(params, [batchRequest(order, payer)]);
     case "wallet_getCallsStatus":
       return batchId !== null && sameJson(params, [batchId]);
     case "eth_signTypedData_v4":
       return payer !== null && permitAllowed(params, order, payer);
     case "eth_sendTransaction":
-      return payer !== null && transactionAllowed(params, order, payer, check);
+      return payer !== null && transactionAllowed(params, order, payer);
     default:
       return false;
   }
 }
 
-/** `provider` behind `allowedRequest`, with the payer `payerOf()` and the receiver check
- * `checkOf()` of the engine's most recent receiver answer: a request the order does not name
- * never reaches it. It keeps the id the wallet answers to the batch, the one id whose status it
- * lets the page ask. */
-export function checkedWallet(provider, order, payerOf, checkOf) {
+/** `provider` behind `allowedRequest`, with the payer `payerOf()`: a request the order does not
+ * name never reaches it. It keeps the id the wallet answers to the batch, the one id whose status
+ * it lets the page ask. */
+export function checkedWallet(provider, order, payerOf) {
   let batchId = null;
   return {
     async request(method, params) {
       let allowed = false;
       try {
-        allowed = allowedRequest(method, params, order, { payer: payerOf(), batchId, check: checkOf() });
+        allowed = allowedRequest(method, params, order, { payer: payerOf(), batchId });
       } catch {
         // A request whose parts do not parse is not one the order names.
       }

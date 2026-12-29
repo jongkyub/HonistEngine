@@ -6,11 +6,11 @@
 //! runs `honist migrate`, `honist contract add`, `honist app register`, and `honist run`, and the
 //! developer proves the payout wallet on the payout page over HTTP. The app server creates and
 //! reads orders over the API with its API key and checks every message its webhook server
-//! receives. The wallet gets the receiver check from the engine's receiver route and pays through
-//! the checkout contract. The test writes no status, message, or block into the database: it reads
-//! the database only to wait until the chain reader has stored anvil's newest block, and every
-//! assertion about a status rests on a message a webhook server received or on an answer of the
-//! API. Time moves only on the chain, through anvil's own calls.
+//! receives. The wallet asks the engine's receiver route whether the receiver is current and pays
+//! through the checkout contract. The test writes no status, message, or block into the database:
+//! it reads the database only to wait until the chain reader has stored anvil's newest block, and
+//! every assertion about a status rests on a message a webhook server received or on an answer of
+//! the API. Time moves only on the chain, through anvil's own calls.
 //!
 //! Each point that holds prints one line with the values that show it. `just e2e` runs this test
 //! alone with its output shown.

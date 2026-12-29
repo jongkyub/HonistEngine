@@ -5,8 +5,8 @@ at a time.
 A wrong version is one or more text edits to a file under crates/honist/src, or to both constructors
 of a provider pair in crates/honist-chain and crates/honist-api, that breaks a rule the binary
 keeps: two providers of one scheme, host, and port let through; a start check that lets a wrong
-chain, database role, schema, token, checkout contract, receiver check, checkout page node, pair of
-databases, key, or provider that refuses the second fetch's log window through; a provider answer
+chain, database role, schema, token, checkout contract, checkout page node, pair of databases, key,
+or provider that refuses the second fetch's log window through; a provider answer
 read from one provider only; an HTTP role time-out left unset or not read back; a connection that
 commits without waiting for the disk; a `contract add` that takes the code hash from the chain or
 builds it with an immutable left as zero; a setting of the API not read or not bounded; a retire
@@ -550,39 +550,6 @@ WRONG_VERSIONS = [
     wrong("the lock time-out is as long as the statement time-out", CHECKS,
           ("pub const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(2);",
            "pub const HTTP_LOCK_TIMEOUT: Duration = Duration::from_secs(5);")),
-    # The receiver check of the checkout contract.
-    wrong("RECEIVER_CHECK_LIFETIME() is read from the primary only", CHAIN,
-          (".both(|provider| provider.call(Read::ReceiverCheckLifetime, contract, data.clone()))",
-           ".both(|_| self.primary.call(Read::ReceiverCheckLifetime, contract, data.clone()))")),
-    wrong("RECEIVER_CHECK_LIFETIME() is read from the secondary only", CHAIN,
-          (".both(|provider| provider.call(Read::ReceiverCheckLifetime, contract, data.clone()))",
-           ".both(|_| self.secondary.call(Read::ReceiverCheckLifetime, contract, data.clone()))")),
-    wrong("hashReceiverCheck(probe) is read from the primary only", CHAIN,
-          (".both(|provider| provider.call(Read::HashReceiverCheck, contract, data.clone()))",
-           ".both(|_| self.primary.call(Read::HashReceiverCheck, contract, data.clone()))")),
-    wrong("hashReceiverCheck(probe) is read from the secondary only", CHAIN,
-          (".both(|provider| provider.call(Read::HashReceiverCheck, contract, data.clone()))",
-           ".both(|_| self.secondary.call(Read::HashReceiverCheck, contract, data.clone()))")),
-    wrong("RECEIVER_CHECK_LIFETIME() is decoded without validation", CHAIN,
-          ("abi::ICheckout::RECEIVER_CHECK_LIFETIMECall::abi_decode_returns_validate(bytes)",
-           "abi::ICheckout::RECEIVER_CHECK_LIFETIMECall::abi_decode_returns(bytes)")),
-    wrong("RECEIVER_CHECK_LIFETIME() passes with bytes after its word", CHAIN,
-          ("if bytes.len() != ANSWER_LEN {", "if bytes.len() != ANSWER_LEN && read != Read::ReceiverCheckLifetime {")),
-    wrong("hashReceiverCheck(probe) passes with bytes after its word", CHAIN,
-          ("if bytes.len() != ANSWER_LEN {", "if bytes.len() != ANSWER_LEN && read != Read::HashReceiverCheck {")),
-    wrong("RECEIVER_CHECK_LIFETIME() is not compared", CHECKS,
-          ("    differs(\n        Check::ContractReceiverCheckLifetime,\n        lifetime,\n"
-           "        RECEIVER_CHECK_LIFETIME_SECONDS,\n        \"RECEIVER_CHECK_LIFETIME()\",\n    )?;",
-           "    let _ = lifetime;")),
-    wrong("hashReceiverCheck(probe) is not compared", CHECKS,
-          ("    differs(\n        Check::ContractReceiverCheckDigest,\n        digest,\n"
-           "        deployment.receiver_check_digest(probe, checked_at),\n        \"hashReceiverCheck(probe)\",\n    )\n}",
-           "    let _ = digest;\n    Ok(())\n}")),
-    wrong("the receiver check is not read", CHECKS,
-          ("    receiver_check_on_chain(providers, deployment, &probe).await?;\n", "")),
-    wrong("a refusal of the receiver check's lifetime names the digest's check", CHECKS,
-          ('Self::ContractReceiverCheckLifetime => "contract_receiver_check_lifetime",',
-           'Self::ContractReceiverCheckLifetime => "contract_receiver_check_digest",')),
     # `honist app register` and `honist app payout-change`.
     wrong("app register also logs the API key", APP,
           (REVEAL, REVEAL + "    tracing::info!(api_key = registration.api_key.expose(), \"registered\");\n")),

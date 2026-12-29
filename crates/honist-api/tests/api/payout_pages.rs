@@ -36,7 +36,7 @@ const APP_NAME: &str = "Shop";
 const SIMULTANEOUS_PROOFS: usize = 10;
 const POLL: Duration = Duration::from_millis(10);
 /// Longer than a proof takes to reach its chain read.
-const READ_WAIT: Duration = Duration::from_secs(10);
+pub const READ_WAIT: Duration = Duration::from_secs(10);
 /// The page lifetime and the message's times are whole seconds.
 const PAGE_LIFETIME_SECONDS: i64 = 15 * 60;
 /// A page token is `hp_` and 32 random bytes in hex, 256 bits. A message's nonce is 16 bytes of a
@@ -64,7 +64,7 @@ fn sha256(text: &str) -> B256 {
 }
 
 /// The page token of a page address: what follows `#`.
-fn token(page: &PageAddress) -> String {
+pub fn token(page: &PageAddress) -> String {
     page.expose()
         .split_once('#')
         .expect("a page address has a fragment")
@@ -72,7 +72,7 @@ fn token(page: &PageAddress) -> String {
         .to_owned()
 }
 
-async fn register(api: &TestApi) -> Registration {
+pub async fn register(api: &TestApi) -> Registration {
     start_registration(
         &api.db.worker_pool,
         &api.origin,
@@ -111,7 +111,7 @@ async fn message_reply(api: &TestApi, token: &str, address: Address) -> Reply {
 }
 
 /// The message the page of `token` gives `address`.
-async fn message(api: &TestApi, token: &str, address: Address) -> String {
+pub async fn message(api: &TestApi, token: &str, address: Address) -> String {
     let reply = message_reply(api, token, address).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     reply.json()["message"]

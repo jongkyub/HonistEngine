@@ -486,7 +486,8 @@ pub(super) const CHECKOUT_SCRIPT: &str = include_str!(concat!(
     "/../../checkout-page/checkout.mjs"
 ));
 /// The first line of the page's guard (`allowedRequest` of `checkout-page/checkout.mjs`).
-pub(super) const GUARD_START: &str = "export function allowedRequest(method, params, order, { payer, batchId = null, check = null }) {\n";
+pub(super) const GUARD_START: &str =
+    "export function allowedRequest(method, params, order, { payer, batchId = null }) {\n";
 
 /// Base Account's provider sits behind the page's guard: with the guard's check made to refuse
 /// every batch (the page's `checkout.mjs` with one line more), the page stops at its own refusal
