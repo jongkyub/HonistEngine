@@ -1,8 +1,7 @@
-// The wallets a page offers: each wallet in this browser that announces itself through EIP-6963,
-// or, when none does, the one provider at `window.ethereum`; and Base Account, whose provider comes
-// from the pinned file `vendor/base-account.min.js` (`@base-org/account` 2.6.0, see
-// vendor/NOTES.md), which the engine serves next to this module. The checkout page and the link
-// page both take their wallets from here.
+// The wallets the checkout page offers: each wallet in this browser that announces itself through
+// EIP-6963, or, when none does, the one provider at `window.ethereum`; and Base Account, whose
+// provider comes from the pinned file `vendor/base-account.min.js` (`@base-org/account` 2.6.0, see
+// vendor/NOTES.md), which the engine serves next to this module.
 
 const ANNOUNCE = "eip6963:announceProvider";
 const REQUEST = "eip6963:requestProvider";

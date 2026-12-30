@@ -42,51 +42,18 @@ pub fn receiver_path(app: AppId, order: &str) -> String {
     format!("{}/receiver", order_path(app, order))
 }
 
-/// Links `address` to `user_id` in `app`, or replaces the user's link, as a link page does.
-pub async fn link_wallet(api: &TestApi, app: AppId, user_id: &str, address: Address) {
-    sqlx::query(
-        "INSERT INTO wallet_links (app_id, user_id, address, proven_at) VALUES ($1, $2, $3, now()) \
-         ON CONFLICT (app_id, user_id) DO UPDATE SET address = $3, proven_at = now()",
-    )
-    .bind(Db(app))
-    .bind(user_id)
-    .bind(Db(address))
-    .execute(&api.db.superuser)
-    .await
-    .expect("wallet link");
-}
-
-/// A send from `user_id` to `receiving_user_id`'s linked wallet of `amount` base units of the
-/// token `token_id` at `token`, signed by the checkout contract's signer, stored as the HTTP role
-/// stores an order. Returns the order's id.
-pub async fn insert_send(
+/// An order the API creates none like: of `user_id`, for `amount` base units of the token
+/// `token_id` at `token`, with a `deadline` of the test's own and `edit` applied to the checkout
+/// contract's signer's signature before the order is stored. Returns the order's id.
+pub async fn insert_order_with(
     api: &TestApi,
     app: &TestApp,
-    users: (&str, &str),
-    token: (i64, Address),
-    amount: u64,
-    deadline: u64,
-) -> String {
-    insert_send_with(api, app, users, token, amount, deadline, |_| {}).await
-}
-
-/// `insert_send`, with `edit` applied to the signer's signature before the order is stored.
-pub async fn insert_send_with(
-    api: &TestApi,
-    app: &TestApp,
-    (user_id, receiving_user_id): (&str, &str),
+    user_id: &str,
     (token_id, token): (i64, Address),
     amount: u64,
     deadline: u64,
     edit: impl FnOnce(&mut Vec<u8>),
 ) -> String {
-    let receiver: Db<Address> =
-        sqlx::query_scalar("SELECT address FROM wallet_links WHERE app_id = $1 AND user_id = $2")
-            .bind(Db(app.id))
-            .bind(receiving_user_id)
-            .fetch_one(&api.db.superuser)
-            .await
-            .expect("the receiving user's link");
     let signer = open_order_signer(
         KeySource::PlainKey(Secret::new(SIGNER_KEY.to_owned())),
         DEPLOYMENT,
@@ -98,25 +65,25 @@ pub async fn insert_send_with(
         order_id: id,
         token: TokenAddress::new(token).expect("token"),
         amount: Amount::new(alloy_primitives::U256::from(amount)).expect("amount"),
-        receiver: WalletAddress::new(receiver.0).expect("receiver"),
+        receiver: WalletAddress::new(app.payout).expect("receiver"),
         deadline: Deadline::from_unix_seconds(deadline),
     };
     let signed = signer.sign_order(terms).await.expect("sign");
     let terms = signed.terms();
     let mut signature = signed.signature().as_slice().to_vec();
     edit(&mut signature);
+    let mut tx = api.db.http.begin(app.id).await.expect("begin");
     sqlx::query(
-        "INSERT INTO orders (id, app_id, kind, user_id, receiving_user_id, receiver, token_id, \
-             amount, deadline, checkout_contract_id, terms_digest, signature, request_id, \
-             request_hash, created_block) \
-         SELECT $1, $2, 'send', $3, $4, $5, $6, $7, $8, c.id, $9, $10, $11, $12, 0 \
-         FROM checkout_contracts c WHERE c.chain_id = $13 AND c.address = $14",
+        "INSERT INTO orders (id, app_id, user_id, receiver, token_id, amount, deadline, \
+             checkout_contract_id, terms_digest, signature, request_id, request_hash, \
+             created_block) \
+         SELECT $1, $2, $3, $4, $5, $6, $7, c.id, $8, $9, $10, $11, 0 \
+         FROM checkout_contracts c WHERE c.chain_id = $12 AND c.address = $13",
     )
     .bind(Db(id))
     .bind(Db(app.id))
     .bind(user_id)
-    .bind(receiving_user_id)
-    .bind(Db(receiver.0))
+    .bind(Db(app.payout))
     .bind(token_id)
     .bind(Db(terms.amount))
     .bind(Db(terms.deadline))
@@ -126,8 +93,9 @@ pub async fn insert_send_with(
     .bind(Db::<B256>(unique_hash()))
     .bind(Db(ChainId::new(DEPLOYMENT.chain_id.get())))
     .bind(Db(CONTRACT))
-    .execute(&api.db.superuser)
+    .execute(&mut *tx)
     .await
-    .expect("send order");
+    .expect("order");
+    tx.commit().await.expect("commit");
     id.as_uuid().to_string()
 }

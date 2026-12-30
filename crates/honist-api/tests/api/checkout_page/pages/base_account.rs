@@ -1,14 +1,11 @@
-//! Base Account on the checkout page and the link page, through the pinned SDK file the engine
-//! serves and a test window at Base Account's address (`popup`), on anvil with the real checkout
-//! contract. Each test compares the requests that reached Base Account's window with the exact list
-//! the order allows, and every page passes `base_account_checks`: the browser asked no other host
-//! than 127.0.0.1 for anything but Base Account's window, no policy refused anything, the page
-//! loaded the pinned file once and only after the click, and the SDK's configuration names the app,
-//! the chain alone, and no telemetry.
+//! Base Account on the checkout page, through the pinned SDK file the engine serves and a test
+//! window at Base Account's address (`popup`), on anvil with the real checkout contract. Each test
+//! compares the requests that reached Base Account's window with the exact list the order allows,
+//! and every page passes `base_account_checks`: the browser asked no other host than 127.0.0.1 for
+//! anything but Base Account's window, no policy refused anything, the page loaded the pinned file
+//! once and only after the click, and the SDK's configuration names the app, the chain alone, and
+//! no telemetry.
 
-use std::sync::Arc;
-
-use alloy_primitives::{Address, hex};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -16,9 +13,6 @@ use super::super::browser::WAIT_TIMEOUT;
 use super::super::popup::{POPUP_ADDRESS, SDK_STORE};
 use super::super::routes::BASE_ACCOUNT_FILE;
 use super::*;
-use crate::anvil::Anvil;
-use crate::chain::SLOTS_IN_AN_EPOCH;
-use crate::link_pages::{USER, open as open_link_page, wallet_link};
 
 /// The SDK's name and version, as its window's address and its configuration carry them.
 const SDK_NAME: &str = "@base-org/account";
@@ -26,12 +20,8 @@ const SDK_VERSION: &str = "2.6.0";
 /// The values the SDK writes as `coop` into its window's address for a page with no opener
 /// policy: "undefined" before its HEAD request of the page has answered, "null" after.
 const NO_OPENER_POLICY: [&str; 2] = ["undefined", "null"];
-/// The link page's button for Base Account (`offer` of `checkout-page/link.mjs`).
-const LINK_BASE_ACCOUNT_BUTTON: &str = "Connect Base Account and sign";
 /// The Base Account button: the last button of the wallet list, after each wallet found.
 const BASE_ACCOUNT_CLICK: &str = "#wallets button:last-of-type";
-/// The name the link page gives Base Account's window (`APP_NAME` of `checkout-page/link.mjs`).
-const LINK_APP_NAME: &str = "Link your wallet";
 /// The page's texts the tests read (`MESSAGES` of `checkout-page/main.mjs`).
 pub(super) const DISCONNECTED_TEXT: &str =
     "Your wallet ended the connection. Pick the wallet to pay with again.";
@@ -44,8 +34,6 @@ const DISCONNECT_LIMIT: Duration = Duration::from_secs(60);
 /// SLIP-44's coin type of Ethereum, which Trust Wallet's link takes as `coin_id`
 /// (`ETHEREUM_COIN_TYPE` of `checkout-page/checkout.mjs`).
 const ETHEREUM_COIN_TYPE: u32 = 60;
-/// anvil's account whose key signs on the link page: the fourth, as the checkout page's payer.
-const LINK_SIGNER: usize = 3;
 /// How often a test looks whether Base Account's window has loaded.
 const WINDOW_PAUSE: Duration = Duration::from_millis(100);
 
@@ -498,7 +486,8 @@ pub(super) const CHECKOUT_SCRIPT: &str = include_str!(concat!(
     "/../../checkout-page/checkout.mjs"
 ));
 /// The first line of the page's guard (`allowedRequest` of `checkout-page/checkout.mjs`).
-pub(super) const GUARD_START: &str = "export function allowedRequest(method, params, order, { payer, batchId = null, check = null }) {\n";
+pub(super) const GUARD_START: &str =
+    "export function allowedRequest(method, params, order, { payer, batchId = null }) {\n";
 
 /// Base Account's provider sits behind the page's guard: with the guard's check made to refuse
 /// every batch (the page's `checkout.mjs` with one line more), the page stops at its own refusal
@@ -772,122 +761,4 @@ async fn base_account_on_another_chain_that_refuses_the_switch_gets_no_payment_r
     checkout.nothing_paid().await;
     checkout.base_account_checks(0);
     checkout.close().await;
-}
-
-/// The link page links the wallet Base Account signs with: the window gets the page's address
-/// with no fragment and no token, signs the engine's message with the payer's key, and the
-/// engine's proof route links it.
-#[tokio::test]
-async fn the_link_page_links_the_wallet_base_account_signs_with() {
-    links_through_base_account(0).await;
-}
-
-/// When the browser blocks Base Account's window on the link page, the SDK shows its dialog inside
-/// the link page's policy, its button opens the window, and the link goes on.
-#[tokio::test]
-async fn a_blocked_base_account_window_on_the_link_page_opens_from_the_sdks_dialog() {
-    links_through_base_account(1).await;
-}
-
-/// Opens a link page whose browser blocks the first `blocked_opens` calls of `window.open`, links
-/// through Base Account, and checks what each test of the link page with Base Account checks.
-async fn links_through_base_account(blocked_opens: usize) {
-    let api = TestApi::new().await;
-    let app = api.create_app().await;
-    let link = open_link_page(&api, &app, USER).await;
-    let anvil = Anvil::start(CHAIN.get(), SLOTS_IN_AN_EPOCH).await;
-    let signer: Address = anvil.accounts().await[LINK_SIGNER];
-    let wallet = Arc::new(TestWallet::new(&anvil, signer, Behavior::default()));
-    let page = Page::open_with_base_account(
-        Arc::clone(&wallet),
-        &[],
-        false,
-        Popup {
-            setup: BaseAccount {
-                blocked_opens,
-                ..base_account(json!({}))
-            },
-            node: anvil.url.clone(),
-        },
-    )
-    .await;
-    page.goto_page(&link.url, "link").await;
-    let (address, token) = link.url.split_once('#').expect("a fragment");
-    let buttons = page
-        .value_within(
-            "document.querySelector('#wallets button') === null ? null \
-             : [...document.querySelectorAll('#wallets button')].map((button) => button.textContent)",
-            WAIT_TIMEOUT,
-        )
-        .await;
-    assert_eq!(buttons, json!([LINK_BASE_ACCOUNT_BUTTON]));
-    assert_eq!(
-        page.eval("location.href").await,
-        json!(address),
-        "the link page's address still holds its fragment"
-    );
-    assert_eq!(
-        page.requests_to(BASE_ACCOUNT_FILE),
-        0,
-        "Base Account's file was loaded before its click"
-    );
-
-    page.click(BASE_ACCOUNT_CLICK).await;
-    if blocked_opens > 0 {
-        dialog_shown(&page).await;
-        assert_eq!(wallet.requests(), vec![]);
-        page.click(DIALOG_BUTTON).await;
-    }
-    let origin = api.origin.to_string().trim_end_matches('/').to_owned();
-    windows_loaded(&page, &origin, 1, &configuration(LINK_APP_NAME, address)).await;
-    let status = page
-        .value_within(
-            "(() => { const text = document.getElementById('status').textContent; \
-             return text.startsWith('Done: ') || text.startsWith('Not done: ') ? text : null; })()",
-            WAIT_TIMEOUT,
-        )
-        .await;
-    assert_eq!(
-        status,
-        json!(format!(
-            "Done: {} is linked to your account. You can close this page.",
-            signer.to_checksum(None)
-        ))
-    );
-    assert_eq!(
-        wallet_link(&api, app.id, USER)
-            .await
-            .map(|(linked, _)| linked),
-        Some(signer)
-    );
-    let message = page.text("#message").await;
-    let message = message.as_str().expect("the message shown");
-    let requests = wallet.requests();
-    assert_eq!(
-        requests,
-        vec![
-            connect_request(),
-            Request {
-                wallet: BASE_ACCOUNT_WALLET.to_owned(),
-                method: "personal_sign".to_owned(),
-                params: json!([hex::encode_prefixed(message), format!("{signer:#x}")]),
-            },
-        ]
-    );
-    for report in page.popup_reports() {
-        if let Some(location) = report["config"]["location"].as_str() {
-            assert!(
-                !location.contains('#') && !location.contains(token),
-                "Base Account's window got the page's address {location}"
-            );
-        }
-    }
-    base_account_checks(
-        &page,
-        &origin,
-        blocked_opens,
-        &configuration(LINK_APP_NAME, address),
-    );
-    assert_eq!(page.exceptions(), Vec::<String>::new());
-    page.close().await;
 }

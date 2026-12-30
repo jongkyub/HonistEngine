@@ -1,9 +1,9 @@
 //! No order is signed while the engine cannot see the chain: while the newest stored block of the
 //! token's chain is more than 30 seconds old by the database's clock, `POST /v1/orders` refuses a
-//! new purchase or send with 503 `chain_reader_behind`, signs nothing, and stores nothing. The age
-//! is read again in the insert's transaction, after the row's insert, so an order whose newest
-//! block ages past those 30 seconds while it is signed or inserted is not stored either. A request
-//! whose order is already stored gets that order.
+//! new order with 503 `chain_reader_behind`, signs nothing, and stores nothing. The age is read
+//! again in the insert's transaction, after the row's insert, so an order whose newest block ages
+//! past those 30 seconds while it is signed or inserted is not stored either. A request whose
+//! order is already stored gets that order.
 
 use std::time::Duration;
 
@@ -12,15 +12,12 @@ use serde_json::Value;
 use sqlx::AssertSqlSafe;
 
 use crate::keys::waiting_on;
-use crate::link_pages::{link, wait_until};
-use crate::sends::send_body;
 use crate::support::{
     CHAIN, ControlledKey, ONE_USDC, ORDER_LIFETIME_SECONDS, OTHER_CHAIN, Reply, TestApi, TestApp,
-    verified_digest,
+    verified_digest, wait_until,
 };
 
 const PAYER: &str = "alice";
-const RECEIVER: &str = "bob";
 /// Within the 30 seconds of `MAX_NEWEST_BLOCK_AGE`.
 const FRESH_BLOCK_AGE: Duration = Duration::from_secs(20);
 /// Past them.
@@ -42,69 +39,52 @@ const AGE_PAST_BY_A_MICROSECOND: Duration = Duration::from_micros(30_000_001);
 /// How long `pg_terminate_backend` waits for each connection it ends to close, in milliseconds.
 const CONNECTION_END_WAIT_MS: i64 = 10_000;
 
-/// An engine whose signer the test can make fail, an app, and a receiving user with a link.
+/// An engine whose signer the test can make fail, and an app.
 async fn engine() -> (std::sync::Arc<ControlledKey>, TestApi, TestApp) {
     let key = ControlledKey::new();
     let api = TestApi::with_key(key.clone()).await;
     let app = api.create_app().await;
-    link(&api, &app, RECEIVER).await;
     (key, api, app)
 }
 
 #[tokio::test]
-async fn a_purchase_and_a_send_are_signed_while_the_newest_block_is_20_seconds_old() {
+async fn an_order_is_signed_while_the_newest_block_is_20_seconds_old() {
     let (_key, api, app) = engine().await;
     api.add_block_aged(CHAIN, FRESH_BLOCK_AGE).await;
-    for (kind, body) in [
-        ("purchase", api.purchase(PAYER, ONE_USDC)),
-        ("send", send_body(&api, PAYER, RECEIVER)),
-    ] {
-        let reply = api.post_order(&app.key, Some(kind), &body).await;
-        assert_eq!(reply.status, 201, "{kind}: {}", reply.text());
-        verified_digest(&reply.order());
-    }
+    let reply = api
+        .post_order(&app.key, Some("fresh"), &api.purchase(PAYER, ONE_USDC))
+        .await;
+    verified_digest(&reply.order());
 }
 
 /// The token's chain's newest block is 31 seconds old, and another chain's is new. The signer
 /// fails every call, so a refusal that came after a signature was asked for would be
 /// `signer_failed`.
 #[tokio::test]
-async fn a_purchase_and_a_send_are_refused_unsigned_while_the_newest_block_is_31_seconds_old() {
+async fn an_order_is_refused_unsigned_while_the_newest_block_is_31_seconds_old() {
     let (key, api, app) = engine().await;
     api.add_block_aged(CHAIN, STALE_BLOCK_AGE).await;
     api.add_block_aged(OTHER_CHAIN, Duration::ZERO).await;
     key.set_failing(true);
-    for (kind, body) in [
-        ("purchase", api.purchase(PAYER, ONE_USDC)),
-        ("send", send_body(&api, PAYER, RECEIVER)),
-    ] {
-        let reply = api.post_order(&app.key, Some(kind), &body).await;
-        assert_eq!(reply.code(503), "chain_reader_behind", "{kind}");
-    }
+    let reply = api
+        .post_order(&app.key, Some("stale"), &api.purchase(PAYER, ONE_USDC))
+        .await;
+    assert_eq!(reply.code(503), "chain_reader_behind");
     assert_eq!(api.order_count().await, 0);
 }
 
-/// A purchase and a send stored while the newest block was new are returned byte for byte once it
-/// is 31 seconds old.
+/// An order stored while the newest block was new is returned byte for byte once it is 31 seconds
+/// old.
 #[tokio::test]
 async fn a_stored_order_is_returned_while_the_newest_block_is_31_seconds_old() {
     let (_key, api, app) = engine().await;
-    let bodies = [
-        ("purchase", api.purchase(PAYER, ONE_USDC)),
-        ("send", send_body(&api, PAYER, RECEIVER)),
-    ];
-    let mut first = Vec::new();
-    for (kind, body) in &bodies {
-        let reply = api.post_order(&app.key, Some(kind), body).await;
-        assert_eq!(reply.status, 201, "{kind}: {}", reply.text());
-        first.push(reply);
-    }
+    let body = api.purchase(PAYER, ONE_USDC);
+    let first = api.post_order(&app.key, Some("stored"), &body).await;
+    verified_digest(&first.order());
     api.add_block_aged(CHAIN, STALE_BLOCK_AGE).await;
-    for ((kind, body), first) in bodies.iter().zip(first) {
-        let again = api.post_order(&app.key, Some(kind), body).await;
-        assert_eq!(again, first, "{kind}");
-    }
-    assert_eq!(api.order_count().await, 2);
+    let again = api.post_order(&app.key, Some("stored"), &body).await;
+    assert_eq!(again, first);
+    assert_eq!(api.order_count().await, 1);
 }
 
 /// A newest block whose time is ahead of the database's clock is no time old: the order is
@@ -251,7 +231,7 @@ async fn an_insert_that_waits_until_the_newest_block_is_33_seconds_old_stores_no
 /// 29.999999 seconds and then at exactly 30 seconds past the block: each purchase is signed and
 /// stored. At 30.000001 seconds the purchase is refused and nothing is stored. The signer then
 /// fails every call, so a refusal that came after a signature was asked for would be
-/// `signer_failed`. A send reads the newest block in the same code as a purchase.
+/// `signer_failed`.
 #[tokio::test]
 async fn a_purchase_is_signed_at_a_newest_block_29_999999_or_30_000000_seconds_old_and_refused_unsigned_at_30_000001()
  {

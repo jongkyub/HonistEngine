@@ -11,12 +11,10 @@ contract SmartWallet {
         MockERC20Permit token,
         ICheckout checkout,
         ICheckout.OrderTerms calldata terms,
-        bytes calldata signature,
-        uint64 checkedAt,
-        bytes calldata receiverCheck
+        bytes calldata signature
     ) external {
         token.approve(address(checkout), terms.amount);
-        checkout.pay(terms, signature, checkedAt, receiverCheck);
+        checkout.pay(terms, signature);
     }
 
     /// The permit a contract wallet hands over is one nobody signed, so the checkout's permit call fails and the
@@ -25,11 +23,9 @@ contract SmartWallet {
         MockERC20Permit token,
         ICheckout checkout,
         ICheckout.OrderTerms calldata terms,
-        bytes calldata signature,
-        uint64 checkedAt,
-        bytes calldata receiverCheck
+        bytes calldata signature
     ) external {
         token.approve(address(checkout), terms.amount);
-        checkout.payWithPermit(terms, signature, checkedAt, receiverCheck, 27, bytes32(uint256(1)), bytes32(uint256(1)));
+        checkout.payWithPermit(terms, signature, 27, bytes32(uint256(1)), bytes32(uint256(1)));
     }
 }

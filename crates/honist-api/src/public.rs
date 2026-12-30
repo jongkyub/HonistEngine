@@ -1,12 +1,11 @@
 //! The share of the engine that the public routes get. The public routes are the ones a browser
 //! calls with no API key: the checkout page's order and receiver routes, and the message and proof
-//! routes of the link pages and the payout pages. Each takes a place among at most
-//! `MAX_PUBLIC_REQUESTS` places before it opens a database connection or calls a node provider,
-//! and holds it until it replies. A route with a body reads and parses its bounded body first, so
-//! a client that sends its body slowly holds no place. A request that finds every place taken gets
-//! `Refusal::PublicRoutesBusy` at once. So however many public requests arrive, the API key routes
-//! keep the rest of the HTTP role's connections. The pages and their static files read no database
-//! and take no place.
+//! routes of the payout pages. Each takes a place among at most `MAX_PUBLIC_REQUESTS` places before
+//! it opens a database connection or calls a node provider, and holds it until it replies. A route
+//! with a body reads and parses its bounded body first, so a client that sends its body slowly
+//! holds no place. A request that finds every place taken gets `Refusal::PublicRoutesBusy` at once.
+//! So however many public requests arrive, the API key routes keep the rest of the HTTP role's
+//! connections. The pages and their static files read no database and take no place.
 //!
 //! The limit counts requests from every client together. A limit per client address belongs at
 //! the operator's reverse proxy: the engine sits behind it and cannot trust an address header.

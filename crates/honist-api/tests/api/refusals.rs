@@ -165,6 +165,11 @@ async fn a_body_that_is_not_a_purchase_is_refused() {
             json!({"user_id": USER, "token": token, "amount": ONE_USDC, "receiver": unique_address()}),
             "invalid_body",
         ),
+        // A user-to-user send, which V1 does not have, is never taken for a purchase.
+        (
+            json!({"kind": "send", "user_id": USER, "receiving_user_id": "user-2", "token": token, "amount": ONE_USDC}),
+            "invalid_body",
+        ),
         (
             json!({"user_id": USER, "token": {"chain_id": CHAIN.get(), "address": api.token, "decimals": 6}, "amount": ONE_USDC}),
             "invalid_body",
@@ -184,6 +189,8 @@ async fn a_body_that_is_not_a_purchase_is_refused() {
         (json!({"user_id": "", "token": token, "amount": ONE_USDC}), "invalid_user_id"),
         (json!({"user_id": "a\u{0}b", "token": token, "amount": ONE_USDC}), "invalid_user_id"),
         (json!({"user_id": "x".repeat(256), "token": token, "amount": ONE_USDC}), "invalid_user_id"),
+        // 86 characters of three bytes each: the limit of 255 counts bytes.
+        (json!({"user_id": "가".repeat(86), "token": token, "amount": ONE_USDC}), "invalid_user_id"),
     ]
     .into_iter()
     .enumerate()

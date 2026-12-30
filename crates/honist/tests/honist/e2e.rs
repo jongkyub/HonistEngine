@@ -6,11 +6,11 @@
 //! runs `honist migrate`, `honist contract add`, `honist app register`, and `honist run`, and the
 //! developer proves the payout wallet on the payout page over HTTP. The app server creates and
 //! reads orders over the API with its API key and checks every message its webhook server
-//! receives. The wallet gets the receiver check from the engine's receiver route and pays through
-//! the checkout contract. The test writes no status, message, or block into the database: it reads
-//! the database only to wait until the chain reader has stored anvil's newest block, and every
-//! assertion about a status rests on a message a webhook server received or on an answer of the
-//! API. Time moves only on the chain, through anvil's own calls.
+//! receives. The wallet asks the engine's receiver route whether the receiver is current and pays
+//! through the checkout contract. The test writes no status, message, or block into the database:
+//! it reads the database only to wait until the chain reader has stored anvil's newest block, and
+//! every assertion about a status rests on a message a webhook server received or on an answer of
+//! the API. Time moves only on the chain, through anvil's own calls.
 //!
 //! Each point that holds prints one line with the values that show it. `just e2e` runs this test
 //! alone with its output shown.
@@ -33,7 +33,7 @@ use sha2::Sha256;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::app::{PAYOUT_PAGE, printed, prove, text, token};
+use crate::app::{printed, prove, text, token};
 use crate::support::anvil::{Anvil, quantity};
 use crate::support::engine::run_to_end;
 use crate::support::hook::Hook;
@@ -98,14 +98,7 @@ const EXPIRED: Kind = Kind {
 /// The fields of an order message's order snapshot that hold what the reply to `POST /v1/orders`
 /// holds: the order's terms, its paying user, and the request id that created it. `received`
 /// checks the order's id, receiver, status, and sequence on their own.
-const REPLY_FIELDS: [&str; 6] = [
-    "kind",
-    "user_id",
-    "token",
-    "amount",
-    "deadline",
-    "request_id",
-];
+const REPLY_FIELDS: [&str; 5] = ["user_id", "token", "amount", "deadline", "request_id"];
 
 /// Standard Webhooks writes a webhook secret as this prefix and the base64 of the key's bytes.
 const SECRET_PREFIX: &str = "whsec_";
@@ -255,8 +248,7 @@ async fn register(deployment: &mut Deployment, name: &str, hook: &Hook) -> Regis
 /// `address`, as the developer does, and returns the app that the proof brings into being.
 async fn prove_payout(address: &str, registration: Registration) -> App {
     let wallet = PrivateKeySigner::random();
-    let page = json!({"page": registration.page});
-    let proving = prove(address, PAYOUT_PAGE, &page, &wallet);
+    let proving = prove(address, &registration.page, &wallet);
     let (status, proven) = within("the payout page", "the proof", proving).await;
     assert_eq!(
         status, FOUND,
@@ -348,9 +340,9 @@ async fn purchase(deployment: &Deployment, address: &str, app: &App, hook: &Hook
          was {safe} and its finalized block {finalized_below}, once the engine had stored block \
          {later}, the API read the order as unsafe and no `finalized` had come; `finalized` came \
          as sequence 2 once anvil's finalized block was {finalized}; each message was signed with \
-         the app's webhook secret and carried the payer {payer} and the order's kind, user, \
-         token, amount, deadline, and request id as `POST /v1/orders` gave them, with the app's \
-         payout wallet as the receiver; the API reads the order as finalized"
+         the app's webhook secret and carried the payer {payer} and the order's user, token, \
+         amount, deadline, and request id as `POST /v1/orders` gave them, with the app's payout \
+         wallet as the receiver; the API reads the order as finalized"
     );
     id
 }

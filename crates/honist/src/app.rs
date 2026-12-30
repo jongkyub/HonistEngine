@@ -1,8 +1,8 @@
 //! `honist app register` and `honist app payout-change`: the operator opens a payout page
-//! (`docs/requirements.md`, decision 13). Each command runs the start checks its page depends on,
-//! stores the page, and prints one JSON object on standard output, once. The page address carries
-//! the page's token, and a registration's API key and webhook secret are shown nowhere else, so
-//! no log line and nothing on standard error holds any of them.
+//! (`docs/requirements.md`, item 1 and decision 12). Each command runs the start checks its page
+//! depends on, stores the page, and prints one JSON object on standard output, once. The page
+//! address carries the page's token, and a registration's API key and webhook secret are shown
+//! nowhere else, so no log line and nothing on standard error holds any of them.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};

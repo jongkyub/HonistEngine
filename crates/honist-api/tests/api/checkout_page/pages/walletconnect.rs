@@ -1,4 +1,4 @@
-//! WalletConnect on the checkout page and the link page, with a stand-in for WalletConnect's file
+//! WalletConnect on the checkout page, with a stand-in for WalletConnect's file
 //! (`walletconnect_stand_in.js`) that the engine serves in its place, on anvil with the real
 //! checkout contract. The stand-in plays the relay and the phone wallet inside the page: the test
 //! approves the pairing and ends the session through `window.honistWalletConnect`, and each session
@@ -8,29 +8,20 @@
 //! it up with telemetry off and the engine's origin alone, and asked for the order's chain and the
 //! page's methods alone.
 
-use std::sync::Arc;
-
-use alloy_primitives::{Address, hex};
 use serde_json::{Value, json};
 
 use super::super::browser::WAIT_TIMEOUT;
 use super::base_account::{CHECKOUT_MODULE, CHECKOUT_SCRIPT, GUARD_START};
 use super::*;
-use crate::anvil::Anvil;
-use crate::chain::SLOTS_IN_AN_EPOCH;
-use crate::link_pages::{USER, open as open_link_page, wallet_link};
 
 const STAND_IN: &str = include_str!("../walletconnect_stand_in.js");
 /// Where the engine serves WalletConnect's file, under the page's files.
 pub(super) const WALLETCONNECT_FILE: &str = "vendor/walletconnect.js";
-/// The buttons each page shows for WalletConnect (`button` of `main.mjs` and of `link.mjs`), the
-/// last of the wallet list.
+/// The button the page shows for WalletConnect (`button` of `main.mjs`), the last of the wallet
+/// list.
 const WALLETCONNECT_BUTTON: &str = "Connect WalletConnect";
-pub(super) const LINK_WALLETCONNECT_BUTTON: &str = "Connect WalletConnect and sign";
-pub(super) const LINK_BASE_ACCOUNT_BUTTON: &str = "Connect Base Account and sign";
 pub(super) const WALLETCONNECT_CLICK: &str = "#wallets button:last-of-type";
-/// The methods each page asks a phone wallet for (`CHECKOUT_METHODS` and `LINK_METHODS` of
-/// `walletconnect.mjs`).
+/// The methods the page asks a phone wallet for (`CHECKOUT_METHODS` of `walletconnect.mjs`).
 const CHECKOUT_METHODS: [&str; 6] = [
     "wallet_switchEthereumChain",
     "wallet_getCapabilities",
@@ -39,39 +30,8 @@ const CHECKOUT_METHODS: [&str; 6] = [
     "eth_signTypedData_v4",
     "eth_sendTransaction",
 ];
-const LINK_METHODS: [&str; 1] = ["personal_sign"];
 /// The page's own state while it shows the address the phone scans.
 pub(super) const PAIRING: [&str; 1] = ["pairing"];
-/// anvil's account whose key signs on the link page: the fourth, as the checkout page's payer.
-pub(super) const LINK_SIGNER: usize = 3;
-/// The text of the link page once the proof is done or refused.
-pub(super) const LINK_STATUS: &str = "(() => { const text = document.getElementById('status').textContent; \
-     return text.startsWith('Done: ') || text.startsWith('Not done: ') ? text : null; })()";
-
-/// The link page's question whether a phone wallet's address is the user's wallet's
-/// (`ownerConfirms` of `link.mjs`): the address it shows, and the button that goes on.
-const OWNER_ADDRESS: &str = "document.querySelector('#pairing pre')?.textContent ?? null";
-const OWNER_YES: &str = "#pairing button:first-of-type";
-/// The link page's route that builds the message.
-const LINK_MESSAGE_PATH: &str = "/v1/link-page/message";
-
-/// Waits until the link page shows the address the phone wallet connected with, checks that it
-/// is `address` and that the page has asked the engine for no message yet, and clicks the button
-/// that says the wallet is the user's.
-pub(super) async fn confirm_phone_address(page: &Page, address: Address) {
-    let shown = page.value_within(OWNER_ADDRESS, WAIT_TIMEOUT).await;
-    assert_eq!(
-        shown.as_str().map(str::to_lowercase),
-        Some(format!("{address:#x}")),
-        "the address the page asks about"
-    );
-    assert_eq!(
-        page.requests_to(LINK_MESSAGE_PATH),
-        0,
-        "the page asked the engine for the message before the user's click"
-    );
-    page.click(OWNER_YES).await;
-}
 
 /// A page with no wallet in the browser, whose engine serves the stand-in file, and whose user
 /// picks WalletConnect.
@@ -416,110 +376,4 @@ async fn a_cancel_at_the_walletconnect_code_ends_the_pairing_and_offers_the_wall
     checkout.nothing_paid().await;
     checkout.walletconnect_checks().await;
     checkout.close().await;
-}
-
-/// The link page links the wallet a phone signs with through WalletConnect, once the user has
-/// confirmed on the page the address the phone connected with. The page token left the address, and the browser's navigation entry, before the file loaded, and no request of the
-/// file's or to the phone carries it; the session ends once the proof is done.
-#[tokio::test]
-async fn the_link_page_links_the_wallet_a_phone_signs_with_through_walletconnect() {
-    let api = TestApi::with_page(PageSettings {
-        walletconnect: Some(walletconnect(STAND_IN.as_bytes().to_vec())),
-        ..PageSettings::default()
-    })
-    .await;
-    let app = api.create_app().await;
-    let link = open_link_page(&api, &app, USER).await;
-    let anvil = Anvil::start(CHAIN.get(), SLOTS_IN_AN_EPOCH).await;
-    let signer: Address = anvil.accounts().await[LINK_SIGNER];
-    let wallet = Arc::new(TestWallet::new(&anvil, signer, Behavior::default()));
-    let page = Page::open(Arc::clone(&wallet), &[], false).await;
-    page.report_violations().await;
-    page.goto_page(&link.url, "link").await;
-    let (address, token) = link.url.split_once('#').expect("a fragment");
-    let buttons = page
-        .value_within(
-            "document.querySelector('#wallets button') === null ? null \
-             : [...document.querySelectorAll('#wallets button')].map((button) => button.textContent)",
-            WAIT_TIMEOUT,
-        )
-        .await;
-    assert_eq!(
-        buttons,
-        json!([LINK_BASE_ACCOUNT_BUTTON, LINK_WALLETCONNECT_BUTTON])
-    );
-    assert_eq!(page.eval("location.href").await, json!(address));
-    assert_eq!(
-        page.eval("performance.getEntriesByType('navigation').map((entry) => entry.name)")
-            .await,
-        json!([address]),
-        "the navigation entry of the page that runs holds the fragment"
-    );
-    assert_eq!(page.eval("sessionStorage.length").await, json!(0));
-    assert_eq!(page.requests_to(WALLETCONNECT_FILE), 0);
-
-    page.click(WALLETCONNECT_CLICK).await;
-    let uri = page
-        .value_within(
-            "document.querySelector('#pairing a')?.getAttribute('href') ?? null",
-            WAIT_TIMEOUT,
-        )
-        .await;
-    assert_eq!(uri, page.eval("honistWalletConnect.uri").await);
-    assert_eq!(
-        page.eval("document.querySelector('#pairing svg') !== null")
-            .await,
-        json!(true)
-    );
-    page.eval(&format!(
-        "honistWalletConnect.approve([{:?}])",
-        format!("{signer:#x}")
-    ))
-    .await;
-    confirm_phone_address(&page, signer).await;
-    let status = page.value_within(LINK_STATUS, WAIT_TIMEOUT).await;
-    assert_eq!(
-        status,
-        json!(format!(
-            "Done: {} is linked to your account. You can close this page.",
-            signer.to_checksum(None)
-        ))
-    );
-    assert_eq!(
-        wallet_link(&api, app.id, USER)
-            .await
-            .map(|(linked, _)| linked),
-        Some(signer)
-    );
-    let message = page.text("#message").await;
-    let message = message.as_str().expect("the message shown");
-    assert_eq!(
-        wallet.requests(),
-        vec![Request {
-            wallet: WALLETCONNECT_WALLET.to_owned(),
-            method: "personal_sign".to_owned(),
-            params: json!([hex::encode_prefixed(message), format!("{signer:#x}")]),
-        }]
-    );
-    let topic = page.eval("honistWalletConnect.topic").await;
-    session_ended(&page, json!([{"disconnect": topic}])).await;
-    assert_eq!(
-        page.eval("document.getElementById('pairing').hidden").await,
-        json!(true)
-    );
-    let records = page
-        .eval("JSON.stringify([honistWalletConnect.inits, honistWalletConnect.sent])")
-        .await;
-    assert!(
-        !records.as_str().expect("records").contains(token),
-        "the file saw the page token: {records}"
-    );
-    for url in page.requests() {
-        assert!(
-            !url.contains(token),
-            "a request carried the page token: {url}"
-        );
-    }
-    walletconnect_checks(&page, &origin_of(&api), &LINK_METHODS, address).await;
-    page.close().await;
 }

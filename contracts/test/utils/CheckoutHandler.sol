@@ -23,9 +23,7 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
         None,
         ForeignSignature,
         CallerIsReceiver,
-        ReceiverIsCheckout,
-        ReceiverCheckOutsideWindow,
-        ForeignReceiverCheck
+        ReceiverIsCheckout
     }
 
     /// One pay attempt as the handler built it.
@@ -35,8 +33,6 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
         uint256 callerKey;
         Fault fault;
         bytes signature;
-        uint64 checkedAt;
-        bytes receiverCheck;
     }
 
     uint256 public constant PAYER_COUNT = 3;
@@ -50,17 +46,11 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
     uint256 public constant DEADLINE_FUTURE_WINDOW = 30 minutes;
     uint256 public constant MAX_WARP = 20 minutes;
     // A fault draw below HONEST_DRAWS is an honest attempt, and each draw above it picks one Fault. Five
-    // honest draws in ten keep payments coming on both pay paths in every run.
+    // honest draws in eight keep payments coming on both pay paths in every run.
     uint256 public constant HONEST_DRAWS = 5;
     uint256 public constant FAULT_DRAWS = HONEST_DRAWS + uint256(type(Fault).max);
     // A foreign signature comes from the wrong key, the caller's key, or the receiver's key.
     uint256 public constant FOREIGN_SIGNERS = 3;
-    // A foreign receiver check is the wrong key's check of this order, or the engine's check of another order id, or
-    // of the other receiver.
-    uint256 public constant FOREIGN_CHECKS = 3;
-    // An honest receiver check was signed up to RECEIVER_CHECK_LIFETIME seconds before the block time. One outside
-    // its window was signed up to this many seconds too early or too late.
-    uint256 public constant MAX_CHECK_MISS = 10 minutes;
     // One pay attempt in this many names an order id the handler tried before, so paid ids come back.
     uint256 public constant REUSED_ID_ONE_IN = 4;
     // In a campaign that may retire, one retire call in this many carries the engine's signature.
@@ -118,7 +108,6 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
     uint256 public checkoutReceiverAttempts;
     uint256 public attemptsWhileRetired;
     uint256 public shortReceiptRefusals;
-    uint256 public receiverCheckRefusals;
 
     constructor(Checkout checkout_, MockERC20Permit token_, uint256 signerKey_, uint256 wrongKey_, bool mayRetire_) {
         checkout = checkout_;
@@ -169,11 +158,7 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
             vm.prank(attempt.caller);
             MockERC20Permit(attempt.terms.token).approve(address(checkout), attempt.terms.amount);
         }
-        _attempt(
-            attempt,
-            abi.encodeCall(ICheckout.pay, (attempt.terms, attempt.signature, attempt.checkedAt, attempt.receiverCheck)),
-            false
-        );
+        _attempt(attempt, abi.encodeCall(ICheckout.pay, (attempt.terms, attempt.signature)), false);
     }
 
     function payWithPermit(
@@ -202,13 +187,7 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
                 try permitToken.permit(owner, address(checkout), terms.amount, terms.deadline, v, r, s) {} catch {}
             }
         }
-        _attempt(
-            attempt,
-            abi.encodeCall(
-                ICheckout.payWithPermit, (terms, attempt.signature, attempt.checkedAt, attempt.receiverCheck, v, r, s)
-            ),
-            true
-        );
+        _attempt(attempt, abi.encodeCall(ICheckout.payWithPermit, (terms, attempt.signature, v, r, s)), true);
     }
 
     function approve(uint256 actorSeed, uint256 amount, uint256 tokenSeed) external {
@@ -258,11 +237,7 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
                 receiver: receivers[0],
                 deadline: uint64(block.timestamp)
             });
-            // forge-lint: disable-next-line(unsafe-typecast)
-            uint64 checkedAt = uint64(block.timestamp);
-            data = abi.encodeCall(
-                ICheckout.pay, (terms, _sign(signerKey, terms), checkedAt, _signCheck(signerKey, terms, checkedAt))
-            );
+            data = abi.encodeCall(ICheckout.pay, (terms, _sign(signerKey, terms)));
         } else if (which == 2) {
             data = abi.encodeWithSelector(bytes4(uint32(kind)));
         }
@@ -306,9 +281,6 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
         } else {
             refusals++;
             _checkReceiptRefusal(terms, err, receiverBefore);
-            bool checkFault =
-                attempt.fault == Fault.ReceiverCheckOutsideWindow || attempt.fault == Fault.ForeignReceiverCheck;
-            if (checkFault && expected.length != 0 && keccak256(err) == keccak256(expected)) receiverCheckRefusals++;
             // An honest attempt can still fail in the token, for a short allowance or a failed permit.
             if (expected.length != 0 && keccak256(err) != keccak256(expected)) {
                 if (wasRetired) retiredRefusalWrong = true;
@@ -370,14 +342,6 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
         }
         if (attempt.fault == Fault.ForeignSignature) {
             return abi.encodeWithSelector(ICheckout.InvalidSignature.selector, orderId);
-        }
-        if (attempt.fault == Fault.ReceiverCheckOutsideWindow) {
-            return abi.encodeWithSelector(
-                ICheckout.ReceiverCheckOutsideWindow.selector, orderId, attempt.checkedAt, block.timestamp
-            );
-        }
-        if (attempt.fault == Fault.ForeignReceiverCheck) {
-            return abi.encodeWithSelector(ICheckout.InvalidReceiverCheckSignature.selector, orderId);
         }
         return "";
     }
@@ -457,37 +421,6 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
             key = foreign == 0 ? wrongKey : foreign == 1 ? attempt.callerKey : receiverKeys[receiverIndex];
         }
         attempt.signature = _sign(key, attempt.terms);
-        _addReceiverCheck(attempt, faultSeed / FAULT_DRAWS, receivers[(receiverIndex + 1) % RECEIVER_COUNT]);
-    }
-
-    /// The receiver check of `attempt`: the engine's check of its order and receiver, signed inside its window, unless
-    /// the attempt's fault is a check outside its window or a foreign check. `otherReceiver` is a receiver that is
-    /// not the order's.
-    function _addReceiverCheck(Attempt memory attempt, uint256 seed, address otherReceiver) private view {
-        uint64 lifetime = CheckoutSpec.RECEIVER_CHECK_LIFETIME;
-        uint256 checkedAt = block.timestamp - (seed % (uint256(lifetime) + 1));
-        if (attempt.fault == Fault.ReceiverCheckOutsideWindow) {
-            uint256 miss = 1 + (seed / 2) % MAX_CHECK_MISS;
-            checkedAt = seed % 2 == 0 ? block.timestamp - lifetime - miss : block.timestamp + miss;
-        }
-        // forge-lint: disable-next-line(unsafe-typecast)
-        attempt.checkedAt = uint64(checkedAt);
-        ICheckout.OrderTerms memory checked = attempt.terms;
-        uint256 key = signerKey;
-        if (attempt.fault == Fault.ForeignReceiverCheck) {
-            uint256 foreign = seed % FOREIGN_CHECKS;
-            checked = ICheckout.OrderTerms({
-                orderId: foreign == 1
-                    ? bytes16(keccak256(abi.encode("another order", attempt.terms.orderId)))
-                    : attempt.terms.orderId,
-                token: attempt.terms.token,
-                amount: attempt.terms.amount,
-                receiver: foreign == 2 ? otherReceiver : attempt.terms.receiver,
-                deadline: attempt.terms.deadline
-            });
-            if (foreign == 0) key = wrongKey;
-        }
-        attempt.receiverCheck = _signCheck(key, checked, attempt.checkedAt);
     }
 
     function _poolToken(uint256 tokenSeed) private view returns (MockERC20Permit) {
@@ -505,18 +438,5 @@ contract CheckoutHandler is CommonBase, StdCheats, StdUtils {
 
     function _sign(uint256 key, ICheckout.OrderTerms memory terms) private view returns (bytes memory) {
         return CheckoutSpec.sign(key, CheckoutSpec.orderDigest(terms, vm.getChainId(), address(checkout)));
-    }
-
-    function _signCheck(uint256 key, ICheckout.OrderTerms memory terms, uint64 checkedAt)
-        private
-        view
-        returns (bytes memory)
-    {
-        return CheckoutSpec.sign(
-            key,
-            CheckoutSpec.receiverCheckDigest(
-                terms.orderId, terms.receiver, checkedAt, vm.getChainId(), address(checkout)
-            )
-        );
     }
 }

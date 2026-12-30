@@ -9,14 +9,13 @@ pragma solidity 0.8.28;
 /// Changing a field here changes the Rust types on the next `cargo build`, and the shared test vectors
 /// in `test-vectors/checkout.json` fail both test suites until they are regenerated.
 interface ICheckout {
-    // The terms the engine signs for one order. Purchases and sends between users use this same
-    // struct, because the contract does the same thing for both: move `amount` of `token` from the
-    // caller to `receiver` once, before `deadline`.
+    // The terms the engine signs for one order: move `amount` of `token` from the caller to `receiver`
+    // once, before `deadline`.
     // EIP-712 primary type. The type string is
     // "OrderTerms(bytes16 orderId,address token,uint256 amount,address receiver,uint64 deadline)".
     // The domain is {name: "HonistCheckout", version: "1", chainId, verifyingContract}, so chain id and
     // contract address are in the signature scope through the domain separator.
-    // Nothing about apps, user ids, or order kind appears here. The engine keeps those.
+    // Nothing about apps or user ids appears here. The engine keeps those.
     struct OrderTerms {
         // The order's UUIDv7, its 16 bytes in RFC 9562 order. ABI and EIP-712 encoding put these bytes
         // in the high-order half of the 32-byte word and zero the low half (right padding).
@@ -28,9 +27,8 @@ interface ICheckout {
         // Exact amount in the token's base units (USDC has 6 decimals, so 1 USDC is 1_000_000).
         // Above zero. A zero amount reverts ZeroAmount.
         uint256 amount;
-        // The developer's payout wallet for a purchase, or the receiving user's linked wallet for a send.
-        // A pay call from this address reverts CallerIsReceiver. Terms naming the checkout contract itself
-        // revert ReceiverIsCheckout.
+        // The developer's payout wallet. A pay call from this address reverts CallerIsReceiver. Terms
+        // naming the checkout contract itself revert ReceiverIsCheckout.
         address receiver;
         // Last unix second at which payment is accepted. The contract accepts a payment when
         // block.timestamp <= deadline. The engine marks an order expired for its deadline only when the
@@ -46,24 +44,6 @@ interface ICheckout {
     // reviews the signing request sees which contract it stops.
     struct Retire {
         address checkout;
-    }
-
-    // What the engine signs just before a payment to say that, at chain time `checkedAt`, it held `receiver` as the
-    // current receiver of order `orderId`. EIP-712 primary type in the same domain as OrderTerms, signed by the same key. The
-    // type string is "ReceiverCheck(bytes16 orderId,address receiver,uint64 checkedAt)". A pay call passes only
-    // `checkedAt` and the signature. The contract fills `orderId` and `receiver` from the terms it pays, so a caller
-    // cannot pair a check with another order or another receiver.
-    struct ReceiverCheck {
-        // The order's id, the same bytes16 as OrderTerms.orderId.
-        bytes16 orderId;
-        // The receiver the engine held as current, the same address as OrderTerms.receiver.
-        address receiver;
-        // Unix second at which the engine checked the receiver: the timestamp of the newest block it had stored, which
-        // is never ahead of the block that holds the payment. The contract accepts a payment when
-        // checkedAt <= block.timestamp and block.timestamp - checkedAt <= RECEIVER_CHECK_LIFETIME.
-        // With checkedAt 1_700_000_000: block time 1_699_999_999 reverts, 1_700_000_000 pays, 1_700_000_120 pays,
-        // 1_700_000_121 reverts.
-        uint64 checkedAt;
     }
 
     /// @notice Emitted once per paid order, in the transaction that moves the money, just before the token transfer.
@@ -104,7 +84,7 @@ interface ICheckout {
     /// @notice terms.amount is zero. Paying it would move no money, yet the engine would report the order paid.
     error ZeroAmount(bytes16 orderId);
     /// @notice msg.sender is terms.receiver. A payment from the receiver to itself moves no money, yet the
-    /// engine would report a purchase or a send.
+    /// engine would report the order paid.
     error CallerIsReceiver(bytes16 orderId);
     /// @notice terms.receiver is this checkout contract. The contract has no function that moves tokens out,
     /// so a payment to it would leave the tokens stuck forever.
@@ -120,47 +100,25 @@ interface ICheckout {
     error ReceivedAmountMismatch(bytes16 orderId, uint256 balanceBefore, uint256 balanceAfter);
     /// @notice The signature does not recover to SIGNER over Retire{checkout: address(this)} on this chain.
     error InvalidRetireSignature();
-    /// @notice The receiver check lies outside its window: `checkedAt` is after the block time, or more than
-    /// RECEIVER_CHECK_LIFETIME seconds before it.
-    error ReceiverCheckOutsideWindow(bytes16 orderId, uint64 checkedAt, uint256 blockTime);
-    /// @notice The receiver check's signature does not recover to SIGNER over
-    /// ReceiverCheck{orderId: terms.orderId, receiver: terms.receiver, checkedAt}, this chain, and this contract.
-    /// Wrong key, another order's check, another receiver, another checkedAt, and malformed bytes all look the same
-    /// on purpose.
-    error InvalidReceiverCheckSignature(bytes16 orderId);
 
     /// @notice Pay an order using an allowance the caller already granted to this contract.
     /// Used by two checkout paths:
     /// (1) EIP-5792 atomic batch, where the wallet runs `token.approve(checkout, amount)` and this call together.
     /// (3) Last resort, where the user first sends `token.approve(checkout, amount)` as its own transaction.
-    /// @dev Pulls only from msg.sender. Before any token call, checks in this order and reverts with the first that
-    /// fails: ContractRetired, OrderAlreadyPaid, OrderExpired, ZeroAmount, CallerIsReceiver, ReceiverIsCheckout,
-    /// InvalidSignature, ReceiverCheckOutsideWindow, InvalidReceiverCheckSignature. Then it records the payer.
+    /// @dev Pulls only from msg.sender. Reverts with ContractRetired, OrderAlreadyPaid, OrderExpired, ZeroAmount,
+    /// CallerIsReceiver, ReceiverIsCheckout, or InvalidSignature, checked in that order, before any token call.
     /// After the transfer, reverts ReceivedAmountMismatch unless the receiver's balance rose by exactly terms.amount.
-    /// @param signature SIGNER's EIP-712 signature over `terms`, 65 bytes r || s || v.
-    /// @param checkedAt The `checkedAt` of the engine's receiver check for this order.
-    /// @param receiverCheck SIGNER's EIP-712 signature over
-    /// ReceiverCheck{orderId: terms.orderId, receiver: terms.receiver, checkedAt}, 65 bytes r || s || v.
-    function pay(OrderTerms calldata terms, bytes calldata signature, uint64 checkedAt, bytes calldata receiverCheck)
-        external;
+    function pay(OrderTerms calldata terms, bytes calldata signature) external;
 
     /// @notice Pay an order with an EIP-2612 permit signed by the caller. Checkout path (2).
-    /// @dev Runs the same nine checks as `pay`, in the same order, before any token call, the permit included.
+    /// @dev Runs the same checks as `pay`, in the same order, before any token call, the permit included.
     /// So an expired order with a stale permit reverts OrderExpired, not PermitFailed.
     /// The permit is fully determined by the order: owner = msg.sender, spender = this contract,
     /// value = terms.amount, deadline = terms.deadline. The page must sign exactly that permit.
     /// Tolerates permit front-running: if `permit` reverts (for example because someone already
     /// submitted the same permit and used its nonce), the call continues when the allowance is
     /// already >= terms.amount, and reverts with PermitFailed otherwise.
-    function payWithPermit(
-        OrderTerms calldata terms,
-        bytes calldata signature,
-        uint64 checkedAt,
-        bytes calldata receiverCheck,
-        uint8 v,
-        bytes32 r,
-        bytes32 s
-    ) external;
+    function payWithPermit(OrderTerms calldata terms, bytes calldata signature, uint8 v, bytes32 r, bytes32 s) external;
 
     /// @notice Flip the one-way retire switch. Afterwards every pay and payWithPermit call reverts
     /// ContractRetired, and nothing can undo it. Anyone may submit the call, but only with SIGNER's
@@ -190,18 +148,4 @@ interface ICheckout {
     /// and compares it to its own digest. One equal result proves name, version, chain id, contract address,
     /// type string, and field encoding all agree between Rust and Solidity.
     function hashOrderTerms(OrderTerms calldata terms) external view returns (bytes32 digest);
-
-    /// @notice keccak256 of the ReceiverCheck EIP-712 type string.
-    function RECEIVER_CHECK_TYPEHASH() external view returns (bytes32);
-
-    /// @notice How many seconds after its `checkedAt` a receiver check still pays: 120.
-    function RECEIVER_CHECK_LIFETIME() external view returns (uint64);
-
-    /// @notice The EIP-712 digest the engine signs for a receiver check on this chain and this contract.
-    /// @dev One result equal to the engine's own digest of the same three values proves that the type string and
-    /// field encoding agree between Rust and Solidity, as `hashOrderTerms` does for the terms.
-    function hashReceiverCheck(bytes16 orderId, address receiver, uint64 checkedAt)
-        external
-        view
-        returns (bytes32 digest);
 }

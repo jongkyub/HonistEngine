@@ -36,9 +36,8 @@ pub const CREATED_BLOCK: i64 = 1_000;
 /// A block time in unix seconds, below `DEADLINE`.
 pub const BLOCK_TIME: u64 = 1_699_999_000;
 pub const SIGNATURE_LEN: usize = 65;
-/// The user every seeded order belongs to, and the user a send pays.
+/// The user every seeded order belongs to.
 pub const USER: &str = "user-1";
-pub const RECEIVING_USER: &str = "user-2";
 /// USDC has 6 decimals.
 const ONE_USDC: u64 = 1_000_000;
 
@@ -363,39 +362,6 @@ pub async fn insert_app<'e>(
     .await
 }
 
-pub async fn insert_wallet_link<'e>(
-    conn: impl PgExecutor<'e>,
-    app: AppId,
-    user_id: &str,
-    address: Address,
-) -> Result<PgQueryResult, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO wallet_links (app_id, user_id, address, proven_at) VALUES ($1, $2, $3, now())",
-    )
-    .bind(Db(app))
-    .bind(user_id)
-    .bind(Db(address))
-    .execute(conn)
-    .await
-}
-
-pub async fn insert_link_page<'e>(
-    conn: impl PgExecutor<'e>,
-    app: AppId,
-    user_id: &str,
-    token_hash: B256,
-) -> Result<PgQueryResult, sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO link_pages (token_hash, app_id, user_id, created_at, expires_at) \
-         VALUES ($1, $2, $3, now(), now() + interval '15 minutes')",
-    )
-    .bind(Db(token_hash))
-    .bind(Db(app))
-    .bind(user_id)
-    .execute(conn)
-    .await
-}
-
 /// An amount as a test writes it: through `Db<Amount>`, through `Db<U256>` for a value that is
 /// no `Amount`, or as decimal text for a value that does not fit `U256` or has a fraction.
 #[derive(Clone, Debug)]
@@ -410,8 +376,6 @@ pub enum AmountParam {
 pub struct NewOrder {
     pub id: OrderId,
     pub app: AppId,
-    pub kind: &'static str,
-    pub receiving_user_id: Option<&'static str>,
     pub receiver: Address,
     pub token_id: i64,
     pub contract_id: i64,
@@ -427,8 +391,6 @@ impl NewOrder {
         Self {
             id: OrderId::new_v7(),
             app: app.id,
-            kind: "purchase",
-            receiving_user_id: None,
             receiver: app.payout,
             token_id: engine.token_id,
             contract_id: engine.contract_id,
@@ -438,16 +400,6 @@ impl NewOrder {
             request_id: Uuid::now_v7().to_string(),
         }
     }
-
-    /// A send to `RECEIVING_USER`, whose wallet link holds `link`.
-    pub fn send(app: TestApp, engine: Engine, link: Address) -> Self {
-        Self {
-            kind: "send",
-            receiving_user_id: Some(RECEIVING_USER),
-            receiver: link,
-            ..Self::purchase(app, engine)
-        }
-    }
 }
 
 pub async fn insert_order<'e>(
@@ -455,19 +407,16 @@ pub async fn insert_order<'e>(
     order: &NewOrder,
 ) -> Result<PgQueryResult, sqlx::Error> {
     let query = sqlx::query(
-        "INSERT INTO orders (id, app_id, kind, user_id, receiving_user_id, receiver, token_id, \
-             amount, deadline, checkout_contract_id, terms_digest, signature, request_id, \
-             request_hash, created_block) \
-         VALUES ($1, $2, $3::order_kind, $4, $5, $6, $7, $8::numeric, $9, $10, $11, $12, \
-             $13, $14, $15)",
+        "INSERT INTO orders (id, app_id, user_id, receiver, token_id, amount, deadline, \
+             checkout_contract_id, terms_digest, signature, request_id, request_hash, \
+             created_block) \
+         VALUES ($1, $2, $3, $4, $5, $6::numeric, $7, $8, $9, $10, $11, $12, $13)",
     )
     // The amount is bound as numeric or as text, and a cached statement keeps the first type.
     .persistent(false)
     .bind(Db(order.id))
     .bind(Db(order.app))
-    .bind(order.kind)
     .bind(USER)
-    .bind(order.receiving_user_id)
     .bind(Db(order.receiver))
     .bind(order.token_id);
     let query = match &order.amount {
@@ -738,32 +687,20 @@ pub async fn pay(db: &TestDb, order: &NewOrder, engine: Engine) -> i64 {
     record
 }
 
-/// A message. With no order and no sequence it names only the columns the HTTP role may write.
 pub async fn insert_message<'e>(
     conn: impl PgExecutor<'e>,
     app: AppId,
     kind: &str,
-    order: Option<OrderId>,
-    sequence: Option<i64>,
+    order: OrderId,
+    sequence: i64,
 ) -> Result<PgQueryResult, sqlx::Error> {
-    if order.is_none() && sequence.is_none() {
-        return sqlx::query(
-            "INSERT INTO messages (event_id, app_id, kind, body) \
-             VALUES ($1, $2, $3::message_kind, '{}')",
-        )
-        .bind(Uuid::now_v7())
-        .bind(Db(app))
-        .bind(kind)
-        .execute(conn)
-        .await;
-    }
     sqlx::query(
         "INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
          VALUES ($1, $2, $3, $4, $5::message_kind, '{}')",
     )
     .bind(Uuid::now_v7())
     .bind(Db(app))
-    .bind(order.map(Db))
+    .bind(Db(order))
     .bind(sequence)
     .bind(kind)
     .execute(conn)
@@ -805,18 +742,7 @@ pub const SEEDED_SEQUENCE: i64 = 1;
 pub async fn seed_app(db: &TestDb, engine: Engine) -> AppRows {
     let app = seed_bare_app(db).await;
     let order = NewOrder::purchase(app, engine);
-    let mut tx = db.http.begin(app.id).await.expect("begin");
-    insert_wallet_link(&mut *tx, app.id, USER, unique_address())
-        .await
-        .expect("wallet link");
-    insert_link_page(&mut *tx, app.id, USER, unique_hash())
-        .await
-        .expect("link page");
-    insert_order(&mut *tx, &order).await.expect("order");
-    insert_message(&mut *tx, app.id, "wallet_linked", None, None)
-        .await
-        .expect("wallet_linked message");
-    tx.commit().await.expect("commit");
+    create_order(db, &order).await;
     let record = pay(db, &order, engine).await;
     AppRows {
         app: app.id,

@@ -4,10 +4,9 @@
 //! page is one of them. A session in which the setting is not in force refuses the start.
 
 use alloy_signer_local::PrivateKeySigner;
-use serde_json::json;
 use sqlx::{Connection, PgConnection};
 
-use crate::app::{PAYOUT_PAGE, payout_change, prove};
+use crate::app::{payout_change, prove};
 use honist_db::WORKER_ROLE;
 
 use crate::support::engine::{Engine, field, run_to_end};
@@ -72,7 +71,7 @@ async fn every_connection_of_the_engine_commits_durably_though_the_database_says
     let page = payout_change(&mut deployment, &app.id.as_uuid().to_string()).await;
     let (engine, address) = deployment.start().await;
     let wallet = PrivateKeySigner::random();
-    let (status, proven) = prove(&address, PAYOUT_PAGE, &json!({"page": page}), &wallet).await;
+    let (status, proven) = prove(&address, &page, &wallet).await;
     assert_eq!(status, 200, "{proven}");
     deployment.stop(engine).await;
 

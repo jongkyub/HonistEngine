@@ -92,8 +92,8 @@ const SETUP_LIMIT: Duration = Duration::from_secs(180);
 pub const PUBLIC_ORIGIN: &str = "https://pay.example";
 /// The checkout page's base address the engine derives from `PUBLIC_ORIGIN`.
 pub const CHECKOUT_PAGE_BASE: &str = "https://pay.example/checkout";
-/// The body of the message `Deployment::add_message` adds.
-pub const MESSAGE_BODY: &str = r#"{"type":"wallet_linked"}"#;
+/// The body of the message `Deployment::expire` adds.
+pub const MESSAGE_BODY: &str = r#"{"type":"expired"}"#;
 /// The advisory lock, in the server's own database (the one `HONIST_TEST_DATABASE_URL` names),
 /// that a deployment holds for its whole life: shared, or alone (`Deployment::alone`). Every test
 /// process on the server takes the same key, which spells `honist` in ASCII.
@@ -729,19 +729,28 @@ impl Deployment {
         }
     }
 
-    /// Adds a `wallet_linked` message for `app` that message delivery sends, with the body
-    /// `MESSAGE_BODY`.
-    pub async fn add_message(&self, app: &App) {
-        sqlx::query(
-            "INSERT INTO messages (event_id, app_id, kind, body) \
-             VALUES ($1, $2, 'wallet_linked', $3)",
+    /// Expires the waiting `order`, a reply of `POST /v1/orders`, with its history row and an
+    /// `expired` message that message delivery sends, whose body is `MESSAGE_BODY`.
+    pub async fn expire(&self, order: &Value) {
+        let written = sqlx::query(
+            "WITH expired AS ( \
+                 UPDATE orders SET status = 'expired', sequence = 1 WHERE id = $1::uuid \
+                 RETURNING app_id, id \
+             ), history AS ( \
+                 INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
+                     new_status, block_number) \
+                 SELECT app_id, id, 1, 'status_change', 'waiting', 'expired', 1 FROM expired \
+             ) \
+             INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
+             SELECT uuidv7(), app_id, id, 1, 'expired', $2 FROM expired",
         )
-        .bind(Uuid::now_v7())
-        .bind(Db(app.id))
+        .bind(order["id"].as_str().expect("id"))
         .bind(MESSAGE_BODY)
         .execute(&self.db.superuser)
         .await
-        .expect("message");
+        .expect("message")
+        .rows_affected();
+        assert_eq!(written, 1, "{order}");
     }
 
     /// The highest stored block of the chain.

@@ -643,7 +643,7 @@ async fn an_order_message_has_the_kind_its_history_row_calls_for() {
     let order = waiting_order(&db, engine).await;
     let mut tx = db.worker.begin().await.unwrap();
     assert_eq!(
-        constraint(insert_message(&mut *tx, order.app, "expired", Some(order.id), Some(1)).await),
+        constraint(insert_message(&mut *tx, order.app, "expired", order.id, 1).await),
         "messages_order_history_fkey"
     );
     drop(tx);
@@ -672,9 +672,7 @@ async fn an_order_message_has_the_kind_its_history_row_calls_for() {
         .await
         .unwrap();
         assert_eq!(
-            constraint(
-                insert_message(&mut *tx, order.app, wrong_kind, Some(order.id), Some(1)).await
-            ),
+            constraint(insert_message(&mut *tx, order.app, wrong_kind, order.id, 1).await),
             "messages_order_history_fkey",
             "{event} {wrong_kind}"
         );
@@ -698,7 +696,7 @@ async fn an_order_message_has_the_kind_its_history_row_calls_for() {
     )
     .await
     .unwrap();
-    insert_message(&mut *tx, order.app, "expired", Some(order.id), Some(1))
+    insert_message(&mut *tx, order.app, "expired", order.id, 1)
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -1390,7 +1388,7 @@ async fn commit_unsafe_message(
             insert_history(&mut *tx, &history("status_change", "unsafe", Some(id))).await?;
         }
     }
-    insert_message(&mut *tx, order.app, "unsafe", Some(order.id), Some(1)).await?;
+    insert_message(&mut *tx, order.app, "unsafe", order.id, 1).await?;
     tx.commit().await
 }
 

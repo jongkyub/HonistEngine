@@ -7,51 +7,14 @@ use honist_db::Db;
 
 use crate::support::{
     CHAIN, CHECK_VIOLATION, CREATED_BLOCK, FOREIGN_KEY_VIOLATION, NewHistory, NewOrder,
-    NewPaymentRecord, OTHER_CHAIN, RECEIVING_USER, SEEDED_SEQUENCE, TestDb, UNIQUE_VIOLATION, USER,
-    change_order, constraint, insert_app, insert_contract, insert_history, insert_link_page,
-    insert_message, insert_order, insert_payment_record, insert_token, insert_wallet_link,
-    mark_dropped, new_app_id, seed_app, seed_bare_app, seed_engine, sqlstate, unique_address,
-    unique_hash, update_order,
+    NewPaymentRecord, OTHER_CHAIN, SEEDED_SEQUENCE, TestDb, UNIQUE_VIOLATION, constraint,
+    insert_app, insert_contract, insert_history, insert_message, insert_order,
+    insert_payment_record, insert_token, new_app_id, seed_app, seed_bare_app, seed_engine,
+    sqlstate, unique_address, unique_hash, update_order,
 };
 
 /// A row id no table holds.
 const MISSING_ID: i64 = i64::MAX;
-
-#[tokio::test]
-async fn a_send_needs_a_receiving_user_and_a_purchase_has_none() {
-    let db = TestDb::new().await;
-    let engine = seed_engine(&db).await;
-    let app = seed_bare_app(&db).await;
-    let link = unique_address();
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    insert_wallet_link(&mut *tx, app.id, RECEIVING_USER, link)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let send_without = NewOrder {
-        receiving_user_id: None,
-        ..NewOrder::send(app, engine, link)
-    };
-    let purchase_with = NewOrder {
-        receiving_user_id: Some(RECEIVING_USER),
-        ..NewOrder::purchase(app, engine)
-    };
-    for refused in [send_without, purchase_with] {
-        let mut tx = db.http.begin(app.id).await.unwrap();
-        assert_eq!(
-            constraint(insert_order(&mut *tx, &refused).await),
-            "orders_receiving_user_id_check",
-            "{refused:?}"
-        );
-    }
-    let mut tx = db.http.begin(app.id).await.unwrap();
-    insert_order(&mut *tx, &NewOrder::send(app, engine, link))
-        .await
-        .unwrap();
-    insert_order(&mut *tx, &NewOrder::purchase(app, engine))
-        .await
-        .unwrap();
-}
 
 #[tokio::test]
 async fn a_request_id_creates_at_most_one_order_per_app() {
@@ -274,62 +237,12 @@ async fn an_app_id_and_an_api_key_hash_are_stored_once() {
 }
 
 #[tokio::test]
-async fn a_user_has_at_most_one_wallet_link_per_app() {
-    let db = TestDb::new().await;
-    let app = seed_bare_app(&db).await.id;
-    let other_app = seed_bare_app(&db).await.id;
-    let mut tx = db.http.begin(app).await.unwrap();
-    insert_wallet_link(&mut *tx, app, USER, unique_address())
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let mut tx = db.http.begin(app).await.unwrap();
-    assert_eq!(
-        sqlstate(insert_wallet_link(&mut *tx, app, USER, unique_address()).await),
-        UNIQUE_VIOLATION
-    );
-    let mut tx = db.http.begin(other_app).await.unwrap();
-    insert_wallet_link(&mut *tx, other_app, USER, unique_address())
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn a_link_page_token_is_stored_once() {
-    let db = TestDb::new().await;
-    let app = seed_bare_app(&db).await.id;
-    let token_hash = unique_hash();
-    let mut tx = db.http.begin(app).await.unwrap();
-    insert_link_page(&mut *tx, app, USER, token_hash)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let mut tx = db.http.begin(app).await.unwrap();
-    assert_eq!(
-        sqlstate(insert_link_page(&mut *tx, app, RECEIVING_USER, token_hash).await),
-        UNIQUE_VIOLATION
-    );
-}
-
-#[tokio::test]
-async fn an_app_owned_row_names_an_existing_app() {
+async fn an_order_names_an_existing_app() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let existing = seed_bare_app(&db).await;
     // The HTTP role scoped to an app that has no row, so only the foreign key can refuse.
     let missing = new_app_id();
-    let mut tx = db.http.begin(missing).await.unwrap();
-    assert_eq!(
-        sqlstate(insert_wallet_link(&mut *tx, missing, USER, unique_address()).await),
-        FOREIGN_KEY_VIOLATION
-    );
-    drop(tx);
-    let mut tx = db.http.begin(missing).await.unwrap();
-    assert_eq!(
-        sqlstate(insert_link_page(&mut *tx, missing, USER, unique_hash()).await),
-        FOREIGN_KEY_VIOLATION
-    );
-    drop(tx);
     let missing_order = NewOrder {
         app: missing,
         ..NewOrder::purchase(existing, engine)
@@ -339,17 +252,6 @@ async fn an_app_owned_row_names_an_existing_app() {
         sqlstate(insert_order(&mut *tx, &missing_order).await),
         FOREIGN_KEY_VIOLATION
     );
-    drop(tx);
-    let mut tx = db.http.begin(missing).await.unwrap();
-    assert_eq!(
-        sqlstate(insert_message(&mut *tx, missing, "wallet_linked", None, None).await),
-        FOREIGN_KEY_VIOLATION
-    );
-    drop(tx);
-    let mut tx = db.http.begin(existing.id).await.unwrap();
-    insert_message(&mut *tx, existing.id, "wallet_linked", None, None)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
@@ -423,53 +325,12 @@ async fn a_history_row_names_its_cause_and_takes_each_sequence_once() {
 }
 
 #[tokio::test]
-async fn an_order_message_names_its_order_and_sequence_and_a_wallet_message_neither() {
-    let db = TestDb::new().await;
-    let engine = seed_engine(&db).await;
-    let rows = seed_app(&db, engine).await;
-    let seeded = Some(SEEDED_SEQUENCE);
-    let refused = [
-        ("wallet_linked", Some(rows.order), None),
-        ("wallet_linked", None, seeded),
-        ("wallet_linked", Some(rows.order), seeded),
-        ("unsafe", None, None),
-        ("unsafe", Some(rows.order), None),
-        ("unsafe", None, seeded),
-    ];
-    for (kind, order, sequence) in refused {
-        assert_eq!(
-            constraint(insert_message(&db.worker, rows.app, kind, order, sequence).await),
-            "messages_order_check",
-            "{kind} {order:?} {sequence:?}"
-        );
-    }
-    insert_message(&db.worker, rows.app, "wallet_linked", None, None)
-        .await
-        .unwrap();
-    let mut tx = db.worker.begin().await.unwrap();
-    mark_dropped(&mut tx, rows.record, true).await;
-    change_order(&mut tx, rows.order, "status_change", "waiting", None)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-}
-
-#[tokio::test]
 async fn an_order_message_takes_each_sequence_once() {
     let db = TestDb::new().await;
     let engine = seed_engine(&db).await;
     let rows = seed_app(&db, engine).await;
     assert_eq!(
-        sqlstate(
-            insert_message(
-                &db.worker,
-                rows.app,
-                "unsafe",
-                Some(rows.order),
-                Some(SEEDED_SEQUENCE)
-            )
-            .await
-        ),
+        sqlstate(insert_message(&db.worker, rows.app, "unsafe", rows.order, SEEDED_SEQUENCE).await),
         UNIQUE_VIOLATION
     );
 }
@@ -477,18 +338,18 @@ async fn an_order_message_takes_each_sequence_once() {
 #[tokio::test]
 async fn a_message_event_id_is_stored_once() {
     let db = TestDb::new().await;
-    let app = seed_bare_app(&db).await.id;
-    let event_id = uuid::Uuid::now_v7();
-    let insert = || {
-        sqlx::query(
-            "INSERT INTO messages (event_id, app_id, kind, body) VALUES ($1, $2, 'wallet_linked', '{}')",
-        )
-        .bind(event_id)
-        .bind(Db(app))
-        .execute(&db.worker)
-    };
-    insert().await.unwrap();
-    assert_eq!(sqlstate(insert().await), UNIQUE_VIOLATION);
+    let engine = seed_engine(&db).await;
+    let first = seed_app(&db, engine).await;
+    let second = seed_app(&db, engine).await;
+    let repeated = sqlx::query(
+        "UPDATE messages SET event_id = (SELECT event_id FROM messages WHERE order_id = $1) \
+         WHERE order_id = $2",
+    )
+    .bind(Db(first.order))
+    .bind(Db(second.order))
+    .execute(&db.superuser)
+    .await;
+    assert_eq!(sqlstate(repeated), UNIQUE_VIOLATION);
 }
 
 #[tokio::test]
@@ -531,9 +392,7 @@ async fn an_order_message_names_an_existing_order() {
     let db = TestDb::new().await;
     let app = seed_bare_app(&db).await.id;
     assert_eq!(
-        constraint(
-            insert_message(&db.worker, app, "unsafe", Some(OrderId::new_v7()), Some(1)).await
-        ),
+        constraint(insert_message(&db.worker, app, "unsafe", OrderId::new_v7(), 1).await),
         "messages_order_history_fkey"
     );
 }

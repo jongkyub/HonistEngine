@@ -11,8 +11,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use honist_api::link_page::DEFAULT_LINK_PAGE_LIFETIME;
-use honist_api::payout_page::{MAX_PAGE_LIFETIME, MIN_PAGE_LIFETIME, PageLifetime};
 use honist_api::{DEFAULT_PAY_CUTOFF, PageNode, ProjectId, PublicOrigin};
 use honist_checkout::ChainId;
 use honist_keys::{KeySource, Secret, WebhookKeySource};
@@ -33,7 +31,6 @@ pub const DATABASE_URL_OWNER: &str = "DATABASE_URL_OWNER";
 pub const LISTEN_ADDRESS: &str = "LISTEN_ADDRESS";
 pub const PUBLIC_ORIGIN: &str = "PUBLIC_ORIGIN";
 pub const ORDER_TTL: &str = "ORDER_TTL";
-pub const LINK_PAGE_TTL: &str = "LINK_PAGE_TTL";
 pub const PAY_CUTOFF_SECONDS: &str = "PAY_CUTOFF_SECONDS";
 pub const READER_LOCK_ALERT_AFTER: &str = "READER_LOCK_ALERT_AFTER";
 pub const SIGNING_KEY_KMS_KEY_ID: &str = "SIGNING_KEY_KMS_KEY_ID";
@@ -58,10 +55,10 @@ pub const DEFAULT_ORDER_TTL: Duration = Duration::from_secs(15 * 60);
 pub const DEFAULT_READER_LOCK_ALERT_AFTER: Duration = Duration::from_secs(60);
 /// The path, under `PUBLIC_ORIGIN`, of the checkout page's base address. The page is served at
 /// `{PUBLIC_ORIGIN}/checkout/{app_id}/{order_id}`, and an order's `checkout_url` names that page.
-/// The engine serves the checkout page, the payout pages, and the link pages from its one
-/// listener, and the checkout page's script calls the engine's routes at the page's own origin, so
-/// the base address is the public origin with this path, never a setting of its own. A path of
-/// the operator's choice could also name one of the API's own routes, which the router refuses.
+/// The engine serves the checkout page and the payout pages from its one listener, and the
+/// checkout page's script calls the engine's routes at the page's own origin, so the base address
+/// is the public origin with this path, never a setting of its own. A path of the operator's
+/// choice could also name one of the API's own routes, which the router refuses.
 pub const CHECKOUT_PAGE_PATH: &str = "/checkout";
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
@@ -72,12 +69,6 @@ pub enum SettingError {
     Malformed {
         variable: &'static str,
         expected: &'static str,
-    },
-    #[error("setting {variable} is not a whole number of seconds from {from} to {to}")]
-    OutOfRange {
-        variable: &'static str,
-        from: u64,
-        to: u64,
     },
     #[error("setting {variable} must be shorter than {than}")]
     NotShorter {
@@ -171,17 +162,14 @@ pub struct RunSettings {
     pub http_database: Hidden<PgConnectOptions>,
     pub worker_database: Hidden<PgConnectOptions>,
     pub listen: SocketAddr,
-    /// Where the payout pages, the link pages, and, under `CHECKOUT_PAGE_PATH`, the checkout page
-    /// are served.
+    /// Where the payout pages and, under `CHECKOUT_PAGE_PATH`, the checkout page are served.
     pub public_origin: Hidden<PublicOrigin>,
     pub signing_key: SigningKey,
     pub webhook_key: WebhookKey,
     pub order_ttl: Duration,
-    pub link_page_lifetime: PageLifetime,
     pub pay_cutoff: Duration,
     pub reader_lock_alert_after: Duration,
-    /// WalletConnect on the checkout page and the link page, when the operator set both of its
-    /// settings.
+    /// WalletConnect on the checkout page, when the operator set both of its settings.
     pub walletconnect: Option<WalletConnectSettings>,
 }
 
@@ -206,7 +194,6 @@ impl RunSettings {
             signing_key: signing_key()?,
             webhook_key: webhook_key()?,
             order_ttl,
-            link_page_lifetime: link_page_lifetime()?,
             pay_cutoff: pay_cutoff(order_ttl)?,
             reader_lock_alert_after: seconds(
                 READER_LOCK_ALERT_AFTER,
@@ -361,16 +348,6 @@ fn walletconnect() -> Result<Option<WalletConnectSettings>, SettingError> {
             WALLETCONNECT_PROJECT_ID,
         )),
     }
-}
-
-/// `LINK_PAGE_TTL`, in whole seconds within the bounds of `PageLifetime`.
-fn link_page_lifetime() -> Result<PageLifetime, SettingError> {
-    let lifetime = whole_seconds(LINK_PAGE_TTL)?.unwrap_or(DEFAULT_LINK_PAGE_LIFETIME);
-    PageLifetime::new(lifetime).ok_or(SettingError::OutOfRange {
-        variable: LINK_PAGE_TTL,
-        from: MIN_PAGE_LIFETIME.as_secs(),
-        to: MAX_PAGE_LIFETIME.as_secs(),
-    })
 }
 
 /// `PAY_CUTOFF_SECONDS`, in whole seconds, zero included, and shorter than `order_ttl`: with a
@@ -575,7 +552,6 @@ mod tests {
             },
             webhook_key: WebhookKey::PlainKey(Secret::new(MARKER.to_owned())),
             order_ttl: DEFAULT_ORDER_TTL,
-            link_page_lifetime: PageLifetime::new(DEFAULT_LINK_PAGE_LIFETIME).expect("lifetime"),
             pay_cutoff: DEFAULT_PAY_CUTOFF,
             reader_lock_alert_after: DEFAULT_READER_LOCK_ALERT_AFTER,
             walletconnect: None,

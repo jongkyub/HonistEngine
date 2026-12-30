@@ -13,7 +13,6 @@ mod chain_reader;
 mod checkout_page;
 mod create;
 mod keys;
-mod link_pages;
 mod payout_pages;
 #[allow(dead_code)]
 #[path = "../../../honist-chain/tests/chain/support/proxy.rs"]
@@ -21,7 +20,6 @@ mod proxy;
 mod public_routes;
 mod reads;
 mod refusals;
-mod sends;
 mod support;
 mod transactions;
 mod wallet_proof;

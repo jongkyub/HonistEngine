@@ -11,7 +11,7 @@ use crate::support::{
     panic_on_alert, wait_until,
 };
 
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 const OK: u16 = 200;
 /// How long a test waits for what should take well under a second.
 const QUICK: Duration = Duration::from_secs(5);

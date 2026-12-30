@@ -10,34 +10,28 @@ use honist_db::{HTTP_ROLE, WORKER_ROLE};
 
 use crate::support::{OWNER_ROLE, TestDb};
 
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 9] = [
     "apps",
     "block_fingerprints",
     "checkout_contracts",
-    "link_pages",
     "messages",
     "order_history",
     "orders",
     "payment_records",
     "payout_pages",
     "tokens",
-    "wallet_links",
 ];
 
 /// Every column that may hold null. Every other column of `TABLES` is NOT NULL.
-const NULLABLE: [(&str, &str); 21] = [
+const NULLABLE: [(&str, &str); 17] = [
     ("checkout_contracts", "retired_at"),
     ("checkout_contracts", "verified_at"),
-    ("link_pages", "used_at"),
     ("messages", "delivered_at"),
-    ("messages", "order_id"),
-    ("messages", "sequence"),
     ("order_history", "block_number"),
     ("order_history", "message_kind"),
     ("order_history", "payment_record_id"),
     ("orders", "payer"),
     ("orders", "payment_record_id"),
-    ("orders", "receiving_user_id"),
     ("payment_records", "applied_at"),
     ("payment_records", "dropped_at"),
     ("payment_records", "transfer_log_index"),
@@ -72,7 +66,6 @@ const DOMAIN_COLUMNS: [(&str, &[&str]); 6] = [
             "checkout_contracts.signer",
             "orders.receiver",
             "tokens.address",
-            "wallet_links.address",
         ],
     ),
     (
@@ -82,7 +75,6 @@ const DOMAIN_COLUMNS: [(&str, &[&str]); 6] = [
             "block_fingerprints.hash",
             "block_fingerprints.parent_hash",
             "checkout_contracts.code_hash",
-            "link_pages.token_hash",
             "orders.request_hash",
             "orders.terms_digest",
             "payment_records.block_hash",
@@ -126,8 +118,7 @@ const DOMAIN_COLUMNS: [(&str, &[&str]); 6] = [
 /// Each enum's labels in order. `order_status` and the message kinds follow
 /// `honist_order::OrderStatus` and `honist_order::OrderMessage`; the history events follow the
 /// kinds of order history row in docs/data-model.md.
-const ENUMS: [(&str, &[&str]); 4] = [
-    ("order_kind", &["purchase", "send"]),
+const ENUMS: [(&str, &[&str]); 3] = [
     (
         "order_status",
         &["waiting", "unsafe", "finalized", "expired"],
@@ -153,7 +144,6 @@ const ENUMS: [(&str, &[&str]); 4] = [
             "expired",
             "duplicate_payment",
             "payment_held",
-            "wallet_linked",
         ],
     ),
 ];
@@ -186,28 +176,6 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
         "SELECT",
         Columns::Only(&["chain_id", "number", "block_time"]),
     ),
-    (HTTP_ROLE, "wallet_links", "SELECT", Columns::All),
-    (HTTP_ROLE, "wallet_links", "INSERT", Columns::All),
-    (
-        HTTP_ROLE,
-        "wallet_links",
-        "UPDATE",
-        Columns::Only(&["address", "proven_at"]),
-    ),
-    (HTTP_ROLE, "link_pages", "SELECT", Columns::All),
-    // A link page is created unused, with no proof taken.
-    (
-        HTTP_ROLE,
-        "link_pages",
-        "INSERT",
-        Columns::AllExcept(&["used_at", "proof_attempts"]),
-    ),
-    (
-        HTTP_ROLE,
-        "link_pages",
-        "UPDATE",
-        Columns::Only(&["used_at", "proof_attempts"]),
-    ),
     (HTTP_ROLE, "orders", "SELECT", Columns::All),
     // A new order has no status, sequence, payment record, payer, or creation time of its own:
     // it starts waiting at sequence 0 with neither, at the transaction's time.
@@ -224,19 +192,6 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
         ]),
     ),
     (HTTP_ROLE, "order_history", "SELECT", Columns::All),
-    // Only a wallet_linked message, which names no order and no sequence, and is not delivered.
-    (
-        HTTP_ROLE,
-        "messages",
-        "INSERT",
-        Columns::AllExcept(&[
-            "order_id",
-            "sequence",
-            "attempts",
-            "next_attempt_at",
-            "delivered_at",
-        ]),
-    ),
     // An identity column takes the next value of its sequence, and the worker never writes one of
     // its own.
     (WORKER_ROLE, "apps", "SELECT", Columns::All),
@@ -311,7 +266,7 @@ const GRANTS: &[(&str, &str, &str, Columns)] = &[
 /// Order creation locks its checkout contract row and its app row through the two that run as
 /// their owner, because the HTTP role may not lock them. The worker computes a history row's
 /// message kind. A trigger function fires with no EXECUTE.
-const FUNCTIONS: [(&str, bool, &[&str]); 16] = [
+const FUNCTIONS: [(&str, bool, &[&str]); 15] = [
     ("block_fingerprints_check_delete()", false, &[]),
     ("block_fingerprints_check_new()", false, &[]),
     (
@@ -320,7 +275,6 @@ const FUNCTIONS: [(&str, bool, &[&str]); 16] = [
         &[HTTP_ROLE],
     ),
     ("checkout_contracts_check_change()", false, &[]),
-    ("link_pages_check_update()", false, &[]),
     ("order_history_check_message()", false, &[]),
     ("order_history_check_new()", false, &[]),
     ("order_history_refuse_change()", false, &[]),

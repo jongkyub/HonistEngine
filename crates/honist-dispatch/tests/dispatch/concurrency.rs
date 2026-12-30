@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 use honist_dispatch::{MAX_IN_FLIGHT, MAX_IN_FLIGHT_PER_APP};
 
 use crate::support::{
-    Behavior, Receiver, TestApp, TestDb, TestKey, add_app, add_message, seconds, verify, wait_until,
+    Behavior, Receiver, TestApp, TestDb, TestKey, add_app, add_message, add_messages, seconds,
+    verify, wait_until,
 };
 
-const BODY: &str = "{\"type\":\"wallet_linked\"}";
+const BODY: &str = "{\"type\":\"expired\"}";
 /// One attempt's bound, from `docs/requirements.md` (appendix line "Webhooks").
 const TIME_BOUND_SECONDS: i64 = 15;
 /// How long a test waits for what should take well under a second.
@@ -50,16 +51,7 @@ async fn several_dispatchers_on_one_database_deliver_each_of_600_messages_exactl
         }
     }
     let failing_app = add_app(&db, &key, &failing.url()).await;
-    sqlx::query(
-        "INSERT INTO messages (event_id, app_id, kind, body) \
-         SELECT gen_random_uuid(), $1, 'wallet_linked', $2 FROM generate_series(1, $3)",
-    )
-    .bind(failing_app.id.as_uuid())
-    .bind(BODY)
-    .bind(FAILING_MESSAGES)
-    .execute(&db.worker)
-    .await
-    .expect("failing app's messages");
+    add_messages(&db, failing_app.id, BODY, FAILING_MESSAGES).await;
     let undelivered = || async {
         sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM messages WHERE delivered_at IS NULL AND app_id <> $1",

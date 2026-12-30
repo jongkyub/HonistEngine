@@ -173,8 +173,8 @@ pub async fn retire(anvil: &Anvil, contract: &Contract, key: &PrivateKeySigner) 
 
 /// Pays `order`, the reply of `POST /v1/orders` of the engine at `address`, with the checkout
 /// contract's `pay` from anvil's first account: mints the amount to that account, lets the
-/// contract take it, and takes the receiver check from the engine's checkout page route, as the
-/// page does. Returns the block the payment is in.
+/// contract take it, and asks the engine's checkout page route whether the receiver is still
+/// current, as the page does. Returns the block the payment is in.
 pub async fn pay(anvil: &Anvil, address: &str, app: AppId, order: &Value) -> u64 {
     let text = |value: &Value| {
         value
@@ -221,14 +221,9 @@ pub async fn pay(anvil: &Anvil, address: &str, app: AppId, order: &Value) -> u64
         .await
         .expect("receiver answer");
     assert_eq!(answer["receiver_current"], true, "{answer}");
-    let check = &answer["receiver_check"];
     let pay = abi::ICheckout::payCall {
         terms,
         signature: signature.into(),
-        checkedAt: text(&check["checked_at"]).parse().expect("checked_at"),
-        receiverCheck: alloy_primitives::hex::decode(text(&check["signature"]))
-            .expect("receiver check hex")
-            .into(),
     };
     let receipt = anvil
         .send(json!({"to": contract, "data": Bytes::from(pay.abi_encode())}))

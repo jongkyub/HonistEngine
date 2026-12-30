@@ -1,9 +1,8 @@
-// WalletConnect for the checkout page and the link page, when the operator turned it on: the
-// engine then writes the operator's project ID into the page (`data-walletconnect` on the page's
-// `main`) and serves the operator's copy of WalletConnect's file at `vendor/walletconnect.js`
-// beside this module (`dist/index.umd.js` of `@walletconnect/universal-provider` 2.26.1, whose
-// SHA-256 the engine checked at start). The page loads the file with `import()` at the user's
-// click and not before.
+// WalletConnect for the checkout page, when the operator turned it on: the engine then writes the
+// operator's project ID into the page (`data-walletconnect` on the page's `main`) and serves the
+// operator's copy of WalletConnect's file at `vendor/walletconnect.js` beside this module
+// (`dist/index.umd.js` of `@walletconnect/universal-provider` 2.26.1, whose SHA-256 the engine
+// checked at start). The page loads the file with `import()` at the user's click and not before.
 //
 // The file's storage is a map in this page load's memory (`memoryStorage`), never IndexedDB or
 // localStorage: so no session of an earlier page load reopens, no session key stays in the
@@ -17,8 +16,8 @@ const FILE = new URL("vendor/walletconnect.js", import.meta.url).href;
 const GLOBAL = "@walletconnect/universal-provider";
 const PROJECT_ID = /^[0-9a-fA-F]{32}$/;
 export const WALLETCONNECT_NAME = "WalletConnect";
-/** The methods each page asks a phone wallet for, and no other: what each page sends a wallet,
- * less `eth_requestAccounts` and `eth_chainId`, which the session answers. */
+/** The methods the page asks a phone wallet for, and no other: what it sends a wallet, less
+ * `eth_requestAccounts` and `eth_chainId`, which the session answers. */
 export const CHECKOUT_METHODS = [
   "wallet_switchEthereumChain",
   "wallet_getCapabilities",
@@ -27,15 +26,13 @@ export const CHECKOUT_METHODS = [
   "eth_signTypedData_v4",
   "eth_sendTransaction",
 ];
-export const LINK_METHODS = ["personal_sign"];
-/** The methods the user confirms or refuses on the phone: the sends, the signatures, and the chain
+/** The methods the user confirms or refuses on the phone: the sends, the signature, and the chain
  * switch. Only a refusal of one of these is the user's rejection. */
 const CONFIRMED_ON_THE_PHONE = [
   "wallet_switchEthereumChain",
   "wallet_sendCalls",
   "eth_signTypedData_v4",
   "eth_sendTransaction",
-  "personal_sign",
 ];
 /** EIP-1193: the user rejected the request in the wallet. */
 const USER_REJECTED = 4001;

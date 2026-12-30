@@ -463,7 +463,6 @@ impl TestWallet {
             "eth_requestAccounts" | "eth_accounts" => Ok(json!([payer])),
             // Base Account's connect request, which its window answers with the account.
             "wallet_connect" => Ok(json!({"accounts": [{"address": payer, "capabilities": {}}]})),
-            "personal_sign" => self.node("personal_sign", params).await,
             "eth_chainId" => Ok(json!(chain_id_text(
                 behavior.chain,
                 behavior.chain_id_zeros

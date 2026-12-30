@@ -54,23 +54,23 @@ pub const MAX_MESSAGE_BODY_BYTES: usize = 1024;
 /// The largest body the proof route reads. A smart wallet's signature may wrap the call that
 /// deploys the wallet (ERC-6492), so it is larger than a key's 65 bytes.
 pub const MAX_PROOF_BODY_BYTES: usize = 64 * 1024;
-/// The most proofs one payout page or link page takes. Each proof may cost a call to both node
-/// providers, so a page whose token leaked cannot make the engine call them without end. A user
-/// whose wallet works proves on the first try; ten leave room for a wrong wallet picked and a
-/// signature asked again. After the last, the page answers as an expired page.
+/// The most proofs one payout page takes. Each proof may cost a call to both node providers, so a
+/// page whose token leaked cannot make the engine call them without end. A developer whose wallet
+/// works proves on the first try; ten leave room for a wrong wallet picked and a signature asked
+/// again. After the last, the page answers as an expired page.
 pub const MAX_PROOF_ATTEMPTS: i16 = 10;
 
 const TOKEN_PREFIX: &str = "hp_";
 /// 256 bits from the operating system's random source.
-pub(crate) const TOKEN_BYTES: usize = 32;
+const TOKEN_BYTES: usize = 32;
 /// What the nonce's hash covers before the token, so the nonce is no part of the token's hash.
 const NONCE_DOMAIN: &[u8] = b"honist payout page nonce\n";
 /// The nonce is this many bytes of its hash, as hex.
-pub(crate) const NONCE_BYTES: usize = 16;
+const NONCE_BYTES: usize = 16;
 
 const PAGE_HTML: &str = include_str!("page.html");
 /// The page runs its own inline script and style, talks to the engine only, and cannot be framed.
-pub(crate) const PAGE_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
+const PAGE_POLICY: &str = "default-src 'none'; script-src 'unsafe-inline'; \
                            style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; \
                            form-action 'none'; frame-ancestors 'none'";
 
@@ -280,7 +280,7 @@ async fn use_page(
     Ok((app, registration))
 }
 
-pub(crate) fn proof_refusal(error: ProofError) -> Refusal {
+fn proof_refusal(error: ProofError) -> Refusal {
     match error {
         ProofError::NotProven => Refusal::WalletNotProven,
         ProofError::ProvidersDisagree | ProofError::ProviderUnavailable(_) => {
@@ -307,7 +307,7 @@ async fn read_body<T: DeserializeOwned>(
         .map_err(|_| Refusal::InvalidBody(format!("the body must be the JSON object {shape}")))
 }
 
-pub(crate) fn wallet_address(text: &str) -> Result<Address, Refusal> {
+fn wallet_address(text: &str) -> Result<Address, Refusal> {
     parse_address(text).ok_or_else(|| {
         Refusal::InvalidBody("address must be 0x followed by 40 hex digits".to_owned())
     })
@@ -430,7 +430,7 @@ fn sign_in_message(
 
 /// Whether `address` is a checkout contract's or a token's, on any chain: neither can be a
 /// payout wallet.
-pub(crate) async fn contract_address(
+async fn contract_address(
     tx: &mut Transaction<'static, Postgres>,
     address: Address,
 ) -> Result<bool, sqlx::Error> {

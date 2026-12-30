@@ -73,7 +73,7 @@ MUTANT_TIMEOUT_SECONDS = 900
 
 ROLES = {"owner": "honist_owner", "http": "honist_http", "worker": "honist_worker"}
 GRANTEES = {"http": "honist_http", "worker": "honist_worker"}
-APP_OWNED = ["apps", "wallet_links", "link_pages", "orders", "order_history", "messages"]
+APP_OWNED = ["apps", "orders", "order_history", "messages"]
 TABLE_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
 COLUMN_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "REFERENCES"]
 FIELD_SEPARATOR = "\x1f"
@@ -164,12 +164,6 @@ HAND_SCHEMA_MUTANTS = [
      "WHERE id = NEW.payment_record_id;"),
     ("order-update record read FOR KEY SHARE", "WHERE id = NEW.payment_record_id FOR SHARE;",
      "WHERE id = NEW.payment_record_id FOR KEY SHARE;"),
-    ("send receiver link read without FOR SHARE", "user_id = NEW.receiving_user_id\n            FOR SHARE",
-     "user_id = NEW.receiving_user_id"),
-    ("send receiver link read FOR KEY SHARE", "user_id = NEW.receiving_user_id\n            FOR SHARE",
-     "user_id = NEW.receiving_user_id\n            FOR KEY SHARE"),
-    ("send receiver link read FOR UPDATE", "user_id = NEW.receiving_user_id\n            FOR SHARE",
-     "user_id = NEW.receiving_user_id\n            FOR UPDATE"),
     ("payout wallet read without FOR SHARE", "WHERE id = app FOR SHARE;", "WHERE id = app;"),
     ("payout wallet read FOR KEY SHARE", "WHERE id = app FOR SHARE;", "WHERE id = app FOR KEY SHARE;"),
     ("payout wallet read FOR UPDATE", "WHERE id = app FOR SHARE;", "WHERE id = app FOR UPDATE;"),
@@ -276,11 +270,6 @@ HAND_SCHEMA_MUTANTS = [
     ("payout_pages not read by the worker",
      "    order_history, messages, payout_pages\n    TO honist_worker;",
      "    order_history, messages\n    TO honist_worker;"),
-    # A link page is used only before its expiry.
-    ("link_pages_used_before_expiry dropped",
-     ",\n    CONSTRAINT link_pages_used_before_expiry CHECK (expires_at > used_at)\n", "\n"),
-    ("link_pages_used_before_expiry takes a page used at its expiry time",
-     "CHECK (expires_at > used_at)", "CHECK (expires_at >= used_at)"),
 ]
 
 # (name, [(text, replacement), ...]) for a mutant that changes two places of
@@ -402,8 +391,6 @@ EQUIVALENT = {
     "where payout_wallet_for_new_order: `id = app` made true":
         "row-level security binds the function's owner too, so it shows the function only the app the inserting "
         "transaction set, and the orders policy makes NEW.app_id that app",
-    "operand orders_check_new: drop `app_id = NEW.app_id` from `app_id = NEW.app_id AND user_id = NEW.receiving_user_id`":
-        "row-level security shows the inserting transaction only its own app's wallet links, and the orders policy makes NEW.app_id that app",
     "hand fingerprint delete check takes a shared chain lock":
         "a shared lock still waits for an insert's lock, so an insert and a delete of one chain still run one at a "
         "time; two deletes need not, because a hole needs a stored block on each side of the deleted one, which "

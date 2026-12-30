@@ -544,9 +544,7 @@ mod tests {
         OrderRow {
             id: OrderId::from_uuid(uuid::Uuid::nil()),
             app: AppId::from_uuid(uuid::Uuid::nil()),
-            kind: "purchase".to_owned(),
             user_id: "user".to_owned(),
-            receiving_user_id: None,
             token_chain: CHAIN,
             token: TOKEN,
             amount: Amount::new(U256::from(AMOUNT)).expect("amount"),

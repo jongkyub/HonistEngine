@@ -1,21 +1,20 @@
-//! The HTTP API for app servers (`docs/requirements.md`, items 1, 2, 4, 7, 8, and 11): API keys,
-//! order creation with a request id for purchases and for sends, order lookup, a user's orders,
-//! and the link pages, on which a user's wallet proves itself to become the wallet a send to that
-//! user pays (`link_page`). Beside it, the payout pages, on which a wallet proves itself to become
-//! an app's payout wallet, with the operator's functions that open them (`payout_page`,
+//! The HTTP API for app servers (`docs/requirements.md`, items 1, 2, 4, and 9): API keys,
+//! order creation with a request id, order lookup, and a user's orders. Beside it, the checkout
+//! page (`checkout_page`), and the payout pages, on which a wallet proves itself to become an
+//! app's payout wallet, with the operator's functions that open them (`payout_page`,
 //! `wallet_proof`).
 //!
 //! `router` builds the routes from their state. Reading settings and binding a port belong to the
 //! engine's binary. Every request but a payout page's runs as `honist_http` in transactions begun
-//! for one app: the app its API key names, or the app a link page request names. So the database
-//! shows it that app's rows only (`docs/adr/0002-row-level-security-on-http-path-only.md`).
+//! for one app: the app its API key names, or the app a checkout page request names. So the
+//! database shows it that app's rows only
+//! (`docs/adr/0002-row-level-security-on-http-path-only.md`).
 //!
 //! An order's signature leaves the engine only in a reply sent after the transaction that stored
 //! the order has committed, and every order reply is read back from the stored row.
 
 mod checkout_page;
 mod key;
-pub mod link_page;
 mod origin;
 pub mod payout_page;
 mod public;
@@ -50,12 +49,10 @@ pub use key::{ApiKey, ApiKeyHash, RandomSourceError, new_api_key};
 pub use origin::{OriginError, PublicOrigin};
 pub use public::{MAX_PUBLIC_REQUESTS, PUBLIC_RETRY_AFTER};
 
-use checkout_page::ReceiverChecks;
 use key::authenticate;
-use payout_page::PageLifetime;
 use public::PublicRequests;
 use refusal::{Refusal, internal};
-use request::{OrderKind, OrderRequest, RequestId, UserId};
+use request::{OrderRequest, RequestId, UserId};
 use store::{NewOrder, StoredOrder};
 use transaction::roll_back;
 use wallet_proof::Providers;
@@ -67,8 +64,7 @@ pub const ORDERS_PAGE_SIZE: u16 = 50;
 pub struct ApiState {
     pub pool: HttpPool,
     /// The key of the checkout contract in use. An order is created only when this signer's
-    /// deployment is that contract's row: chain, address, and signer all equal. The checkout
-    /// page's receiver route signs with this key for each order's own contract.
+    /// deployment is that contract's row: chain, address, and signer all equal.
     pub signer: OrderSigner,
     /// A new order's deadline is the newest stored block's time plus this, in whole seconds.
     pub order_lifetime: Duration,
@@ -78,20 +74,16 @@ pub struct ApiState {
     /// role's lock and statement time-outs, apart from the connections of the chain reader and of
     /// message delivery.
     pub worker: WorkerPool,
-    /// Where the engine's payout pages and link pages are served, which the message a wallet
-    /// signs names.
+    /// Where the engine's payout pages are served, which the message a wallet signs names.
     pub public_origin: PublicOrigin,
     /// The node providers a wallet proof reads the chain through.
     pub providers: Providers,
-    /// How long a link page waits for its proof (`LINK_PAGE_TTL`), in whole seconds from the
-    /// database's clock. `link_page::DEFAULT_LINK_PAGE_LIFETIME` unless the deployment sets one.
-    pub link_page_lifetime: PageLifetime,
     /// How long before an order's deadline the checkout page stops offering payment
     /// (`PAY_CUTOFF_SECONDS`, `DEFAULT_PAY_CUTOFF`), in whole seconds.
     pub pay_cutoff: Duration,
     /// The node the checkout page reads the chain through from the user's browser.
     pub page_node: PageNode,
-    /// WalletConnect on the checkout page and the link page, when the operator turned it on.
+    /// WalletConnect on the checkout page, when the operator turned it on.
     pub walletconnect: Option<WalletConnect>,
 }
 
@@ -103,14 +95,11 @@ struct Api {
     worker: WorkerPool,
     public_origin: PublicOrigin,
     providers: Providers,
-    link_page_lifetime: PageLifetime,
     pay_cutoff_seconds: u64,
     page_node: PageNode,
     walletconnect: Option<WalletConnect>,
     /// The places of the public routes' requests.
     public: PublicRequests,
-    /// The receiver checks the checkout page's receiver route signed last.
-    receiver_checks: ReceiverChecks,
 }
 
 pub fn router(state: ApiState) -> Router {
@@ -122,18 +111,15 @@ pub fn router(state: ApiState) -> Router {
         worker: state.worker,
         public_origin: state.public_origin,
         providers: state.providers,
-        link_page_lifetime: state.link_page_lifetime,
         pay_cutoff_seconds: state.pay_cutoff.as_secs(),
         page_node: state.page_node,
         walletconnect: state.walletconnect,
         public: PublicRequests::new(),
-        receiver_checks: ReceiverChecks::new(),
     };
     Router::new()
         .route("/v1/orders", post(create_order))
         .route("/v1/orders/{order_id}", get(get_order))
         .route("/v1/users/{user_id}/orders", get(list_user_orders))
-        .merge(link_page::routes())
         .merge(payout_page::routes())
         .merge(checkout_page::routes(&api.checkout_page_base))
         .method_not_allowed_fallback(method_not_allowed)
@@ -161,12 +147,7 @@ struct OnChain {
 #[derive(Serialize)]
 struct OrderReply {
     id: Uuid,
-    kind: String,
-    /// The paying user.
     user_id: String,
-    /// A send's receiving user. A purchase's reply has no such field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    receiving_user_id: Option<String>,
     token: OnChain,
     amount: String,
     receiver: String,
@@ -198,9 +179,7 @@ impl OrderReply {
         let id = order.id.as_uuid();
         Self {
             id,
-            kind: order.kind,
             user_id: order.user_id,
-            receiving_user_id: order.receiving_user_id,
             token: on_chain(order.token_chain_id, order.token),
             amount: order.amount.get().to_string(),
             receiver: checksummed(order.receiver),
@@ -216,8 +195,7 @@ impl OrderReply {
     }
 }
 
-/// `POST /v1/orders`: creates a purchase order or a send order, or returns the one this request id
-/// created.
+/// `POST /v1/orders`: creates a purchase order, or returns the one this request id created.
 ///
 /// The API key is checked before the body is read, so a caller without a key cannot make the
 /// server buffer a body, and the body is read with no transaction open, so a slow body holds no
@@ -233,16 +211,14 @@ impl OrderReply {
 /// whose order is already stored, by this request or by another one with its request id, gets
 /// that order at any age.
 ///
-/// A purchase pays the app's payout wallet and a send pays the receiving user's wallet link, each
-/// read in the reads' transaction with no lock. The insert runs in a second, short transaction
-/// begun after the signer is called, so no transaction stays open while a cloud key service
-/// signs. The database checks the insert itself: it locks the checkout contract row and, for a
-/// purchase, the app row or, for a send, the receiving user's wallet link row until that
-/// transaction ends. So a retire, or a payout wallet change or a relink to another address,
-/// committed after the reads makes the insert fail, with no order stored and no signature sent,
-/// and one that starts after the insert waits for that short transaction alone. The app server
-/// sends the refused request again with the same request id and gets an order for the new
-/// receiver.
+/// An order pays the app's payout wallet, read in the reads' transaction with no lock. The insert
+/// runs in a second, short transaction begun after the signer is called, so no transaction stays
+/// open while a cloud key service signs. The database checks the insert itself: it locks the
+/// checkout contract row and the app row until that transaction ends. So a retire, or a payout
+/// wallet change to another address, committed after the reads makes the insert fail, with no
+/// order stored and no signature sent, and one that starts after the insert waits for that short
+/// transaction alone. The app server sends the refused request again with the same request id and
+/// gets an order for the new payout wallet.
 async fn create_order(
     State(api): State<Arc<Api>>,
     request: Request,
@@ -291,7 +267,6 @@ async fn create_order(
     let mut insert = api.pool.begin(app).await?;
     let new_order = NewOrder {
         app,
-        kind: &order.kind,
         user_id: &order.user_id,
         token_id: token.id,
         contract_id: contract.id,
@@ -304,10 +279,7 @@ async fn create_order(
         Ok(stored) => stored,
         Err(refusal) => return roll_back(insert, Err(refusal)).await,
     };
-    insert
-        .commit()
-        .await
-        .map_err(|error| insert_refusal(&order.kind, error))?;
+    insert.commit().await.map_err(insert_refusal)?;
     created(&api, app, stored, request_hash)
 }
 
@@ -357,12 +329,7 @@ async fn read_terms(
     let contract = store::contract_in_use(reads, order.chain_id)
         .await?
         .ok_or(Refusal::NoCheckoutContract)?;
-    let receiver = match &order.kind {
-        OrderKind::Purchase => store::payout_wallet(reads, app).await?,
-        OrderKind::Send { receiving_user_id } => store::wallet_link(reads, app, receiving_user_id)
-            .await?
-            .ok_or(Refusal::NoWalletLink)?,
-    };
+    let receiver = store::payout_wallet(reads, app).await?;
     let block = store::newest_block(reads, order.chain_id)
         .await?
         .ok_or(Refusal::NoBlock)?;
@@ -390,7 +357,7 @@ async fn insert_and_read_back(
 ) -> Result<StoredOrder, Refusal> {
     store::insert_order(insert, order)
         .await
-        .map_err(|error| insert_refusal(order.kind, error))?;
+        .map_err(insert_refusal)?;
     let stored = store::order_by_request_id(insert, order.app, order.request_id)
         .await?
         .ok_or_else(|| internal("no order after the insert", &order.request_id.as_str()))?;
@@ -431,18 +398,13 @@ fn sign_refusal(error: SignOrderError) -> Refusal {
     }
 }
 
-/// The database's refusal of a new order of `kind`, by the rule it names. A receiver that is no
-/// longer the current one is the payout wallet's change for a purchase and the receiving user's
-/// relink for a send. Two orders with one terms digest (`orders_one_per_terms_digest`) cannot
-/// come from a fresh order id, so that is a fault.
-fn insert_refusal(kind: &OrderKind, error: sqlx::Error) -> Refusal {
+/// The database's refusal of a new order, by the rule it names. Two orders with one terms digest
+/// (`orders_one_per_terms_digest`) cannot come from a fresh order id, so that is a fault.
+fn insert_refusal(error: sqlx::Error) -> Refusal {
     let rule = error.as_database_error().and_then(|e| e.constraint());
     match rule {
         Some("orders_receiver_is_wallet") => Refusal::ReceiverRefused,
-        Some("orders_current_receiver") => match kind {
-            OrderKind::Purchase => Refusal::PayoutWalletChanged,
-            OrderKind::Send { .. } => Refusal::WalletLinkChanged,
-        },
+        Some("orders_current_receiver") => Refusal::PayoutWalletChanged,
         Some("orders_contract_in_use") => Refusal::NoCheckoutContract,
         _ => internal("the order was not stored", &error),
     }

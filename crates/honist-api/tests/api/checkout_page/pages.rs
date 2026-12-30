@@ -4,7 +4,7 @@
 //! the chain, or the wallet while a wallet window is open holds that request in the test wallet,
 //! makes the change, and lets the request go.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use alloy_primitives::{Address, Bytes, FixedBytes, U256, hex};
@@ -16,18 +16,18 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::browser::{Page, Sent};
-use super::chain::{Chain, TOKEN_NAME, TOKEN_VERSION, abi, approveCall, sign_receiver_check};
+use super::chain::{Chain, TOKEN_NAME, TOKEN_VERSION, abi, approveCall};
 use super::popup::{BASE_ACCOUNT_WALLET, BaseAccount, Popup};
 use super::wallet::{
     ATOMIC_UPGRADE_REJECTED, ATOMICITY_NOT_SUPPORTED, Announced, Approval, Behavior, ONE_WALLET,
     Request, Spend, SpendError, TestWallet, UNSUPPORTED_METHOD, USER_REJECTED, WalletError, atomic,
     chain_id_text,
 };
-use super::{insert_send_with, link_wallet, order_path, page_url};
+use super::{insert_order_with, order_path, page_url};
 use crate::support::{
     CHAIN, CONTRACT, DEPLOYMENT, ORDER_LIFETIME_SECONDS, OTHER_SIGNER, OTHER_SIGNER_KEY,
-    PageSettings, SIGNER, SIGNER_KEY, TestApi, TestApp, insert_contract, insert_token,
-    set_contract_time, unique_address,
+    PageSettings, SIGNER_KEY, TestApi, TestApp, insert_contract, insert_token, set_contract_time,
+    unique_address, wait_until,
 };
 
 /// The project ID the tests give the engine for WalletConnect: 32 hex digits.
@@ -49,7 +49,6 @@ const AMOUNT_TEXT: &str = "1";
 const TOKEN_DECIMALS: u32 = 6;
 const SYMBOL: &str = "USDC";
 const PAYING_USER: &str = "user-1";
-const RECEIVING_USER: &str = "user-2";
 /// The states in which the page waits for the user or for the engine, or has stopped.
 const SETTLED: [&str; 10] = [
     "ready",
@@ -89,27 +88,6 @@ const DEADLINE_TEXT: &str =
 const REJECTED_TEXT: &str = "You rejected the request in your wallet. Nothing more will be asked.";
 const APPROVAL_MISSING_TEXT: &str = "The approval has not reached the chain yet. Nothing was paid.";
 const APPROVAL_FAILED_TEXT: &str = "The approval failed on chain. Nothing was paid.";
-const RECEIVER_CHECK_WINDOW_TEXT: &str =
-    "The receiver of this order could not be confirmed for the chain's current time.";
-/// The page's text while a wallet request that carries a receiver check waits, around the seconds
-/// left, with "second" for one and "seconds" for more (`timeLeftText` of
-/// `checkout-page/checkout.mjs`).
-const TIME_LEFT_TEXT: (&str, [&str; 2]) = (
-    "Confirm the payment in your wallet within ",
-    [" seconds.", " second."],
-);
-/// The page's text once no time to confirm is left (`TIME_UP_TEXT` of
-/// `checkout-page/checkout.mjs`).
-const TIME_UP_TEXT: &str = "Do not confirm this payment now. A confirmation may fail on chain and \
-                            cost the network fee. Reject the request in your wallet, then reload \
-                            this page to pay.";
-/// How long before the end of the time to confirm the page shows `TIME_UP_TEXT`
-/// (`CONFIRM_MARGIN_SECONDS` of `checkout-page/checkout.mjs`).
-const CONFIRM_MARGIN_SECONDS: u64 = 6;
-/// The page's text for an order whose checkout contract names another signing key than the
-/// engine's, the text of a retired contract (`MESSAGES` of `checkout-page/main.mjs`).
-const KEY_ROTATED_TEXT: &str =
-    "This checkout no longer takes payments. Go back to the app for a new order.";
 /// The state in which the page waits for the user to confirm a wallet request.
 const PAYING: &str = "paying";
 /// The page's text after a payment transaction failed on chain, or a batch failed on chain or off
@@ -178,9 +156,8 @@ const SPENDING_METHODS: [&str; 2] = ["eth_sendTransaction", "wallet_sendCalls"];
 /// The HTTP method of the CORS preflight Chrome sends before a POST to the node, which is on
 /// another origin than the page.
 const PREFLIGHT: &str = "OPTIONS";
-/// The gas the page's fee estimate counts (`FEE_GAS_UNITS` of `checkout-page/main.mjs`): the
-/// measured gas of `payWithPermit`, and the gas the receiver check adds to it.
-const FEE_GAS_UNITS: u128 = 170_278 + 7_894;
+/// The gas the page's fee estimate counts (`FEE_GAS_UNITS` of `checkout-page/main.mjs`).
+const FEE_GAS_UNITS: u128 = 170_278;
 const ETH_DECIMALS: u32 = 18;
 /// The pay cutoff of the cutoff test, and how long before the deadline its newest block is: inside
 /// the cutoff, and still before the deadline.
@@ -271,16 +248,8 @@ const PAGE_HEADERS: [(&str, &str); 4] = [
     ("x-frame-options", "DENY"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Purchase,
-    /// A send to `RECEIVING_USER`'s linked wallet.
-    Send,
-}
-
 /// What a test changes from the plain case.
 struct Setup {
-    kind: Kind,
     app_name: Option<&'static str>,
     symbol: &'static str,
     pay_cutoff: Duration,
@@ -293,10 +262,8 @@ struct Setup {
     pick: usize,
     /// Whether the app's payout wallet is the payer's own address when the order is created.
     payout_is_payer: bool,
-    /// Whether a send's stored signature is spoiled, so the contract refuses it.
+    /// Whether the order's stored signature is spoiled, so the contract refuses it.
     spoiled_signature: bool,
-    /// The seconds from the chain's newest block when the order is created to a send's deadline.
-    send_lifetime: u64,
     /// Base Account's window, when the page offers it a test answers (`popup`); the user then
     /// picks Base Account.
     base_account: Option<BaseAccount>,
@@ -308,7 +275,6 @@ struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Self {
-            kind: Kind::Purchase,
             app_name: None,
             symbol: SYMBOL,
             pay_cutoff: Duration::ZERO,
@@ -319,7 +285,6 @@ impl Default for Setup {
             pick: 0,
             payout_is_payer: false,
             spoiled_signature: false,
-            send_lifetime: ORDER_LIFETIME_SECONDS,
             base_account: None,
             walletconnect: None,
         }
@@ -333,13 +298,6 @@ fn no_batch() -> Behavior {
         ..Behavior::default()
     }
 }
-
-/// How long before the newest stored block's time the engine dates a receiver check
-/// (`RECEIVER_CHECK_BACKDATE` of the receiver route).
-const RECEIVER_CHECK_BACKDATE_SECONDS: u64 = 10;
-/// The chain seconds after its `checkedAt` that the checkout contract takes a receiver check, and
-/// one more: a payment in a block this long after `checkedAt` reverts.
-const PAST_THE_CHECKS_LIFETIME_SECONDS: u64 = 121;
 
 /// One order on a running engine and chain, with its page open in a browser context of its own.
 struct Checkout {
@@ -356,9 +314,6 @@ struct Checkout {
     pick: usize,
     wallet: Arc<TestWallet>,
     page: Page,
-    /// The receiver check the engine gives now, `checkedAt` and its signature: dated
-    /// `RECEIVER_CHECK_BACKDATE_SECONDS` before the newest block the test stored in the engine.
-    check: Mutex<(u64, Bytes)>,
 }
 
 impl Checkout {
@@ -387,40 +342,31 @@ impl Checkout {
                 .await
                 .expect("app name");
         }
-        let (order_id, url) = match setup.kind {
-            Kind::Purchase => {
-                let body = json!({
-                    "user_id": PAYING_USER,
-                    "token": {"chain_id": CHAIN.get(), "address": chain.token.to_checksum(None)},
-                    "amount": AMOUNT.to_string(),
-                });
-                let order = api
-                    .post_order(&app.key, Some(&Uuid::now_v7().to_string()), &body)
-                    .await
-                    .order();
-                let id = order["id"].as_str().expect("id").to_owned();
-                (id, page_url(&api, &order))
-            }
-            Kind::Send => {
-                link_wallet(&api, app.id, RECEIVING_USER, unique_address()).await;
-                let spoil = |signature: &mut Vec<u8>| {
-                    if setup.spoiled_signature {
-                        signature[0] ^= SPOILED_BITS;
-                    }
-                };
-                let id = insert_send_with(
-                    &api,
-                    &app,
-                    (PAYING_USER, RECEIVING_USER),
-                    (token_id, chain.token),
-                    AMOUNT,
-                    now + setup.send_lifetime,
-                    spoil,
-                )
-                .await;
-                let url = format!("{}/checkout/{}/{id}", api.origin, app.id.as_uuid());
-                (id, url)
-            }
+        let (order_id, url) = if setup.spoiled_signature {
+            let id = insert_order_with(
+                &api,
+                &app,
+                PAYING_USER,
+                (token_id, chain.token),
+                AMOUNT,
+                now + ORDER_LIFETIME_SECONDS,
+                |signature| signature[0] ^= SPOILED_BITS,
+            )
+            .await;
+            let url = format!("{}/checkout/{}/{id}", api.origin, app.id.as_uuid());
+            (id, url)
+        } else {
+            let body = json!({
+                "user_id": PAYING_USER,
+                "token": {"chain_id": CHAIN.get(), "address": chain.token.to_checksum(None)},
+                "amount": AMOUNT.to_string(),
+            });
+            let order = api
+                .post_order(&app.key, Some(&Uuid::now_v7().to_string()), &body)
+                .await
+                .order();
+            let id = order["id"].as_str().expect("id").to_owned();
+            (id, page_url(&api, &order))
         };
         let stored = api.stored(&order_id).await;
         if setup.balance > 0 {
@@ -452,7 +398,7 @@ impl Checkout {
             }
             None => Page::open(Arc::clone(&wallet), setup.wallets, setup.fallback).await,
         };
-        let checkout = Self {
+        Self {
             api,
             chain,
             app,
@@ -465,76 +411,28 @@ impl Checkout {
             pick: setup.pick,
             wallet,
             page,
-            check: Mutex::new((0, Bytes::new())),
-        };
-        checkout.expect_check_of(now).await;
-        checkout
-    }
-
-    /// Stores the next block of the order's chain with `time` in the engine, as its chain reader
-    /// would, so the engine's next receiver check is dated `RECEIVER_CHECK_BACKDATE_SECONDS`
-    /// before `time`.
-    async fn store_block(&self, time: u64) {
-        self.api.add_block(CHAIN, time).await;
-        self.expect_check_of(time).await;
-    }
-
-    /// Sets the receiver check the tests expect to the one of a newest stored block at `time`.
-    async fn expect_check_of(&self, time: u64) {
-        let checked_at = time - RECEIVER_CHECK_BACKDATE_SECONDS;
-        let signature = sign_receiver_check(&self.terms(), checked_at).await;
-        *self.check.lock().expect("check") = (checked_at, signature);
-    }
-
-    /// The receiver check the engine gives now: its `checkedAt` and signature.
-    fn receiver_check(&self) -> (u64, Bytes) {
-        self.check.lock().expect("check").clone()
-    }
-
-    /// The seconds left that the page shows while a wallet request that carries a receiver check
-    /// waits, or `None` once it shows the time-up text, from one read of the page's status. The
-    /// page's countdown can change that text at any moment, so a caller takes both from this one
-    /// read.
-    async fn time_left(&self) -> Option<u64> {
-        let text = self.page.text("#status").await;
-        if text == json!(TIME_UP_TEXT) {
-            return None;
         }
-        let text = text.as_str().expect("status text");
-        let seconds = text
-            .strip_prefix(TIME_LEFT_TEXT.0)
-            .and_then(|rest| {
-                TIME_LEFT_TEXT
-                    .1
-                    .iter()
-                    .find_map(|suffix| rest.strip_suffix(suffix))
-            })
-            .and_then(|seconds| seconds.parse().ok())
-            .unwrap_or_else(|| {
-                panic!("the page shows neither the time left nor that it is up: {text}")
-            });
-        Some(seconds)
     }
 
     /// Replaces the checkout contract in use after the order was created, as a contract rotation
-    /// does: deploys another checkout contract with `signer` on the chain, retires `CONTRACT`'s
-    /// row for new orders, puts the new contract's row in use, and serves the page from another
-    /// engine on the same database, whose key is `key` and whose signer is for the new contract.
-    /// The order stays `CONTRACT`'s, and `CONTRACT` on the chain still takes its payment. Returns
-    /// the new contract's address. Call it before the page loads.
-    async fn replace_the_contract(&mut self, key: &str, signer: Address) -> Address {
-        let next = self.chain.deploy_checkout(signer).await;
+    /// does: deploys another checkout contract with the signer `OTHER_SIGNER` on the chain,
+    /// retires `CONTRACT`'s row for new orders, puts the new contract's row in use, and serves the
+    /// page from another engine on the same database, whose key is `OTHER_SIGNER`'s. The order
+    /// stays `CONTRACT`'s, and `CONTRACT` on the chain still takes its payment. Returns the new
+    /// contract's address. Call it before the page loads.
+    async fn replace_the_contract(&mut self) -> Address {
+        let next = self.chain.deploy_checkout(OTHER_SIGNER).await;
         assert_ne!(next, CONTRACT);
         set_contract_time(&self.api.db, self.api.contract_id, "retired_at").await;
-        let row = insert_contract(&self.api.db, CHAIN, next, signer).await;
+        let row = insert_contract(&self.api.db, CHAIN, next, OTHER_SIGNER).await;
         set_contract_time(&self.api.db, row, "verified_at").await;
         let engine = self
             .api
             .another_engine_with_page(
-                key,
+                OTHER_SIGNER_KEY,
                 CheckoutDeployment {
                     contract: next,
-                    signer,
+                    signer: OTHER_SIGNER,
                     ..DEPLOYMENT
                 },
                 PageSettings {
@@ -622,8 +520,7 @@ impl Checkout {
 
     /// Clicks pay on a page the wallet is connected to, and checks that the page refuses for
     /// `reason` with no wallet request after the click but the check's question of the wallet's
-    /// chain, which goes out with the node's reads once the engine answered, and offers no pay
-    /// button.
+    /// chain, which goes out with the engine's and the node's reads, and offers no pay button.
     async fn refused_at_the_check(&self, reason: &str) {
         let (state, why) = self.click_pay().await;
         assert_eq!((state.as_str(), why.as_str()), ("refused", reason));
@@ -684,17 +581,9 @@ impl Checkout {
         );
     }
 
-    /// Replaces the order's receiver the way its kind allows: the app's payout wallet for a
-    /// purchase, the receiving user's link for a send. Returns the new address.
-    async fn replace_receiver(&self, kind: Kind) -> Address {
-        let replacement = unique_address();
-        match kind {
-            Kind::Purchase => self.api.set_payout(self.app.id, replacement).await,
-            Kind::Send => {
-                link_wallet(&self.api, self.app.id, RECEIVING_USER, replacement).await;
-            }
-        }
-        replacement
+    /// Replaces the order's receiver: the app's payout wallet.
+    async fn replace_receiver(&self) {
+        self.api.set_payout(self.app.id, unique_address()).await;
     }
 
     /// Checks that nothing of the payer's moved: no `OrderPaid` log, the payer still holds the
@@ -765,10 +654,10 @@ impl Checkout {
 
     /// The labels of what the page sent from the `from`th request on, up to the last request
     /// that sent a transaction or a batch: the engine's receiver check and the order, the node's
-    /// batches by what they read, and the wallet's methods. The node's batch and the wallet's
-    /// chain of one check are asked at once, once the engine's receiver check answered, so the
-    /// three are listed in that order in whatever order Chrome reported the two, and repeated
-    /// reads of the approval wait count once.
+    /// batches by what they read, and the wallet's methods. The engine's receiver check, the
+    /// node's batch, and the wallet's chain of one check are asked at once, so they are listed in
+    /// that order in whatever order Chrome reported them, and repeated reads of the approval wait
+    /// count once.
     fn timeline(&self, from: usize) -> Vec<String> {
         let node = self.chain.anvil.url.as_str();
         let receiver = format!("{}/receiver", self.order_path());
@@ -868,14 +757,10 @@ impl Checkout {
         .abi_encode()
     }
 
-    /// `pay` with the receiver check the engine gives now.
     fn pay_data(&self) -> Vec<u8> {
-        let (checked_at, receiver_check) = self.receiver_check();
         abi::ICheckout::payCall {
             terms: self.terms(),
             signature: Bytes::from(self.signature.clone()),
-            checkedAt: checked_at,
-            receiverCheck: receiver_check,
         }
         .abi_encode()
     }
@@ -966,18 +851,14 @@ impl Checkout {
         )
     }
 
-    /// `payWithPermit` with the permit signature the wallet gave and the receiver check the
-    /// engine gives now.
+    /// `payWithPermit` with the permit signature the wallet gave.
     fn pay_with_permit(&self) -> Request {
         let signature = self.wallet.signatures().pop().expect("a permit signature");
         assert_eq!(signature.len(), SIGNATURE_BYTES);
         let v = signature[SIGNATURE_BYTES - 1];
-        let (checked_at, receiver_check) = self.receiver_check();
         let call = abi::ICheckout::payWithPermitCall {
             terms: self.terms(),
             signature: Bytes::from(self.signature.clone()),
-            checkedAt: checked_at,
-            receiverCheck: receiver_check,
             v: if v < RECOVERY_BASE {
                 v + RECOVERY_BASE
             } else {
@@ -1137,10 +1018,6 @@ async fn an_order_is_paid_by_one_atomic_batch() {
         decimal_text(FEE_GAS_UNITS * gas_price, ETH_DECIMALS)
     );
     assert_eq!(checkout.page.text("#fee").await, json!(fee));
-    assert!(
-        checkout.hidden("receiver").await,
-        "a purchase shows no receiver"
-    );
 
     checkout.connect_loaded().await;
     let click = checkout.page.sent().len();
@@ -1293,14 +1170,13 @@ async fn an_order_is_paid_by_exact_approval_when_the_permit_domain_differs() {
     checkout.close().await;
 }
 
-// An order of a checkout contract that was replaced after the order was created: with the same
-// key, the order is paid on its own contract; with another key, the page stops for good before
-// any wallet request.
+// An order of a checkout contract that was replaced after the order was created is paid on its own
+// contract.
 
-/// Pays an order of `CONTRACT` after `replace_the_contract` put another contract with the same
+/// Pays an order of `CONTRACT` after `replace_the_contract` put another contract with another
 /// signer in use, by the batch, or with `payWithPermit` for a wallet with no batch. The page asks
 /// the wallet exactly what it asks for an order of the contract in use, and the payment lands on
-/// `CONTRACT`, with the receiver check the engine signed for `CONTRACT`.
+/// `CONTRACT`.
 async fn paid_on_its_own_contract_after_a_replacement(batch: bool) -> Checkout {
     let mut checkout = Checkout::open(Setup {
         behavior: if batch {
@@ -1311,7 +1187,7 @@ async fn paid_on_its_own_contract_after_a_replacement(batch: bool) -> Checkout {
         ..Setup::default()
     })
     .await;
-    let next = checkout.replace_the_contract(SIGNER_KEY, SIGNER).await;
+    let next = checkout.replace_the_contract().await;
     checkout.connect().await;
     let (state, reason) = checkout.click_pay().await;
     assert_eq!((state.as_str(), reason.as_str()), ("sent", ""));
@@ -1341,15 +1217,13 @@ async fn paid_on_its_own_contract_after_a_replacement(batch: bool) -> Checkout {
 }
 
 #[tokio::test]
-async fn an_order_of_a_contract_replaced_with_the_same_key_is_paid_on_its_own_contract_by_the_batch()
- {
+async fn an_order_of_a_replaced_contract_is_paid_on_its_own_contract_by_the_batch() {
     let checkout = paid_on_its_own_contract_after_a_replacement(true).await;
     checkout.close().await;
 }
 
 #[tokio::test]
-async fn an_order_of_a_contract_replaced_with_the_same_key_is_paid_on_its_own_contract_with_pay_with_permit()
- {
+async fn an_order_of_a_replaced_contract_is_paid_on_its_own_contract_with_pay_with_permit() {
     let checkout = paid_on_its_own_contract_after_a_replacement(false).await;
     assert_eq!(
         checkout.chain.nonce(checkout.chain.payer).await,
@@ -1358,362 +1232,13 @@ async fn an_order_of_a_contract_replaced_with_the_same_key_is_paid_on_its_own_co
     checkout.close().await;
 }
 
-/// The contract in use is replaced by one whose signer is `OTHER_SIGNER`, and the engine's key is
-/// `OTHER_SIGNER`'s. The engine refuses the order's receiver check, so the page stops at the pay
-/// click with the final text, no retry and no pay button, and the wallet got no request after the
-/// click but the check's chain: no `wallet_getCapabilities`, no `wallet_sendCalls`, no
-/// `eth_signTypedData_v4`, and no `eth_sendTransaction`. The wallet has no batch, so a page that
-/// went on would ask for the permit.
-#[tokio::test]
-async fn an_order_of_a_contract_replaced_with_another_key_shows_the_final_text_and_asks_the_wallet_nothing()
- {
-    let mut checkout = Checkout::open(Setup {
-        behavior: no_batch(),
-        ..Setup::default()
-    })
-    .await;
-    checkout
-        .replace_the_contract(OTHER_SIGNER_KEY, OTHER_SIGNER)
-        .await;
-    checkout.connect().await;
-    checkout.refused_at_the_check("signing_key_rotated").await;
-    assert_eq!(checkout.page.text("#status").await, json!(KEY_ROTATED_TEXT));
-    assert!(checkout.hidden("retry").await, "a retry offered");
-    for method in [
-        "wallet_getCapabilities",
-        "wallet_sendCalls",
-        "eth_signTypedData_v4",
-        "eth_sendTransaction",
-    ] {
-        assert!(
-            checkout
-                .wallet
-                .requests()
-                .iter()
-                .all(|request| request.method != method),
-            "the wallet got {method}"
-        );
-    }
-    checkout.nothing_paid().await;
-    checkout.close().await;
-}
-
-// The receiver check each payment carries: the page's window on its age, a confirmation after its
-// lifetime, and the checkout contract's own errors in the node's run of a payment.
-
-/// A connected page whose engine stored a block that dates its receiver check `age` seconds
-/// before the node's newest block, where `age` below zero dates it after that block.
-async fn connected_with_a_check_aged(age: i64) -> Checkout {
-    let checkout = Checkout::open(Setup::default()).await;
-    checkout.connect().await;
-    let newest = checkout.chain.time().await;
-    let stored = newest
-        .checked_add_signed(i64::try_from(RECEIVER_CHECK_BACKDATE_SECONDS).expect("small") - age)
-        .expect("a block time");
-    checkout.store_block(stored).await;
-    assert_eq!(
-        i64::try_from(newest).expect("time")
-            - i64::try_from(checkout.receiver_check().0).expect("time"),
-        age
-    );
-    checkout
-}
-
-/// Checks that the page refuses the pay click for the receiver check's window with its own text
-/// and a retry, and that the retry pays once the engine stored the node's newest block.
-async fn stopped_at_the_window_and_the_retry_pays(checkout: &Checkout) {
-    checkout.refused_at_the_check("receiver_check_window").await;
-    assert_eq!(
-        checkout.page.text("#status").await,
-        json!(RECEIVER_CHECK_WINDOW_TEXT)
-    );
-    assert!(!checkout.hidden("retry").await, "no retry offered");
-    checkout.nothing_paid().await;
-    let refused = checkout.requests();
-    checkout.store_block(checkout.chain.time().await).await;
-    checkout.page.click("#retry").await;
-    let (state, reason) = checkout.page.settled(&SETTLED).await;
-    assert_eq!((state.as_str(), reason.as_str()), ("sent", ""));
-    let expected = [refused, checkout.pay_click(), checkout.batch_requests()].concat();
-    assert_eq!(checkout.requests(), expected);
-    checkout.paid_on_chain().await;
-}
-
-/// Checks that the page pays by the batch with the receiver check of `connected_with_a_check_aged`.
-async fn paid_with_the_aged_check(checkout: &Checkout) {
-    let (state, reason) = checkout.click_pay().await;
-    assert_eq!((state.as_str(), reason.as_str()), ("sent", ""));
-    let expected = [
-        checkout.connected(),
-        checkout.pay_click(),
-        checkout.batch_requests(),
-    ]
-    .concat();
-    assert_eq!(checkout.requests(), expected);
-    checkout.paid_on_chain().await;
-}
-
-#[tokio::test]
-async fn a_receiver_check_41_seconds_old_stops_the_pay_click_and_the_retry_pays() {
-    let checkout = connected_with_a_check_aged(41).await;
-    stopped_at_the_window_and_the_retry_pays(&checkout).await;
-    checkout.close().await;
-}
-
-#[tokio::test]
-async fn a_receiver_check_40_seconds_old_asks_the_wallet_and_pays() {
-    let checkout = connected_with_a_check_aged(40).await;
-    paid_with_the_aged_check(&checkout).await;
-    checkout.close().await;
-}
-
-#[tokio::test]
-async fn a_receiver_check_dated_at_the_newest_block_asks_the_wallet_and_pays() {
-    let checkout = connected_with_a_check_aged(0).await;
-    paid_with_the_aged_check(&checkout).await;
-    checkout.close().await;
-}
-
-#[tokio::test]
-async fn a_receiver_check_dated_one_second_after_the_newest_block_stops_the_pay_click() {
-    let checkout = connected_with_a_check_aged(-1).await;
-    stopped_at_the_window_and_the_retry_pays(&checkout).await;
-    checkout.close().await;
-}
-
-/// Holds `guarded`'s request, the batch, `payWithPermit`, or `pay` after an allowance that covers
-/// the amount, while the page shows the seconds left, then mines a block
-/// `PAST_THE_CHECKS_LIFETIME_SECONDS` after the request's `checkedAt` and lets the request go: the
-/// payment reverts on chain, the page says that nothing was paid with a retry, and the retry, once
-/// the engine stored the newest block, pays with a new receiver check.
-async fn confirmed_after_the_checks_lifetime(guarded: Guarded) {
-    let checkout = Checkout::open(Setup {
-        behavior: if guarded == Guarded::Batch {
-            Behavior::default()
-        } else {
-            no_batch()
-        },
-        ..Setup::default()
-    })
-    .await;
-    if guarded == Guarded::Pay {
-        checkout.chain.set_domain_name(OTHER_DOMAIN_NAME).await;
-        checkout.chain.approve_from_payer(CONTRACT, AMOUNT).await;
-    }
-    checkout.connect().await;
-    let method = if guarded == Guarded::Batch {
-        "wallet_sendCalls"
-    } else {
-        "eth_sendTransaction"
-    };
-    checkout.wallet.hold(method);
-    checkout.page.click("#pay").await;
-    checkout.window_open(method).await;
-    let first = [
-        checkout.connected(),
-        checkout.pay_click(),
-        match guarded {
-            Guarded::Batch => checkout.batch_requests(),
-            Guarded::PayWithPermit => checkout.permit_requests(),
-            Guarded::Pay | Guarded::Approval => checkout.pay_alone(),
-        },
-    ]
-    .concat();
-    assert_eq!(
-        checkout.requests(),
-        first,
-        "the requests up to the held one"
-    );
-    // At the check, the node's newest block was at least 11 seconds after the check's checkedAt
-    // (10 seconds of the engine's backdating and the order's mint), so at most 109 of the
-    // contract's 120 seconds are left, and the page shows 6 fewer: at most 103. A slow test run
-    // leaves fewer, never none.
-    let left = checkout
-        .time_left()
-        .await
-        .expect("the page shows that the time to confirm is up");
-    assert!(
-        (1..=103).contains(&left),
-        "the page shows {left} seconds left"
-    );
-    let (checked_at, _) = checkout.receiver_check();
-    checkout
-        .chain
-        .mine_at(checked_at + PAST_THE_CHECKS_LIFETIME_SECONDS)
-        .await;
-    checkout.wallet.release(method);
-    let (state, reason) = checkout.page.state_within(WAIT_SLACK, &ENDED).await;
-    assert_eq!(
-        (state.as_str(), reason.as_str()),
-        ("refused", "payment_failed")
-    );
-    assert_eq!(
-        checkout.page.text("#status").await,
-        json!(PAYMENT_FAILED_TEXT)
-    );
-    assert!(!checkout.hidden("retry").await, "no retry offered");
-    checkout.nothing_paid().await;
-    assert_eq!(checkout.requests(), first);
-
-    checkout.store_block(checkout.chain.time().await).await;
-    assert_ne!(checkout.receiver_check().0, checked_at);
-    checkout.page.click("#retry").await;
-    let (state, reason) = checkout.page.settled(&SETTLED).await;
-    assert_eq!((state.as_str(), reason.as_str()), ("sent", ""));
-    let retried = match guarded {
-        Guarded::Batch => checkout.batch_requests(),
-        Guarded::PayWithPermit => checkout.permit_requests(),
-        Guarded::Pay | Guarded::Approval => checkout.pay_alone(),
-    };
-    assert_eq!(
-        checkout.requests(),
-        [first, checkout.pay_click(), retried].concat(),
-        "the retry's payment does not carry the engine's new receiver check"
-    );
-    checkout.paid_on_chain().await;
-    checkout.close().await;
-}
-
-/// A send whose deadline comes 37 seconds after the chain's newest block, before the receiver
-/// check's end 120 - 11 = 109 seconds after it. While the batch waits in the wallet, the page
-/// counts down whole seconds from at most 37 - 6 = 31, never up, and shows the time-up text once
-/// less than one whole second of those 31 is left: the chain does not move on here, so not before
-/// 30 seconds after the pay click. The test leaves the batch open in the wallet, as a user who
-/// reads the text does not confirm it, and nothing is paid.
-#[tokio::test]
-async fn the_time_left_of_an_order_whose_deadline_comes_first_ends_before_the_deadline() {
-    // The order's mint mines one block after the order's newest block.
-    const SEND_LIFETIME_SECONDS: u64 = 38;
-    const DEADLINE_AFTER_THE_NEWEST_BLOCK: u64 = 37;
-    let checkout = Checkout::open(Setup {
-        kind: Kind::Send,
-        send_lifetime: SEND_LIFETIME_SECONDS,
-        ..Setup::default()
-    })
-    .await;
-    checkout.connect().await;
-    assert_eq!(
-        checkout.deadline - checkout.chain.time().await,
-        DEADLINE_AFTER_THE_NEWEST_BLOCK
-    );
-    checkout.wallet.hold("wallet_sendCalls");
-    let clicked = tokio::time::Instant::now();
-    checkout.page.click("#pay").await;
-    checkout.window_open("wallet_sendCalls").await;
-    let most = DEADLINE_AFTER_THE_NEWEST_BLOCK - CONFIRM_MARGIN_SECONDS;
-    let mut shown = checkout
-        .time_left()
-        .await
-        .expect("the page shows that the time to confirm is up");
-    assert!(
-        (1..=most).contains(&shown),
-        "the page shows {shown} seconds left, more than the deadline allows"
-    );
-    while let Some(left) = checkout.time_left().await {
-        assert!(
-            left <= shown,
-            "the time left went up from {shown} to {left}"
-        );
-        shown = left;
-        assert!(
-            clicked.elapsed() < Duration::from_secs(most) + WAIT_SLACK,
-            "the page still shows {shown} seconds left"
-        );
-        tokio::time::sleep(READ_PAUSE).await;
-    }
-    assert!(
-        clicked.elapsed() >= Duration::from_secs(most - 1),
-        "the time was up after {:?}, before the last whole second of the 31",
-        clicked.elapsed()
-    );
-    assert_eq!(
-        checkout.deadline - checkout.chain.time().await,
-        DEADLINE_AFTER_THE_NEWEST_BLOCK,
-        "the chain moved on"
-    );
-    checkout.nothing_paid().await;
-    checkout.close().await;
-}
-
-/// A send whose deadline comes 12 seconds after the chain's newest block, so each check's node read
-/// leaves 12 - 6 = 6 seconds to confirm. The wallet answers the chain read of the check right
-/// before the batch only once those 6 seconds have passed, as a slow wallet does: the time is the
-/// case itself, and the page shows nothing while it waits for that answer. The page reads the time
-/// left at the moment it would ask for the batch, finds none, asks the wallet for no batch, and
-/// stops with the deadline's final text. Nothing is paid.
-#[tokio::test]
-async fn a_batch_with_no_time_left_at_its_ask_after_a_slow_chain_read_is_never_asked() {
-    // The order's mint mines one block after the order's newest block.
-    const SEND_LIFETIME_SECONDS: u64 = 13;
-    const DEADLINE_AFTER_THE_NEWEST_BLOCK: u64 = 12;
-    /// The chain reads before the batch's: the connect step's, and the pay click's check's.
-    const CHAIN_READS_BEFORE_THE_BATCHS: usize = 2;
-    let checkout = Checkout::open(Setup {
-        kind: Kind::Send,
-        send_lifetime: SEND_LIFETIME_SECONDS,
-        ..Setup::default()
-    })
-    .await;
-    checkout.connect().await;
-    assert_eq!(
-        checkout.deadline - checkout.chain.time().await,
-        DEADLINE_AFTER_THE_NEWEST_BLOCK
-    );
-    checkout.wallet.hold("wallet_getCapabilities");
-    checkout.page.click("#pay").await;
-    checkout.window_open("wallet_getCapabilities").await;
-    checkout.wallet.hold("eth_chainId");
-    checkout.wallet.release("wallet_getCapabilities");
-    checkout
-        .wallet
-        .requested("eth_chainId", CHAIN_READS_BEFORE_THE_BATCHS + 1)
-        .await;
-    let left_at_the_read = DEADLINE_AFTER_THE_NEWEST_BLOCK - CONFIRM_MARGIN_SECONDS;
-    tokio::time::sleep(Duration::from_secs(left_at_the_read + 1)).await;
-    checkout.wallet.release("eth_chainId");
-    let (state, reason) = checkout.page.settled(&PAST_PAYING).await;
-    assert_eq!((state.as_str(), reason.as_str()), ("refused", "deadline"));
-    assert_eq!(checkout.page.text("#status").await, json!(DEADLINE_TEXT));
-    assert_eq!(
-        checkout.requests(),
-        [
-            checkout.connected(),
-            checkout.pay_click(),
-            vec![checkout.chain_check()],
-        ]
-        .concat(),
-        "the wallet requests: no batch with no time left"
-    );
-    assert_eq!(
-        checkout.deadline - checkout.chain.time().await,
-        DEADLINE_AFTER_THE_NEWEST_BLOCK,
-        "the chain moved on"
-    );
-    checkout.nothing_paid().await;
-    checkout.close().await;
-}
-
-#[tokio::test]
-async fn a_batch_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays() {
-    confirmed_after_the_checks_lifetime(Guarded::Batch).await;
-}
-
-#[tokio::test]
-async fn a_pay_with_permit_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays() {
-    confirmed_after_the_checks_lifetime(Guarded::PayWithPermit).await;
-}
-
-#[tokio::test]
-async fn a_pay_confirmed_after_its_checks_lifetime_fails_on_chain_and_the_retry_pays() {
-    confirmed_after_the_checks_lifetime(Guarded::Pay).await;
-}
+// The checkout contract's own error in the node's run of a payment.
 
 #[tokio::test]
 async fn a_pay_with_permit_the_node_shows_reverting_with_a_checkout_error_asks_for_no_approval() {
     // The signer's signature of the order is spoiled, so the node's run of payWithPermit reverts
     // with the checkout contract's InvalidSignature, which an approval cannot change.
     let checkout = Checkout::open(Setup {
-        kind: Kind::Send,
         behavior: no_batch(),
         spoiled_signature: true,
         ..Setup::default()
@@ -1742,98 +1267,15 @@ async fn a_pay_with_permit_the_node_shows_reverting_with_a_checkout_error_asks_f
     checkout.close().await;
 }
 
-#[tokio::test]
-async fn a_pay_with_permit_whose_check_the_node_shows_outside_the_window_asks_for_no_approval() {
-    let checkout = Checkout::open(Setup {
-        behavior: no_batch(),
-        ..Setup::default()
-    })
-    .await;
-    checkout.connect().await;
-    checkout.wallet.hold("eth_signTypedData_v4");
-    checkout.page.click("#pay").await;
-    checkout.window_open("eth_signTypedData_v4").await;
-    // While the permit window is open, the engine stores a block 11 seconds after the node's
-    // newest, so its next check is dated 1 second after that block: the node's run of
-    // payWithPermit reverts with the checkout contract's ReceiverCheckOutsideWindow.
-    let newest = checkout.chain.time().await;
-    checkout
-        .store_block(newest + RECEIVER_CHECK_BACKDATE_SECONDS + 1)
-        .await;
-    checkout.wallet.release("eth_signTypedData_v4");
-    let (state, reason) = checkout.page.settled(&SETTLED).await;
-    assert_eq!(
-        (state.as_str(), reason.as_str()),
-        ("refused", "receiver_check_window")
-    );
-    let refused = [
-        checkout.connected(),
-        checkout.pay_click(),
-        vec![checkout.permit_signature(), checkout.chain_check()],
-    ]
-    .concat();
-    assert_eq!(
-        checkout.requests(),
-        refused,
-        "a wallet request after the node's run of payWithPermit reverted"
-    );
-    assert!(!checkout.hidden("retry").await, "no retry offered");
-    checkout.nothing_paid().await;
-    // Once the engine's newest block is the node's again, the retry pays by permit.
-    checkout.store_block(newest).await;
-    checkout.page.click("#retry").await;
-    let (state, reason) = checkout.page.settled(&SETTLED).await;
-    assert_eq!((state.as_str(), reason.as_str()), ("sent", ""));
-    assert_eq!(
-        checkout.requests(),
-        [refused, checkout.pay_click(), checkout.permit_requests()].concat()
-    );
-    checkout.paid_on_chain().await;
-    checkout.close().await;
-}
-
 // Refusals with no wallet request after the pay click but the check's question of the wallet's
 // chain. Each test connects first and changes the engine or the chain after, so the page learns of
 // the change only at the click.
 
 #[tokio::test]
-async fn a_purchase_whose_payout_wallet_changed_is_refused() {
+async fn an_order_whose_payout_wallet_changed_is_refused() {
     let checkout = Checkout::open(Setup::default()).await;
     checkout.connect().await;
-    checkout
-        .api
-        .set_payout(checkout.app.id, unique_address())
-        .await;
-    checkout.refused_at_the_check("receiver_changed").await;
-    checkout.close().await;
-}
-
-#[tokio::test]
-async fn a_send_whose_receiving_link_changed_is_refused() {
-    let checkout = Checkout::open(Setup {
-        kind: Kind::Send,
-        ..Setup::default()
-    })
-    .await;
-    checkout.ready().await;
-    // A send shows the receiver's full address before any wallet request.
-    assert_eq!(checkout.wallet.requests(), vec![]);
-    assert_eq!(
-        checkout.page.text("#receiver").await,
-        json!(checkout.receiver.to_checksum(None))
-    );
-    assert!(
-        !checkout.hidden("receiver").await,
-        "a send hides its receiver"
-    );
-    checkout.connect_loaded().await;
-    link_wallet(
-        &checkout.api,
-        checkout.app.id,
-        RECEIVING_USER,
-        unique_address(),
-    )
-    .await;
+    checkout.replace_receiver().await;
     checkout.refused_at_the_check("receiver_changed").await;
     checkout.close().await;
 }
@@ -1850,7 +1292,7 @@ async fn a_payment_on_the_chain_is_shown_until_the_engine_says_paid(receiver_cha
         .pay_from_another_account(checkout.terms(), Bytes::from(checkout.signature.clone()))
         .await;
     if receiver_changed {
-        checkout.replace_receiver(Kind::Purchase).await;
+        checkout.replace_receiver().await;
     }
     let (state, reason) = checkout.click_pay().await;
     assert_eq!((state.as_str(), reason.as_str()), ("on_chain", ""));
@@ -2252,18 +1694,17 @@ enum Change {
     Chain,
 }
 
-/// Runs a payment of `kind` up to the check right before `guarded`, makes `change` while the page
-/// waits there, and checks that the page stopped for that change, sent the wallet nothing after
-/// it, and moved none of the payer's tokens. After a move of the wallet to another chain, the
-/// page offers a retry, which pays once the wallet is back on the order's chain.
-async fn changed_right_before(guarded: Guarded, change: Change, kind: Kind) {
+/// Runs a payment up to the check right before `guarded`, makes `change` while the page waits
+/// there, and checks that the page stopped for that change, sent the wallet nothing after it, and
+/// moved none of the payer's tokens. After a move of the wallet to another chain, the page offers
+/// a retry, which pays once the wallet is back on the order's chain.
+async fn changed_right_before(guarded: Guarded, change: Change) {
     let behavior = if guarded == Guarded::Batch {
         Behavior::default()
     } else {
         no_batch()
     };
     let checkout = Checkout::open(Setup {
-        kind,
         behavior,
         ..Setup::default()
     })
@@ -2295,9 +1736,7 @@ async fn changed_right_before(guarded: Guarded, change: Change, kind: Kind) {
         }
     }
     match change {
-        Change::Receiver => {
-            checkout.replace_receiver(kind).await;
-        }
+        Change::Receiver => checkout.replace_receiver().await,
         Change::Deadline => checkout.chain.mine_at(checkout.deadline).await,
         Change::PaidElsewhere => {
             checkout
@@ -2384,67 +1823,62 @@ async fn changed_right_before(guarded: Guarded, change: Change, kind: Kind) {
 
 #[tokio::test]
 async fn a_payout_wallet_replaced_while_the_capabilities_window_is_open_stops_the_batch() {
-    changed_right_before(Guarded::Batch, Change::Receiver, Kind::Purchase).await;
+    changed_right_before(Guarded::Batch, Change::Receiver).await;
 }
 
 #[tokio::test]
 async fn a_deadline_passed_while_the_capabilities_window_is_open_stops_the_batch() {
-    changed_right_before(Guarded::Batch, Change::Deadline, Kind::Purchase).await;
+    changed_right_before(Guarded::Batch, Change::Deadline).await;
 }
 
 #[tokio::test]
 async fn a_chain_changed_while_the_capabilities_window_is_open_stops_the_batch() {
-    changed_right_before(Guarded::Batch, Change::Chain, Kind::Purchase).await;
+    changed_right_before(Guarded::Batch, Change::Chain).await;
 }
 
 #[tokio::test]
 async fn a_payout_wallet_replaced_while_the_capabilities_window_is_open_stops_the_approval() {
-    changed_right_before(Guarded::Approval, Change::Receiver, Kind::Purchase).await;
+    changed_right_before(Guarded::Approval, Change::Receiver).await;
 }
 
 #[tokio::test]
 async fn a_deadline_passed_while_the_capabilities_window_is_open_stops_the_approval() {
-    changed_right_before(Guarded::Approval, Change::Deadline, Kind::Purchase).await;
+    changed_right_before(Guarded::Approval, Change::Deadline).await;
 }
 
 #[tokio::test]
 async fn a_chain_changed_while_the_capabilities_window_is_open_stops_the_approval() {
-    changed_right_before(Guarded::Approval, Change::Chain, Kind::Purchase).await;
+    changed_right_before(Guarded::Approval, Change::Chain).await;
 }
 
 #[tokio::test]
 async fn a_payout_wallet_replaced_while_the_permit_window_is_open_stops_pay_with_permit() {
-    changed_right_before(Guarded::PayWithPermit, Change::Receiver, Kind::Purchase).await;
-}
-
-#[tokio::test]
-async fn a_receiving_link_replaced_while_the_permit_window_is_open_stops_pay_with_permit() {
-    changed_right_before(Guarded::PayWithPermit, Change::Receiver, Kind::Send).await;
+    changed_right_before(Guarded::PayWithPermit, Change::Receiver).await;
 }
 
 #[tokio::test]
 async fn a_deadline_passed_while_the_permit_window_is_open_stops_pay_with_permit() {
-    changed_right_before(Guarded::PayWithPermit, Change::Deadline, Kind::Purchase).await;
+    changed_right_before(Guarded::PayWithPermit, Change::Deadline).await;
 }
 
 #[tokio::test]
 async fn a_chain_changed_while_the_permit_window_is_open_stops_pay_with_permit() {
-    changed_right_before(Guarded::PayWithPermit, Change::Chain, Kind::Purchase).await;
+    changed_right_before(Guarded::PayWithPermit, Change::Chain).await;
 }
 
 #[tokio::test]
 async fn a_payout_wallet_replaced_while_the_approval_waits_stops_pay() {
-    changed_right_before(Guarded::Pay, Change::Receiver, Kind::Purchase).await;
+    changed_right_before(Guarded::Pay, Change::Receiver).await;
 }
 
 #[tokio::test]
 async fn an_order_paid_by_someone_else_while_the_approval_waits_stops_pay() {
-    changed_right_before(Guarded::Pay, Change::PaidElsewhere, Kind::Purchase).await;
+    changed_right_before(Guarded::Pay, Change::PaidElsewhere).await;
 }
 
 #[tokio::test]
 async fn a_chain_changed_while_the_approval_waits_stops_pay() {
-    changed_right_before(Guarded::Pay, Change::Chain, Kind::Purchase).await;
+    changed_right_before(Guarded::Pay, Change::Chain).await;
 }
 
 #[tokio::test]
@@ -2706,7 +2140,7 @@ async fn a_batch_that_fails_off_chain_is_shown_failed_with_nothing_paid() {
     checkout.close().await;
 }
 
-// While a wallet request that carries a receiver check waits, the page reads the engine and the
+// While a wallet request that calls the checkout contract waits, the page reads the engine and the
 // order's payer on the chain, so a wallet that never answers leaves no false text.
 
 /// Opens a page with a wallet that takes the batch, connects, and clicks pay. With `answer_kept`,
@@ -2822,14 +2256,13 @@ async fn a_rejection_after_the_engine_says_paid_changes_nothing() {
 // A wallet request the user does not confirm ends at the time limit, and a wallet error offers a
 // retry.
 
-/// Holds the wallet's answer to `eth_chainId` in the check right before `guarded`, the batch of a
-/// purchase or a send, or `pay` after the approval, and replaces the receiver while the wallet
-/// holds it: the engine has already said that the receiver is current. Checks that the page stops
-/// once the time limit has passed, with its own text and a retry, and sends the wallet nothing
-/// after the change; then that the retry finds the receiver changed, and that nothing was paid.
-async fn receiver_replaced_while_the_wallet_holds_its_chain(guarded: Guarded, kind: Kind) {
+/// Holds the wallet's answer to `eth_chainId` in the check right before `guarded`, the batch, or
+/// `pay` after the approval, and replaces the receiver while the wallet holds it: the engine has
+/// already said that the receiver is current. Checks that the page stops once the time limit has
+/// passed, with its own text and a retry, and sends the wallet nothing after the change; then that
+/// the retry finds the receiver changed, and that nothing was paid.
+async fn receiver_replaced_while_the_wallet_holds_its_chain(guarded: Guarded) {
     let checkout = Checkout::open(Setup {
-        kind,
         behavior: if guarded == Guarded::Batch {
             Behavior::default()
         } else {
@@ -2871,7 +2304,16 @@ async fn receiver_replaced_while_the_wallet_holds_its_chain(guarded: Guarded, ki
         Guarded::Approval | Guarded::PayWithPermit => unreachable!("not a case of this test"),
     };
     checkout.wallet.requested("eth_chainId", held).await;
-    checkout.replace_receiver(kind).await;
+    // The check asks the engine at the same time as the wallet, and connecting asks the wallet
+    // alone: the receiver changes once the engine has answered every check so far.
+    let receiver = format!("{}/receiver", checkout.order_path());
+    wait_until("the engine's answer to the check", || async {
+        let responses = checkout.page.responses();
+        let answers = responses.iter().filter(|(url, _)| url.ends_with(&receiver));
+        answers.count() == held - 1
+    })
+    .await;
+    checkout.replace_receiver().await;
     let (state, reason) = checkout
         .page
         .state_within(ANSWER_TIME_LIMIT + WAIT_SLACK, &SETTLED)
@@ -2915,18 +2357,12 @@ async fn receiver_replaced_while_the_wallet_holds_its_chain(guarded: Guarded, ki
 #[tokio::test]
 async fn a_payout_wallet_replaced_while_the_wallet_holds_its_chain_before_the_batch_sends_nothing()
 {
-    receiver_replaced_while_the_wallet_holds_its_chain(Guarded::Batch, Kind::Purchase).await;
-}
-
-#[tokio::test]
-async fn a_receiving_link_replaced_while_the_wallet_holds_its_chain_before_the_batch_sends_nothing()
-{
-    receiver_replaced_while_the_wallet_holds_its_chain(Guarded::Batch, Kind::Send).await;
+    receiver_replaced_while_the_wallet_holds_its_chain(Guarded::Batch).await;
 }
 
 #[tokio::test]
 async fn a_payout_wallet_replaced_while_the_wallet_holds_its_chain_before_pay_sends_nothing() {
-    receiver_replaced_while_the_wallet_holds_its_chain(Guarded::Pay, Kind::Purchase).await;
+    receiver_replaced_while_the_wallet_holds_its_chain(Guarded::Pay).await;
 }
 
 #[tokio::test]
@@ -3876,7 +3312,7 @@ fn wallet_error_text(error: &WalletError) -> String {
 #[tokio::test]
 async fn a_receiver_replaced_before_the_retry_of_a_pending_payment_is_watched_until_paid() {
     let (checkout, sent) = left_pending(no_batch()).await;
-    checkout.replace_receiver(Kind::Purchase).await;
+    checkout.replace_receiver().await;
     checkout.page.click("#retry").await;
     let shown = checkout.page.settled(&SETTLED).await;
     stops_and_still_watches(
@@ -3900,18 +3336,10 @@ async fn a_receiver_replaced_before_the_retry_of_a_pending_payment_is_watched_un
 /// The newest block moves inside the pay cutoff while the window of `payWithPermit` is open, after
 /// the check right before it passed; the wallet then sends the payment and answers with an error,
 /// and the retry's check stops at the deadline. The pending payment lands in the next block, still
-/// before the deadline, and inside its receiver check's lifetime: the checks ran at a block
-/// outside the cutoff that leaves 3 seconds to confirm past the page's margin, which the engine
-/// stored. The page asks the wallet only with a whole second left at the moment it asks, and the
-/// other 2 seconds cover the steps between a check's node read and its request.
+/// before the deadline.
 #[tokio::test]
 async fn a_deadline_inside_the_cutoff_at_the_retry_of_a_pending_payment_is_watched_until_paid() {
-    const LEFT_AT_THE_READ_SECONDS: u64 = 3;
     let checkout = open_pending(no_batch(), Duration::from_secs(PAY_CUTOFF_SECONDS)).await;
-    let outside =
-        checkout.deadline - PAY_CUTOFF_SECONDS - CONFIRM_MARGIN_SECONDS - LEFT_AT_THE_READ_SECONDS;
-    checkout.chain.mine_at(outside).await;
-    checkout.store_block(outside).await;
     checkout.connect().await;
     checkout.wallet.hold("eth_sendTransaction");
     checkout.page.click("#pay").await;
@@ -4249,7 +3677,7 @@ async fn two_stops_in_a_row_after_an_error_at_the_batch_leave_one_watch() {
     )
     .await;
     checkout.page.allow_requests();
-    checkout.replace_receiver(Kind::Purchase).await;
+    checkout.replace_receiver().await;
     checkout.page.click("#retry").await;
     let shown = checkout.page.settled(&SETTLED).await;
     stops_and_still_watches(
@@ -4415,7 +3843,7 @@ async fn a_reload_after_an_error_at_the_batch_starts_without_the_stops_watch() {
     // The reload follows a round of the error's watch, as a user's reload follows the error by
     // seconds, so a page that keeps the error anywhere has kept it before the reload.
     reads_the_payer_again(&checkout, checkout.payment_reads()).await;
-    checkout.replace_receiver(Kind::Purchase).await;
+    checkout.replace_receiver().await;
     let shown = checkout.pay().await;
     stops_and_reads_nothing_more(
         &checkout,
@@ -4434,7 +3862,7 @@ async fn a_reload_after_an_error_at_the_batch_starts_without_the_stops_watch() {
 async fn a_stop_with_no_error_after_a_send_before_it_reads_nothing_more() {
     let checkout = Checkout::open(Setup::default()).await;
     checkout.connect().await;
-    checkout.replace_receiver(Kind::Purchase).await;
+    checkout.replace_receiver().await;
     checkout.refused_at_the_check("receiver_changed").await;
     assert_eq!(
         checkout.page.text("#status").await,
@@ -4631,7 +4059,6 @@ async fn a_pay_the_node_shows_reverting_for_a_reason_the_page_does_not_list_reac
     // InvalidSignature, which no read of the page shows. The permit domain differs and the
     // allowance covers the amount, so the page goes on to `pay` alone.
     let checkout = Checkout::open(Setup {
-        kind: Kind::Send,
         behavior: no_batch(),
         spoiled_signature: true,
         ..Setup::default()

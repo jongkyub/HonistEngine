@@ -13,7 +13,7 @@ use alloy_rpc_client::RpcClient;
 use alloy_sol_types::SolCall;
 use alloy_transport::TransportError;
 use honist_chain::{PROVIDER_CALL_TIMEOUT, ProviderName, REFETCH_WINDOW_BLOCKS};
-use honist_checkout::{CheckedAt, CheckoutDeployment, ORDER_PAID_TOPIC0, OrderTerms};
+use honist_checkout::{CheckoutDeployment, ORDER_PAID_TOPIC0, OrderTerms};
 use serde_json::json;
 use url::Url;
 
@@ -32,8 +32,8 @@ mod abi {
 const LATEST: &str = "latest";
 
 /// The length of the answer to every `eth_call` the checks make: `decimals()`, `retired()`,
-/// `SIGNER()`, `hashOrderTerms`, `RECEIVER_CHECK_LIFETIME()`, and `hashReceiverCheck` each return
-/// one static value, which the ABI encodes as one 32-byte word.
+/// `SIGNER()`, and `hashOrderTerms` each return one static value, which the ABI encodes as one
+/// 32-byte word.
 const ANSWER_LEN: usize = 32;
 
 /// One read a check makes, named in the refusal when a provider fails it.
@@ -45,8 +45,6 @@ pub enum Read {
     Retired,
     Signer,
     HashOrderTerms,
-    ReceiverCheckLifetime,
-    HashReceiverCheck,
     Code,
     LogWindow,
 }
@@ -60,8 +58,6 @@ impl Read {
             Self::Retired => "retired()",
             Self::Signer => "SIGNER()",
             Self::HashOrderTerms => "hashOrderTerms(probe)",
-            Self::ReceiverCheckLifetime => "RECEIVER_CHECK_LIFETIME()",
-            Self::HashReceiverCheck => "hashReceiverCheck(probe)",
             Self::Code => "eth_getCode",
             Self::LogWindow => "eth_getLogs",
         }
@@ -308,43 +304,6 @@ impl Providers {
         })
     }
 
-    /// `RECEIVER_CHECK_LIFETIME()` of the checkout contract at `contract`.
-    pub async fn receiver_check_lifetime(
-        &self,
-        contract: Address,
-    ) -> Result<Both<u64>, ProviderFailed> {
-        let data = abi::ICheckout::RECEIVER_CHECK_LIFETIMECall {}.abi_encode();
-        let answers = self
-            .both(|provider| provider.call(Read::ReceiverCheckLifetime, contract, data.clone()))
-            .await?;
-        decode(answers, Read::ReceiverCheckLifetime, |bytes| {
-            abi::ICheckout::RECEIVER_CHECK_LIFETIMECall::abi_decode_returns_validate(bytes)
-        })
-    }
-
-    /// `hashReceiverCheck(orderId, receiver, checkedAt)` of the deployment's checkout contract, for
-    /// the order id and the receiver of `terms`, as the contract takes them from the terms it pays.
-    pub async fn hash_receiver_check(
-        &self,
-        deployment: &CheckoutDeployment,
-        terms: &OrderTerms,
-        checked_at: CheckedAt,
-    ) -> Result<Both<B256>, ProviderFailed> {
-        let call = abi::ICheckout::hashReceiverCheckCall {
-            orderId: terms.order_id.to_bytes16(),
-            receiver: terms.receiver.get(),
-            checkedAt: checked_at.unix_seconds(),
-        };
-        let data = call.abi_encode();
-        let contract = deployment.contract;
-        let answers = self
-            .both(|provider| provider.call(Read::HashReceiverCheck, contract, data.clone()))
-            .await?;
-        decode(answers, Read::HashReceiverCheck, |bytes| {
-            abi::ICheckout::hashReceiverCheckCall::abi_decode_returns_validate(bytes)
-        })
-    }
-
     /// `keccak256` of the code at `address`.
     pub async fn code_hash(&self, address: Address) -> Result<Both<B256>, ProviderFailed> {
         let code = self.both(|provider| provider.code(address)).await?;
@@ -409,7 +368,7 @@ mod tests {
     #[test]
     fn every_answer_shorter_than_one_word_fails_to_decode() {
         // The decoders each read of `Providers` calls.
-        let decoders: [(&str, Decodes); 6] = [
+        let decoders: [(&str, Decodes); 4] = [
             ("decimals()", |bytes| {
                 <abi::Erc20::decimalsCall as SolCall>::abi_decode_returns_validate(bytes).is_ok()
             }),
@@ -422,18 +381,6 @@ mod tests {
             ("hashOrderTerms(probe)", |bytes| {
                 <abi::ICheckout::hashOrderTermsCall as SolCall>::abi_decode_returns_validate(bytes)
                     .is_ok()
-            }),
-            ("RECEIVER_CHECK_LIFETIME()", |bytes| {
-                <abi::ICheckout::RECEIVER_CHECK_LIFETIMECall as SolCall>::abi_decode_returns_validate(
-                    bytes,
-                )
-                .is_ok()
-            }),
-            ("hashReceiverCheck(probe)", |bytes| {
-                <abi::ICheckout::hashReceiverCheckCall as SolCall>::abi_decode_returns_validate(
-                    bytes,
-                )
-                .is_ok()
             }),
         ];
         for (read, decodes) in decoders {

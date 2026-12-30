@@ -15,7 +15,6 @@ use alloy_signer::Signer;
 use alloy_signer_local::PrivateKeySigner;
 use async_trait::async_trait;
 use futures_util::FutureExt;
-use honist_api::payout_page::PageLifetime;
 use honist_api::wallet_proof::Providers;
 use honist_api::{
     ApiState, DEFAULT_PAY_CUTOFF, PageNode, PublicOrigin, WalletConnect, new_api_key, router,
@@ -74,9 +73,6 @@ pub const DEPLOYMENT: CheckoutDeployment = CheckoutDeployment {
 };
 /// The default order lifetime of `docs/requirements.md`, 15 minutes.
 pub const ORDER_LIFETIME_SECONDS: u64 = 15 * 60;
-/// The link page lifetime of every test engine: not the default, so a page that lives the default
-/// in place of the engine's setting shows.
-pub const LINK_PAGE_LIFETIME_SECONDS: u64 = 10 * 60;
 /// The number of the first stored block of a chain. Its time is the database's clock when the
 /// engine starts (`TestApi::first_block_time`).
 pub const FIRST_BLOCK: i64 = 7_000;
@@ -259,15 +255,8 @@ impl Drop for TestDb {
     }
 }
 
-async fn pool(admin: &PgConnectOptions, database: &str, role: &str, size: u32) -> PgPool {
-    PgPoolOptions::new()
-        .max_connections(size)
-        .connect_with(admin.clone().username(role).database(database))
-        .await
-        .unwrap_or_else(|e| panic!("connect as {role}: {e}"))
-}
-
-/// `pool` whose connections pass `gate` when the code hands them back.
+/// A pool of `size` connections to `database` as `role`, which pass `gate` when the code hands
+/// them back.
 async fn gated_pool(
     admin: &PgConnectOptions,
     database: &str,
@@ -353,27 +342,6 @@ pub fn no_providers() -> Providers {
     .expect("two endpoints")
 }
 
-/// The payout pages' connections, as the API takes them: the test database's worker pool, or a
-/// pool that is closed, so a route that takes a connection from it fails.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Worker {
-    Open,
-    Closed,
-}
-
-/// `db`'s worker pool, or a closed pool of the same role.
-async fn worker_pool(db: &TestDb, worker: Worker) -> WorkerPool {
-    match worker {
-        Worker::Open => db.worker_pool.clone(),
-        Worker::Closed => {
-            let raw = pool(&db.admin, &db.name, honist_db::WORKER_ROLE, 1).await;
-            let closed = WorkerPool::new(raw.clone()).await.expect("WorkerPool");
-            raw.close().await;
-            closed
-        }
-    }
-}
-
 /// What the checkout page reads on an engine: the node it reads the chain through, the pay
 /// cutoff, and WalletConnect when the test turns it on.
 #[derive(Clone)]
@@ -393,20 +361,12 @@ impl Default for PageSettings {
     }
 }
 
-/// The link page lifetime of every test engine but those `with_link_page_lifetime` starts.
-fn test_link_page_lifetime() -> PageLifetime {
-    PageLifetime::new(Duration::from_secs(LINK_PAGE_LIFETIME_SECONDS)).expect("a page lifetime")
-}
-
-/// The router over `db` with `signer`, `providers`, `worker`, `link_page_lifetime`, and `page`,
-/// served on a port of its own, whose address is the engine's public origin: that origin, and the
-/// task that serves it.
+/// The router over `db` with `signer`, `providers`, and `page`, served on a port of its own, whose
+/// address is the engine's public origin: that origin, and the task that serves it.
 async fn start_server(
     db: &TestDb,
     signer: OrderSigner,
     providers: Providers,
-    worker: Worker,
-    link_page_lifetime: PageLifetime,
     page: PageSettings,
 ) -> (PublicOrigin, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -419,10 +379,9 @@ async fn start_server(
         signer,
         order_lifetime: Duration::from_secs(ORDER_LIFETIME_SECONDS),
         checkout_page_base: CHECKOUT_PAGE.to_owned(),
-        worker: worker_pool(db, worker).await,
+        worker: db.worker_pool.clone(),
         public_origin: origin.clone(),
         providers,
-        link_page_lifetime,
         pay_cutoff: page.pay_cutoff,
         page_node: page.node,
         walletconnect: page.walletconnect,
@@ -431,6 +390,25 @@ async fn start_server(
         axum::serve(listener, routes).await.expect("serve");
     });
     (origin, server)
+}
+
+/// How often `wait_until` looks again.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Polls `condition` until it holds, and fails the test when it does not within
+/// `REQUEST_TIMEOUT`.
+pub async fn wait_until<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        while !condition().await {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what} never happened"));
 }
 
 pub fn unique_address() -> Address {
@@ -553,18 +531,6 @@ impl TestApi {
         .await
     }
 
-    /// The engine with the signer of the checkout contract in use, reading the chain through
-    /// `providers`, whose payout page connections are closed: a route that takes one fails.
-    pub async fn without_worker(providers: Providers) -> Self {
-        Self::serve_with(
-            plain_signer(SIGNER_KEY, DEPLOYMENT).await,
-            providers,
-            PageSettings::default(),
-            Worker::Closed,
-        )
-        .await
-    }
-
     /// The engine with a signer that `key` opens for `deployment`.
     pub async fn with_signer(key: &str, deployment: CheckoutDeployment) -> Self {
         Self::serve(
@@ -579,13 +545,8 @@ impl TestApi {
     /// `deployment`: another server of the engine running at the same time, such as the one that
     /// takes over during a checkout contract rotation.
     pub async fn another_engine(&self, key: &str, deployment: CheckoutDeployment) -> Self {
-        self.engine_on_this_database(
-            key,
-            deployment,
-            test_link_page_lifetime(),
-            PageSettings::default(),
-        )
-        .await
+        self.another_engine_with_page(key, deployment, PageSettings::default())
+            .await
     }
 
     /// `another_engine` whose checkout page reads `page`.
@@ -595,30 +556,10 @@ impl TestApi {
         deployment: CheckoutDeployment,
         page: PageSettings,
     ) -> Self {
-        self.engine_on_this_database(key, deployment, test_link_page_lifetime(), page)
-            .await
-    }
-
-    /// A second engine on this engine's database, with the signer of the checkout contract in use
-    /// and `lifetime` as its link page lifetime.
-    pub async fn with_link_page_lifetime(&self, lifetime: PageLifetime) -> Self {
-        self.engine_on_this_database(SIGNER_KEY, DEPLOYMENT, lifetime, PageSettings::default())
-            .await
-    }
-
-    async fn engine_on_this_database(
-        &self,
-        key: &str,
-        deployment: CheckoutDeployment,
-        link_page_lifetime: PageLifetime,
-        page: PageSettings,
-    ) -> Self {
         let (origin, server) = start_server(
             &self.db,
             plain_signer(key, deployment).await,
             no_providers(),
-            Worker::Open,
-            link_page_lifetime,
             page,
         )
         .await;
@@ -646,15 +587,6 @@ impl TestApi {
     }
 
     async fn serve(signer: OrderSigner, providers: Providers, page: PageSettings) -> Self {
-        Self::serve_with(signer, providers, page, Worker::Open).await
-    }
-
-    async fn serve_with(
-        signer: OrderSigner,
-        providers: Providers,
-        page: PageSettings,
-        worker: Worker,
-    ) -> Self {
         capture_logs();
         let db = TestDb::new().await;
         // Rows before the token and the checkout contract in use, so neither is row 1 and their
@@ -668,15 +600,7 @@ impl TestApi {
         set_contract_time(&db, contract_id, "verified_at").await;
         assert!(token_id != FIRST_ROW_ID && contract_id != FIRST_ROW_ID && token_id != contract_id);
 
-        let (origin, server) = start_server(
-            &db,
-            signer,
-            providers,
-            worker,
-            test_link_page_lifetime(),
-            page,
-        )
-        .await;
+        let (origin, server) = start_server(&db, signer, providers, page).await;
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -839,11 +763,6 @@ impl TestApi {
         request.send(body).await;
         request.send(b"\r\n0\r\n\r\n").await;
         request.reply().await
-    }
-
-    /// The address the server listens at, as `host:port`.
-    pub fn listen_address(&self) -> &str {
-        self.base.trim_start_matches("http://")
     }
 
     /// Sends `head` and none of the body it announces. A server that waits for that body never

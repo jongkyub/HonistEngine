@@ -33,7 +33,7 @@ function engine(path) {
 }
 
 function open({ hash = `#${TOKEN}`, answer = engine } = {}) {
-  return load("payout", { hash, wallet: { accounts: [ACCOUNT, OTHER_ACCOUNT], signature: SIGNATURE }, answer });
+  return load({ hash, wallet: { accounts: [ACCOUNT, OTHER_ACCOUNT], signature: SIGNATURE }, answer });
 }
 
 test("a click posts the wallet's account and the engine's message, signed byte for byte", async () => {
@@ -94,7 +94,7 @@ test("an address without its token shows a refusal and offers no click", () => {
 });
 
 test("a browser with no wallet shows a refusal and offers no click", () => {
-  const page = load("payout", { hash: `#${TOKEN}` });
+  const page = load({ hash: `#${TOKEN}` });
   assert.equal(page.clickable, false);
   assert.equal(page.button.disabled, true);
   assert.match(page.status.textContent, /No wallet/);

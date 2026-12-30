@@ -26,9 +26,9 @@ e2e: db-up
     cargo test --workspace --locked --test honist -- --exact e2e::the_five_points_of_v1_hold_on_a_local_chain --nocapture
 
 # The tests with WalletConnect's real file, which the repository does not hold: the checkout page
-# pays and the link page links through the file, the relay stand-in on 127.0.0.1, and a second
-# page that plays the phone wallet (crates/honist-api/tests/api/checkout_page/pages/
-# walletconnect_relay.rs), and `honist run` starts with the file and serves it as read
+# pays through the file, the relay stand-in on 127.0.0.1, and a second page that plays the phone
+# wallet (crates/honist-api/tests/api/checkout_page/pages/walletconnect_relay.rs), and `honist run`
+# starts with the file and serves it as read
 # (crates/honist/tests/honist/walletconnect.rs). HONIST_TEST_WALLETCONNECT_FILE names the file,
 # `dist/index.umd.js` of `@walletconnect/universal-provider` 2.26.1. Not part of `just check`.
 # Needs anvil on PATH and Playwright's chromium-headless-shell.
@@ -60,21 +60,21 @@ check-chain-mutants: db-up
     python3 -I crates/honist-chain/tests/mutate.py
 
 # Applies one wrong version of the honist-api source at a time and fails when a wrong version passes
-# its tests: first each wrong version of the link page's and the payout page's script against the
-# page script tests (crates/honist-api/tests/pages/mutate.js), then each wrong version of the Rust
-# source against the API tests (crates/honist-api/tests/mutate.py). Not part of `just check`: it
-# copies the pages under target/page-mutants and builds a copy of the workspace under
-# target/api-mutants, and runs the API tests once per wrong version against the throwaway Postgres
-# of `db-up`. Needs Node 20 or later on PATH.
+# its tests: first each wrong version of the payout page's script against the page script tests
+# (crates/honist-api/tests/pages/mutate.js), then each wrong version of the Rust source against the
+# API tests (crates/honist-api/tests/mutate.py). Not part of `just check`: it copies the page under
+# target/page-mutants and builds a copy of the workspace under target/api-mutants, and runs the API
+# tests once per wrong version against the throwaway Postgres of `db-up`. Needs Node 20 or later on
+# PATH.
 [doc('Applies each wrong version of the honist-api source in turn and fails when its tests still pass; takes about five hours')]
 check-api-mutants: db-up
     node crates/honist-api/tests/pages/mutate.js
     python3 -I crates/honist-api/tests/mutate.py
 
-# Runs the link page's module (checkout-page/link.mjs) and the payout page's inline script in Node,
-# with a stand-in wallet and a stand-in engine, and checks what each posts, asks the wallet, and
-# shows (crates/honist-api/tests/pages). Needs Node 20 or later on PATH.
-[doc('Runs the link page and payout page scripts against a stand-in wallet and engine')]
+# Runs the payout page's inline script in Node, with a stand-in wallet and a stand-in engine, and
+# checks what it posts, asks the wallet, and shows (crates/honist-api/tests/pages). Needs Node 20 or
+# later on PATH.
+[doc("Runs the payout page's script against a stand-in wallet and engine")]
 check-pages:
     node --test crates/honist-api/tests/pages/*.test.js
 

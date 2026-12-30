@@ -112,6 +112,28 @@ impl TestDb {
             .connect_with(admin.clone().database(&name))
             .await
             .expect("connect as the superuser");
+        // The token and the checkout contract in use that every order of the test names.
+        sqlx::query("INSERT INTO tokens (chain_id, address, decimals) VALUES ($1, $2, 6)")
+            .bind(CHAIN)
+            .bind(unique_address())
+            .execute(&worker)
+            .await
+            .expect("token");
+        sqlx::query(
+            "INSERT INTO checkout_contracts (chain_id, address, signer, deployed_block, code_hash) \
+             VALUES ($1, $2, $3, 1, $4)",
+        )
+        .bind(CHAIN)
+        .bind(unique_address())
+        .bind(unique_address())
+        .bind(random_bytes::<HASH_LEN>().to_vec())
+        .execute(&worker)
+        .await
+        .expect("checkout contract");
+        sqlx::query("UPDATE checkout_contracts SET verified_at = now()")
+            .execute(&worker)
+            .await
+            .expect("verify contract");
         Self {
             name,
             admin,
@@ -387,26 +409,24 @@ fn unique_address() -> Vec<u8> {
     address
 }
 
-/// An app as a test made it: its id, the secret its server checks with, and its payout wallet.
+/// An app as a test made it: its id and the secret its server checks with.
 #[derive(Clone, Debug)]
 pub struct TestApp {
     pub id: AppId,
     pub secret: String,
-    payout: Vec<u8>,
 }
 
 /// An app whose webhook URL is `url`, with a new secret sealed under `key`.
 pub async fn add_app(db: &TestDb, key: &TestKey, url: &str) -> TestApp {
     let id = AppId::from_uuid(Uuid::now_v7());
     let (secret, sealed) = new_webhook_secret(&key.key(), id).expect("new secret");
-    let payout = unique_address();
     sqlx::query(
         "INSERT INTO apps (id, name, payout_wallet, payout_wallet_proven_at, webhook_url, \
              api_key_hash, webhook_secret, webhook_secret_nonce) \
          VALUES ($1, 'app', $2, now(), $3, $4, $5, $6)",
     )
     .bind(Db(id))
-    .bind(&payout)
+    .bind(unique_address())
     .bind(url)
     .bind(random_bytes::<HASH_LEN>().to_vec())
     .bind(&sealed.ciphertext)
@@ -417,78 +437,66 @@ pub async fn add_app(db: &TestDb, key: &TestKey, url: &str) -> TestApp {
     TestApp {
         id,
         secret: secret.reveal().to_string(),
-        payout,
     }
 }
 
-/// A `wallet_linked` message of `app`, due now. Returns its event id.
-pub async fn add_message(db: &TestDb, app: AppId, body: &str) -> Uuid {
-    let event_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO messages (event_id, app_id, kind, body) VALUES ($1, $2, 'wallet_linked', $3)",
+/// `count` waiting orders of `app` that pay its payout wallet, written by the HTTP role as the
+/// order route writes them. Returns their ids.
+async fn add_orders(db: &TestDb, app: AppId, count: i64) -> Vec<Uuid> {
+    let mut tx = db.http.begin(app).await.expect("begin");
+    let ids = sqlx::query_scalar(
+        "INSERT INTO orders (id, app_id, user_id, receiver, token_id, amount, deadline, \
+             checkout_contract_id, terms_digest, signature, request_id, request_hash, \
+             created_block) \
+         SELECT o.id, a.id, 'user-1', a.payout_wallet, t.id, 1000000, 1700000000, c.id, \
+             sha256(uuid_send(o.id)), $2, o.id::text, sha256(uuid_send(o.id)), 1000 \
+         FROM (SELECT uuidv7() AS id FROM generate_series(1, $3)) o, \
+             apps a, tokens t, checkout_contracts c \
+         WHERE a.id = $1 RETURNING id",
     )
-    .bind(event_id)
     .bind(Db(app))
-    .bind(body)
-    .execute(&db.worker)
+    .bind(vec![0u8; SIGNATURE_LEN])
+    .bind(count)
+    .fetch_all(&mut *tx)
     .await
-    .expect("message");
-    event_id
+    .expect("orders");
+    tx.commit().await.expect("commit orders");
+    ids
 }
 
-/// A purchase order of `app` that a payment record moved to `unsafe`, with its history row and its
+/// `count` `expired` messages of `app`, each of an order of its own and due now, written with
+/// their history rows as the engine's one write path writes them. Returns their event ids.
+pub async fn add_messages(db: &TestDb, app: AppId, body: &str, count: i64) -> Vec<Uuid> {
+    let orders = add_orders(db, app, count).await;
+    sqlx::query_scalar(
+        "WITH expired AS ( \
+             UPDATE orders SET status = 'expired', sequence = 1 WHERE id = ANY($1) \
+             RETURNING app_id, id \
+         ), history AS ( \
+             INSERT INTO order_history (app_id, order_id, sequence, event, old_status, \
+                 new_status, block_number) \
+             SELECT app_id, id, 1, 'status_change', 'waiting', 'expired', 1000 FROM expired \
+         ) \
+         INSERT INTO messages (event_id, app_id, order_id, sequence, kind, body) \
+         SELECT uuidv7(), app_id, id, 1, 'expired', $2 FROM expired RETURNING event_id",
+    )
+    .bind(orders)
+    .bind(body)
+    .fetch_all(&db.worker)
+    .await
+    .expect("messages")
+}
+
+/// One such message. Returns its event id.
+pub async fn add_message(db: &TestDb, app: AppId, body: &str) -> Uuid {
+    add_messages(db, app, body, 1).await[0]
+}
+
+/// An order of `app` that a payment record moved to `unsafe`, with its history row and its
 /// `unsafe` message, written as the engine's one write path writes them. Returns the message's
 /// event id.
 pub async fn add_unsafe_order_message(db: &TestDb, app: &TestApp, body: &str) -> Uuid {
-    let token = unique_address();
-    let token_id: i64 = sqlx::query_scalar(
-        "INSERT INTO tokens (chain_id, address, decimals) VALUES ($1, $2, 6) RETURNING id",
-    )
-    .bind(CHAIN)
-    .bind(&token)
-    .fetch_one(&db.worker)
-    .await
-    .expect("token");
-    let contract_id: i64 = sqlx::query_scalar(
-        "INSERT INTO checkout_contracts (chain_id, address, signer, deployed_block, code_hash) \
-         VALUES ($1, $2, $3, 1, $4) RETURNING id",
-    )
-    .bind(CHAIN)
-    .bind(unique_address())
-    .bind(unique_address())
-    .bind(random_bytes::<HASH_LEN>().to_vec())
-    .fetch_one(&db.worker)
-    .await
-    .expect("checkout contract");
-    sqlx::query("UPDATE checkout_contracts SET verified_at = now() WHERE id = $1")
-        .bind(contract_id)
-        .execute(&db.worker)
-        .await
-        .expect("verify contract");
-
-    let order_id = Uuid::now_v7();
-    let digest = random_bytes::<HASH_LEN>().to_vec();
-    let mut tx = db.http.begin(app.id).await.expect("begin");
-    sqlx::query(
-        "INSERT INTO orders (id, app_id, kind, user_id, receiver, token_id, amount, deadline, \
-             checkout_contract_id, terms_digest, signature, request_id, request_hash, \
-             created_block) \
-         VALUES ($1, $2, 'purchase', 'user-1', $3, $4, 1000000, 1700000000, $5, $6, $7, \
-             'request-1', $8, 1000)",
-    )
-    .bind(order_id)
-    .bind(Db(app.id))
-    .bind(&app.payout)
-    .bind(token_id)
-    .bind(contract_id)
-    .bind(&digest)
-    .bind(vec![0u8; SIGNATURE_LEN])
-    .bind(random_bytes::<HASH_LEN>().to_vec())
-    .execute(&mut *tx)
-    .await
-    .expect("order");
-    tx.commit().await.expect("commit order");
-
+    let order_id = add_orders(db, app.id, 1).await[0];
     let event_id = Uuid::now_v7();
     let payer = unique_address();
     let mut tx = db.worker.begin().await.expect("begin");
@@ -496,18 +504,14 @@ pub async fn add_unsafe_order_message(db: &TestDb, app: &TestApp, body: &str) ->
         "INSERT INTO payment_records (chain_id, checkout_contract_id, block_number, block_hash, \
              tx_hash, log_index, order_id, payer, receiver, token, amount, deadline, \
              terms_digest, transfer_log_index) \
-         VALUES ($1, $2, 1000, $3, $4, 0, $5, $6, $7, $8, 1000000, 1700000000, $9, 1) \
-         RETURNING id",
+         SELECT t.chain_id, o.checkout_contract_id, 1000, $2, $3, 0, o.id, $4, o.receiver, \
+             t.address, o.amount, o.deadline, o.terms_digest, 1 \
+         FROM orders o JOIN tokens t ON t.id = o.token_id WHERE o.id = $1 RETURNING id",
     )
-    .bind(CHAIN)
-    .bind(contract_id)
-    .bind(random_bytes::<HASH_LEN>().to_vec())
-    .bind(random_bytes::<HASH_LEN>().to_vec())
     .bind(order_id)
+    .bind(random_bytes::<HASH_LEN>().to_vec())
+    .bind(random_bytes::<HASH_LEN>().to_vec())
     .bind(&payer)
-    .bind(&app.payout)
-    .bind(&token)
-    .bind(&digest)
     .fetch_one(&mut *tx)
     .await
     .expect("payment record");

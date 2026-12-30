@@ -87,7 +87,7 @@ async fn a_good_start_signs_orders_for_the_contract_reads_blocks_and_delivers_me
         "the signature does not recover the contract's signer from its hashOrderTerms"
     );
 
-    deployment.add_message(&app).await;
+    deployment.expire(&order).await;
     let (headers, body) = hook.first(SOON).await;
     standardwebhooks::Webhook::new(&app.webhook_secret)
         .expect("secret")

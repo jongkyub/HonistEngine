@@ -244,11 +244,6 @@ test("only a request the user confirms on the phone turns the phone's refusal in
     (error) => error.code === 5001,
     "a WalletConnect code other than 5000 reads as the user's rejection",
   );
-  const link = await connected(["personal_sign"]);
-  record.answer = async () => {
-    throw Object.assign(new Error("User rejected."), { code: 5000 });
-  };
-  await assert.rejects(link.request({ method: "personal_sign", params: [] }), (error) => error.code === 4001);
 });
 
 test("a session with no account on the order's chain sends nothing and refuses every request with 4901 but a switch, which goes to the wallet for the order's chain alone", async () => {

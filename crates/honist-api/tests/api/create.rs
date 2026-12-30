@@ -9,6 +9,7 @@ use futures_util::future::join_all;
 use honist_checkout::{Amount, CheckoutDeployment, Deadline};
 use honist_db::Db;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::support::{
     CHAIN, CHECKOUT_PAGE, CONTRACT, ControlledKey, DEPLOYMENT, FIRST_BLOCK, HTTP_CONNECTIONS,
@@ -35,7 +36,6 @@ async fn a_new_order_replies_its_stored_terms_signed_by_the_deployments_signer()
     let id = order["id"].as_str().expect("id").to_owned();
 
     assert_eq!(uuid::Uuid::parse_str(&id).unwrap().get_version_num(), 7);
-    assert_eq!(order["kind"], "purchase");
     assert_eq!(order["user_id"], USER);
     assert_eq!(order["token"]["chain_id"], CHAIN.get());
     assert_eq!(address_of(&order["token"]["address"]), api.token);
@@ -573,6 +573,43 @@ async fn a_contract_retired_while_the_order_is_signed_is_refused_as_no_contract_
     });
     assert_eq!(refused.code(503), "no_checkout_contract");
     assert_eq!(api.order_count().await, 0);
+}
+
+/// Requests that wait for the signer, as many as the pool has connections, hold no database
+/// connection and no transaction: while every one of them waits, another app's request is
+/// answered. Each then gets its order.
+#[tokio::test]
+async fn requests_waiting_for_the_signer_hold_no_database_connection() {
+    let key = ControlledKey::new();
+    let api = TestApi::with_key(key.clone()).await;
+    let app = api.create_app().await;
+    let other_app = api.create_app().await;
+    let body = api.purchase(USER, ONE_USDC);
+    let ids: Vec<String> = (0..HTTP_CONNECTIONS).map(|n| format!("held-{n}")).collect();
+
+    key.hold_next(HTTP_CONNECTIONS as usize);
+    let orders = join_all(
+        ids.iter()
+            .map(|id| api.post_order(&app.key, Some(id), &body)),
+    );
+    let served_meanwhile = async {
+        key.wait_held(HTTP_CONNECTIONS).await;
+        assert_eq!(
+            api.http_backends_in_a_transaction().await,
+            0,
+            "requests that wait for the signer hold transactions open"
+        );
+        let lookup = api
+            .get(&other_app.key, &format!("/v1/orders/{}", Uuid::now_v7()))
+            .await;
+        assert_eq!(lookup.code(404), "order_not_found");
+        key.release(HTTP_CONNECTIONS as usize);
+    };
+    let (replies, ()) = tokio::join!(orders, served_meanwhile);
+    for reply in replies {
+        verified_digest(&reply.order());
+    }
+    assert_eq!(api.order_count().await, i64::from(HTTP_CONNECTIONS));
 }
 
 /// Requests whose bodies are held back, as many as the pool has connections, each past its key

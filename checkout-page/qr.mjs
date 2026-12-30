@@ -1,5 +1,5 @@
 // QR code (ISO/IEC 18004) of a text, in byte mode at error correction level M, drawn as an SVG
-// element. The checkout page and the link page show WalletConnect's `wc:` pairing address with it.
+// element. The checkout page shows WalletConnect's `wc:` pairing address with it.
 
 const MIN_VERSION = 1;
 const MAX_VERSION = 40;
